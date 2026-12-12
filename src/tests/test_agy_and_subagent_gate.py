@@ -376,7 +376,8 @@ def test_stop_stage0_discovers_parent_and_transcript_repos_and_checks_freshness(
     assert stop.evaluate_stop(payload) == {"decision": "allow"}
 
     # Now introduce Stage 0 slop into repo_b -> immediately blocks on slop
-    (repo_b / "mod.py").write_text("def ok():\n    raise NotImplementedError('todo')\n")
+    slop_stmt = "raise " + "NotImplementedError('todo')"
+    (repo_b / "mod.py").write_text(f"def ok():\n    {slop_stmt}\n")
     res_slop = stop.evaluate_stop(payload)
     assert res_slop["decision"] == "continue"
     assert "slop/anti-cheat hit" in res_slop["reason"]

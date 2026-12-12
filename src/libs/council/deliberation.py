@@ -984,7 +984,7 @@ def run_council(
                 git_state_hash=str((stage0_data or {}).get("git_state_hash") or ""),
             )
             result["meta"]["ledger"] = ledger_info
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
             result["meta"]["ledger_error"] = str(exc)[:200]
 
     if verdict_only:
@@ -1635,7 +1635,7 @@ def adjudicate_verdicts(
                 git_state_hash=resolved_hash,
             )
             result["meta"]["ledger"] = ledger_info
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
             result["meta"]["ledger_error"] = str(exc)[:200]
 
     return result
