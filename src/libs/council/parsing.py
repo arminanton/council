@@ -154,10 +154,28 @@ def coerce_deliberator(
     model: str,
     raw_text: str,
     parse_ok: bool,
+    valid_receipt_ids: set[str] | None = None,
+    diff_files: set[str] | None = None,
 ) -> dict[str, Any]:
     """Build a complete deliberator record from (possibly partial) model JSON."""
     p = parsed or {}
     claim = as_text(p.get("claim"), default="") or _fallback_claim(role, raw_text)
+    raw_citations = as_list(p.get("grounded_citations"))
+    valid_citations, fabricated_citations = validate_grounded_citations(
+        raw_citations,
+        valid_receipt_ids=valid_receipt_ids,
+        diff_files=diff_files,
+    )
+    veto_raw = bool(p.get("veto", False))
+    veto_reason = as_text(p.get("veto_reason"), default="")
+    # Unverified veto downgrade: a veto must state a concrete reason (and if
+    # ground-truth IDs/files were provided, at least one valid grounded citation).
+    if veto_raw and not veto_reason:
+        veto_raw = False
+    if veto_raw and (valid_receipt_ids or diff_files) and not valid_citations:
+        # Downgrade ungrounded veto so hallucinated vetos do not spoof citations,
+        # while marking parse/grounding weakness.
+        veto_raw = False
     record: dict[str, Any] = {
         "persona": persona,
         "role": role,
@@ -181,13 +199,66 @@ def coerce_deliberator(
         ),
         "key_points": as_list(p.get("key_points")) or ([lens] if lens else []),
         "sources": as_list(p.get("sources")),
-        "parse_ok": bool(parse_ok and parsed is not None),
+        "grounded_citations": valid_citations,
+        "fabricated_citations": fabricated_citations,
+        "veto": veto_raw,
+        "veto_reason": veto_reason,
+        "parse_ok": bool(parse_ok and parsed is not None and not fabricated_citations),
     }
+    if fabricated_citations:
+        record["confidence"] = min(record["confidence"], 0.40)
     if not record["parse_ok"]:
         # Honest degradation: keep the raw text visible, do not pretend confidence.
         record["confidence"] = min(record["confidence"], 0.35)
         record["raw"] = raw_text[:1200]
     return record
+
+
+_RECEIPT_ID_RE = re.compile(r"^R\d+$", re.IGNORECASE)
+_FILE_LINE_RE = re.compile(r"^([^\s:]+)(?::\d+(?:-\d+)?)?$")
+
+
+def validate_grounded_citations(
+    citations: list[str],
+    *,
+    valid_receipt_ids: set[str] | None = None,
+    diff_files: set[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Verify grounded_citations against Stage 0 receipt IDs and diff file paths.
+
+    Returns (valid_citations, fabricated_citations). If neither valid_receipt_ids
+    nor diff_files is supplied (e.g. non-repo query), syntactic R<N> / file:line
+    citations are preserved.
+    """
+    valid: list[str] = []
+    fabricated: list[str] = []
+    has_ground_truth = bool(valid_receipt_ids or diff_files)
+    rids_upper = {r.upper() for r in (valid_receipt_ids or set())}
+    dfiles = set(diff_files or set())
+
+    for raw in citations:
+        c = as_text(raw).strip()
+        if not c:
+            continue
+        if _RECEIPT_ID_RE.match(c):
+            if not has_ground_truth or c.upper() in rids_upper:
+                valid.append(c.upper())
+            else:
+                fabricated.append(c)
+            continue
+        m = _FILE_LINE_RE.match(c)
+        if m and ("/" in m.group(1) or "." in m.group(1)):
+            fp = m.group(1).lstrip("./")
+            if not has_ground_truth or fp in dfiles or any(df.endswith("/" + fp) or df == fp for df in dfiles):
+                valid.append(c)
+            else:
+                fabricated.append(c)
+            continue
+        if has_ground_truth:
+            fabricated.append(c)
+        else:
+            valid.append(c)
+    return valid, fabricated
 
 
 def coerce_arbiter(

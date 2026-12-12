@@ -30,6 +30,10 @@ panels:
     deliberators: [securityauditor, complianceofficer, premortemanalyst, oracle, sycophancyauditor]
     arbiter: arbiter
     second_pass: true
+  ceo_gate:
+    deliberators: [security_investigator, slop_stub_hunter, test_integrity_auditor, devils_advocate, architecture_critic, premortemanalyst]
+    arbiter: arbiter
+    second_pass: true
   product_strategy:
     deliberators: [businessstrategist, useradvocate, designcritic, innovationexplorer, budgethawk]
     arbiter: arbiter
@@ -47,6 +51,7 @@ modes:
 presets:
   balanced: truth
   security: ship_gate
+  ceo: ceo_gate
   arch: architecture
   product: product_strategy
   research: research_review

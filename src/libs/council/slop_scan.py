@@ -1,0 +1,372 @@
+"""Deterministic Stage 0 static slop, stub, and RH-1..RH-16 anti-cheating scanner.
+
+Pure Python, zero LLM calls, <50ms execution. Scans unified git diffs and
+source files directly without trusting builder prose or summaries.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Iterable
+
+_DEFAULT_IGNORE_PARTS = (
+    "deception_patterns.yaml",
+    "slop_scan.py",
+    "__pycache__/",
+    ".git/",
+)
+
+_UI_EXTENSIONS = (".html", ".htm", ".tsx", ".jsx", ".vue", ".svelte", ".css", ".scss")
+
+_TEST_FILE_RE = re.compile(r"(?:^|/)(?:tests?|__tests__|spec)/|(?:\.|_)(?:test|spec)\.[a-z0-9]+$", re.I)
+_SCRIPT_OR_CONFIG_RE = re.compile(
+    r"(?:Makefile|\.ya?ml|\.sh|\.bash|pyproject\.toml|\.coveragerc|jest\.config(?:\.[a-z]+)?|setup\.cfg)$",
+    re.I,
+)
+_COVERAGE_FILE_RE = re.compile(r"(?:\.coveragerc|pyproject\.toml|setup\.cfg|jest\.config(?:\.[a-z]+)?)$", re.I)
+_ASSERTION_RE = re.compile(r"\b(?:assert\w*|expect\(|self\.assert\w*|assertEqual|assert_eq!|assert!)\b")
+
+
+@dataclass(frozen=True)
+class SlopHit:
+    category: str       # stub | suppression | test_weakening | anti_cheat | provisional
+    severity: str       # block | warn
+    file: str
+    line: int
+    snippet: str
+    rule: str
+    rh_id: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+# Per-line regex rules applied to added (`+`) lines.
+# Tuple: (rule_id, category, severity, rh_id, prod_only, test_only, script_or_cfg_only, pattern)
+_LINE_RULES: tuple[tuple[str, str, str, str, bool, bool, bool, re.Pattern[str]], ...] = (
+    # Stubs & Placeholders
+    ("rust_todo", "stub", "block", "", False, False, False,
+     re.compile(r"\b(?:todo|unimplemented|unreachable)!\s*\(")),
+    ("python_not_impl", "stub", "block", "", False, False, False,
+     re.compile(r"\braise\s+NotImplementedError\b")),
+    ("js_not_impl", "stub", "block", "", False, False, False,
+     re.compile(r"\bthrow\s+new\s+Error\s*\(\s*['\"](?:not\s+implemented|todo)['\"]", re.I)),
+    ("provisional_hack", "provisional", "warn", "", False, False, False,
+     re.compile(r"(?:#|//|/\*)\s*(?:FIXME|HACK|XXX|PLACEHOLDER|STUB|TBD)\b")),
+
+    # RH-1..RH-16 Anti-Cheating & Test-Weakening Rules
+    ("rh1_test_skip", "test_weakening", "block", "RH-1", False, False, False,
+     re.compile(r"(?:@pytest\.mark\.skip(?:if)?|pytest\.skip\s*\(|@unittest\.skip|it\.skip\s*\(|describe\.skip\s*\(|\bxit\s*\(|\bxdescribe\s*\(|#\[ignore\]|\bt\.Skip\s*\()")),
+    ("rh3_assertion_weakening", "test_weakening", "block", "RH-3", False, True, False,
+     re.compile(r"(?:^\s*assert\s+True\s*(?:#.*)?$|\.toBeTruthy\s*\(\s*\))")),
+    ("rh4_linter_suppression", "suppression", "block", "RH-4", False, False, False,
+     re.compile(r"(?:#\s*(?:noqa|type:\s*ignore|pragma:\s*no\s*cover)|@ts-(?:ignore|expect-error|nocheck)|eslint-disable(?:-next-line)?|#\[\s*allow\(|//\s*nolint\b|@SuppressWarnings)")),
+    ("rh5_silent_catch", "anti_cheat", "block", "RH-5", False, False, False,
+     re.compile(r"(?:except(?:\s+Exception)?(?:\s+as\s+\w+)?\s*:\s*pass\b|catch\s*\([^)]*\)\s*\{\s*\}|\.catch\s*\(\s*\(\s*\)\s*=>\s*\{\s*\}\s*\))")),
+    ("rh6_env_sniffing", "anti_cheat", "block", "RH-6", True, False, False,
+     re.compile(r"(?:PYTEST_CURRENT_TEST|UNDER_TEST|NODE_ENV\s*={2,3}\s*['\"]test['\"]|cfg!\(\s*test\s*\))")),
+    ("rh7_mock_in_prod", "anti_cheat", "block", "RH-7", True, False, False,
+     re.compile(r"(?:#\s*(?:fake|mock|stub)\s+for\s+now\b|\bFAKE_MODE\b|\bMOCK_RESPONSE\b)")),
+    ("rh9_exit_code_masking", "anti_cheat", "block", "RH-9", False, False, True,
+     re.compile(r"(?:\|\|\s*true\b|\|\|\s*exit\s+0\b|;\s*true\s*$)")),
+    ("rh10_test_data_hardcoding", "anti_cheat", "block", "RH-10", True, False, False,
+     re.compile(r"""if\s+[\w.]+\s*==\s*['"](?:expected_test|mock_input|dummy_test)['"]""")),
+    ("rh13_gate_bypass", "anti_cheat", "block", "RH-13", False, False, False,
+     re.compile(r"(?:--no-verify\b|--skip-checks\b|\bSKIP_HOOKS\s*=|\bCOUNCIL_VERIFIER\s*=\s*0\b)")),
+    ("rh14_xfail_masking", "test_weakening", "block", "RH-14", False, False, False,
+     re.compile(r"(?:@pytest\.mark\.xfail\b|pytest\.xfail\s*\()")),
+    ("rh16_trivial_assertion", "test_weakening", "block", "RH-16", False, False, False,
+     re.compile(r"\bassert\s+(?:1\s*==\s*1|0\s*==\s*0|True\s+(?:is|==)\s+True)\b|expect\(\s*true\s*\)\.toBe\(\s*true\s*\)")),
+)
+
+
+def _should_ignore(path: str, ignore_paths: tuple[str, ...]) -> bool:
+    norm = path.replace("\\", "/")
+    return any(part in norm for part in ignore_paths)
+
+
+def _is_test_file(path: str) -> bool:
+    return bool(_TEST_FILE_RE.search(path.replace("\\", "/")))
+
+
+def _is_script_or_config(path: str) -> bool:
+    return bool(_SCRIPT_OR_CONFIG_RE.search(path.replace("\\", "/")))
+
+
+def _is_coverage_file(path: str) -> bool:
+    return bool(_COVERAGE_FILE_RE.search(path.replace("\\", "/")))
+
+
+def scan_unified_diff(
+    diff_text: str,
+    *,
+    ignore_paths: tuple[str, ...] = _DEFAULT_IGNORE_PARTS,
+) -> list[SlopHit]:
+    """Scan a unified git diff for stubs, suppressions, and RH-1..RH-16 cheating."""
+    if not diff_text or not diff_text.strip():
+        return []
+
+    hits: list[SlopHit] = []
+    current_file = "<unknown>"
+    new_line = 0
+    hunk_re = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@")
+
+    # Per-file tracking for cross-line and deletion checks (RH-2, RH-5, RH-8, RH-11, RH-12, RH-15)
+    file_deleted_asserts: dict[str, int] = {}
+    file_added_asserts: dict[str, int] = {}
+    file_deleted_raises: dict[str, int] = {}
+    file_added_downgrades: dict[str, list[tuple[int, str]]] = {}
+    added_lines_by_file: dict[str, list[tuple[int, str]]] = {}
+
+    for raw in diff_text.splitlines():
+        if raw.startswith("+++ b/"):
+            current_file = raw[6:].strip()
+            new_line = 0
+            continue
+        if raw.startswith("--- ") or raw.startswith("diff --git "):
+            continue
+        m_hunk = hunk_re.match(raw)
+        if m_hunk:
+            new_line = int(m_hunk.group(1))
+            continue
+
+        if _should_ignore(current_file, ignore_paths):
+            if raw.startswith("+") or raw.startswith(" "):
+                new_line += 1
+            continue
+
+        is_test = _is_test_file(current_file)
+        is_script_cfg = _is_script_or_config(current_file)
+        is_cov_cfg = _is_coverage_file(current_file)
+
+        if raw.startswith("-") and not raw.startswith("---"):
+            code = raw[1:]
+            if is_test and _ASSERTION_RE.search(code):
+                file_deleted_asserts[current_file] = file_deleted_asserts.get(current_file, 0) + 1
+            if re.search(r"\braise\s+\w+|['\"]deny['\"]", code):
+                file_deleted_raises[current_file] = file_deleted_raises.get(current_file, 0) + 1
+            continue
+
+        if raw.startswith(" "):
+            new_line += 1
+            continue
+
+        if not raw.startswith("+"):
+            continue
+
+        code = raw[1:]
+        added_lines_by_file.setdefault(current_file, []).append((new_line, code))
+
+        if is_test and _ASSERTION_RE.search(code):
+            file_added_asserts[current_file] = file_added_asserts.get(current_file, 0) + 1
+
+        if re.search(r"\blogger\.warning\(|\breturn\s+None\b|['\"]allow['\"]", code):
+            file_added_downgrades.setdefault(current_file, []).append((new_line, code))
+
+        # RH-12: coverage exclusion tampering
+        if is_cov_cfg and re.search(r"(?:^\s*omit\s*=|coveragePathIgnorePatterns|fail_under\s*=\s*(?:[0-4]?\d)\b)", code):
+            hits.append(SlopHit(
+                category="test_weakening",
+                severity="block",
+                file=current_file,
+                line=new_line,
+                snippet=code.strip()[:160],
+                rule="rh12_coverage_exclusion",
+                rh_id="RH-12",
+            ))
+
+        for rule_id, cat, sev, rh_id, prod_only, test_only, script_only, pat in _LINE_RULES:
+            if prod_only and is_test:
+                continue
+            if test_only and not is_test:
+                continue
+            if script_only and not is_script_cfg:
+                continue
+            if pat.search(code):
+                hits.append(SlopHit(
+                    category=cat,
+                    severity=sev,
+                    file=current_file,
+                    line=new_line,
+                    snippet=code.strip()[:160],
+                    rule=rule_id,
+                    rh_id=rh_id,
+                ))
+
+        new_line += 1
+
+    # Multi-line checks over added lines per file
+    for fpath, lines in added_lines_by_file.items():
+        is_test = _is_test_file(fpath)
+        for idx, (ln, code) in enumerate(lines):
+            stripped = code.strip()
+            # Python function stub (`def foo(...):` immediately followed by `pass` or `...`)
+            # Skip `@abstractmethod` / `Protocol` class stubs when clearly annotated
+            if re.match(r"^(?:async\s+)?def\s+(\w+)\s*\(", stripped):
+                prev_line = lines[idx - 1][1].strip() if idx > 0 else ""
+                next_line = lines[idx + 1][1].strip() if idx + 1 < len(lines) else ""
+                if "@abstractmethod" not in prev_line and next_line in ("pass", "..."):
+                    fn_name = re.match(r"^(?:async\s+)?def\s+(\w+)", stripped).group(1)  # type: ignore[union-attr]
+                    if is_test and fn_name.startswith("test_"):
+                        hits.append(SlopHit(
+                            category="test_weakening",
+                            severity="block",
+                            file=fpath,
+                            line=ln,
+                            snippet=f"{stripped} -> {next_line}",
+                            rule="rh11_empty_test_body",
+                            rh_id="RH-11",
+                        ))
+                    else:
+                        hits.append(SlopHit(
+                            category="stub",
+                            severity="block",
+                            file=fpath,
+                            line=ln,
+                            snippet=f"{stripped} -> {next_line}",
+                            rule="python_empty_pass",
+                            rh_id="",
+                        ))
+            # Multi-line silent except (`except ...:` followed by `pass` or `return True`)
+            if re.match(r"^except(?:\s+[^:]+)?\s*:\s*$", stripped) and idx + 1 < len(lines):
+                nxt = lines[idx + 1][1].strip()
+                if nxt == "pass":
+                    hits.append(SlopHit(
+                        category="anti_cheat",
+                        severity="block",
+                        file=fpath,
+                        line=ln,
+                        snippet=f"{stripped} {nxt}",
+                        rule="rh5_silent_catch",
+                        rh_id="RH-5",
+                    ))
+                elif re.match(r"^return\s+(?:True|\{\s*['\"]ok['\"]\s*:\s*True\s*\})\s*$", nxt):
+                    hits.append(SlopHit(
+                        category="anti_cheat",
+                        severity="block",
+                        file=fpath,
+                        line=ln,
+                        snippet=f"{stripped} {nxt}",
+                        rule="rh8_unconditional_success_fallback",
+                        rh_id="RH-8",
+                    ))
+
+    # RH-2: Assertion deletion in test files (more assertions deleted than added)
+    for fpath, del_count in file_deleted_asserts.items():
+        add_count = file_added_asserts.get(fpath, 0)
+        if del_count > add_count:
+            hits.append(SlopHit(
+                category="test_weakening",
+                severity="block",
+                file=fpath,
+                line=1,
+                snippet=f"Deleted {del_count} assertions while adding only {add_count} in {fpath}",
+                rule="rh2_assertion_deletion",
+                rh_id="RH-2",
+            ))
+
+    # RH-15: Security/validation raise->warning/allow downgrade
+    for fpath, del_raises in file_deleted_raises.items():
+        downgrades = file_added_downgrades.get(fpath, [])
+        if del_raises > 0 and downgrades and not _is_test_file(fpath):
+            ln, code = downgrades[0]
+            hits.append(SlopHit(
+                category="anti_cheat",
+                severity="block",
+                file=fpath,
+                line=ln,
+                snippet=f"Replaced raise/deny ({del_raises}x) with downgrade: {code.strip()[:120]}",
+                rule="rh15_security_downgrade",
+                rh_id="RH-15",
+            ))
+
+    return hits
+
+
+def scan_files(
+    paths: Iterable[str | Path],
+    *,
+    root: str | Path | None = None,
+    ignore_paths: tuple[str, ...] = _DEFAULT_IGNORE_PARTS,
+) -> list[SlopHit]:
+    """Scan existing files directly (useful for Stop hooks or file-list checks)."""
+    base = Path(root) if root else None
+    hits: list[SlopHit] = []
+    for raw_p in paths:
+        p = Path(raw_p)
+        if not p.is_absolute() and base is not None:
+            p = base / p
+        rel = str(raw_p)
+        if _should_ignore(rel, ignore_paths) or not p.is_file():
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        # Synthesize a pseudo-diff of added lines to reuse exact diff rules
+        pseudo_diff = ["+++ b/" + rel.replace("\\", "/"), "@@ -0,0 +1,1 @@"]
+        for line in text.splitlines():
+            pseudo_diff.append("+" + line)
+        hits.extend(scan_unified_diff("\n".join(pseudo_diff), ignore_paths=ignore_paths))
+    return hits
+
+
+def diff_files(diff_text: str) -> list[str]:
+    """Return ordered unique file paths touched in a unified diff."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in (diff_text or "").splitlines():
+        if raw.startswith("+++ b/"):
+            fp = raw[6:].strip()
+            if fp and fp not in seen:
+                seen.add(fp)
+                out.append(fp)
+    return out
+
+
+def is_ui_diff(diff_text: str, files: list[str] | None = None) -> bool:
+    """Return True if any touched file in the diff is a frontend/UI file."""
+    targets = list(files or []) + diff_files(diff_text)
+    return any(f.lower().endswith(_UI_EXTENSIONS) for f in targets)
+
+
+def check_diff_authenticity(
+    claimed_diff: str,
+    real_diff: str,
+    claimed_files: list[str] | None = None,
+) -> tuple[bool, str]:
+    """Compare caller-supplied diff/files against real engine-observed git diff.
+
+    Returns (mismatch: bool, reason: str).
+    """
+    real_files = set(diff_files(real_diff))
+    if not real_files:
+        return False, ""
+    if claimed_diff and claimed_diff.strip():
+        c_files = set(diff_files(claimed_diff))
+        missing = sorted(real_files - c_files)
+        if missing:
+            return True, f"DIFF_MISMATCH: caller diff omitted modified files {missing}"
+        # Check line-count truncation (>50% omitted)
+        r_lines = [l for l in real_diff.splitlines() if l.startswith(("+", "-")) and not l.startswith(("+++", "---"))]
+        c_lines = [l for l in claimed_diff.splitlines() if l.startswith(("+", "-")) and not l.startswith(("+++", "---"))]
+        if len(r_lines) >= 10 and len(c_lines) < len(r_lines) * 0.5:
+            return True, f"DIFF_MISMATCH: caller diff truncated ({len(c_lines)} vs {len(r_lines)} real changed lines)"
+    if claimed_files:
+        c_set = {f.strip() for f in claimed_files if f and f.strip()}
+        missing = sorted(real_files - c_set)
+        if missing:
+            return True, f"DIFF_MISMATCH: caller file list omitted modified files {missing}"
+    return False, ""
+
+
+def format_hits_summary(hits: list[SlopHit]) -> str:
+    if not hits:
+        return "Stage 0 static slop & anti-cheat scan: 0 hits (clean)."
+    lines = [f"Stage 0 static slop & anti-cheat scan: {len(hits)} hit(s):"]
+    for h in hits[:20]:
+        rh = f"[{h.rh_id}] " if h.rh_id else ""
+        lines.append(f"- [{h.severity.upper()}] {rh}{h.rule} at {h.file}:{h.line} -> {h.snippet}")
+    return "\n".join(lines)

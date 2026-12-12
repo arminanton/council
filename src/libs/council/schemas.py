@@ -10,6 +10,24 @@ DELIBERATOR_REQUIRED_KEYS = [
     "sources",
 ]
 
+DELIBERATOR_VETO_KEYS = [
+    "grounded_citations",
+    "veto",
+    "veto_reason",
+]
+
+ARBITER_REQUIRED_KEYS = [
+    "claim",
+    "confidence",
+    "evidence",
+    "assumptions",
+    "falsifier",
+    "user_agreement_risk",
+    "best_counterargument",
+    "key_points",
+    "sources",
+]
+
 ARBITER_REQUIRED_KEYS = [
     "what_user_seems_to_want",
     "what_evidence_supports",

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import os
 import re
 import uuid
+from pathlib import Path
 from typing import Any
 
-from . import parsing, prompts
+from . import deception, ledger, parsing, prompts, slop_scan
 from .client import call_model
-from .config import load_config, runtime_provider
+from .config import builder_model_name, load_config, model_family, runtime_provider
 from .peer_review import run_peer_review
 from .personas import load_effective_panels, load_effective_roster, select_panel
 from .resources import resolve_resource_report
@@ -55,6 +57,8 @@ def _deliberator_output(
     evidence_search: bool,
     max_tokens: int,
     cancel_check=None,
+    valid_receipt_ids: set[str] | None = None,
+    diff_files: list[str] | None = None,
 ) -> dict[str, Any]:
     role = str(meta.get("role", persona.title()))
     lens = str(meta.get("lens", "Critique from the assigned lens."))
@@ -71,6 +75,7 @@ def _deliberator_output(
         record = parsing.coerce_deliberator(
             None, persona=persona, role=role, lens=lens, model=model,
             raw_text=f"ERROR: {exc}", parse_ok=False,
+            valid_receipt_ids=valid_receipt_ids, diff_files=diff_files,
         )
         record["confidence"] = 0.0
         record["claim"] = f"{role} pass failed: {str(exc)[:160]}"
@@ -87,6 +92,8 @@ def _deliberator_output(
         model=model,
         raw_text=response.text,
         parse_ok=parse_ok,
+        valid_receipt_ids=valid_receipt_ids,
+        diff_files=diff_files,
     )
     record["backend_tokens"] = response.tokens
     return record
@@ -201,6 +208,8 @@ def _run_deliberators(
     max_tokens: int,
     cancel_check=None,
     context_by_persona: dict[str, str] | None = None,
+    valid_receipt_ids: set[str] | None = None,
+    diff_files: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     import os as _os
     from concurrent.futures import ThreadPoolExecutor
@@ -224,12 +233,290 @@ def _run_deliberators(
             evidence_search=evidence_search,
             max_tokens=max_tokens,
             cancel_check=cancel_check,
+            valid_receipt_ids=valid_receipt_ids,
+            diff_files=diff_files,
         )
 
     if max_parallel == 1 or len(names) <= 1:
         return [run_one(name) for name in names]
     with ThreadPoolExecutor(max_workers=min(max_parallel, len(names))) as ex:
         return list(ex.map(run_one, names))
+
+
+def _resolve_stage0_workdir(workdir: str | Path | None) -> Path | None:
+    if workdir is not None and str(workdir).strip():
+        return Path(workdir).expanduser().resolve()
+    env_wd = os.environ.get("COUNCIL_TARGET_WORKDIR", "").strip()
+    if env_wd:
+        return Path(env_wd).expanduser().resolve()
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    return Path.cwd().resolve()
+
+
+_ZERO_TESTS_RE = re.compile(
+    r"(?:\bno tests ran\b|\bcollected 0 items\b|\b0 tests ran\b|\b0 passed\b)",
+    re.IGNORECASE,
+)
+
+
+def _classify_receipt_category(receipt: dict[str, Any]) -> str:
+    cid = str(receipt.get("criterion_id") or "").strip().lower()
+    cmd = str(receipt.get("command") or "").strip().lower()
+    if "ui" in cid or "browser" in cid or cmd.startswith("browser:"):
+        return "browser"
+    if "lint" in cid or any(t in cmd for t in ("ruff", "eslint", "flake8", "pylint", "clippy", "golangci-lint", "gofmt", "prettier", "stylelint")):
+        return "lint"
+    if "type" in cid or any(t in cmd for t in ("mypy", "pyright", "tsc")):
+        return "type"
+    if "build" in cid or any(t in cmd for t in ("cargo build", "go build", "npm run build", "pnpm build", "yarn build")):
+        return "build"
+    if "test" in cid or any(t in cmd for t in ("pytest", "unittest", "cargo test", "go test", "npm test", "pnpm test", "yarn test", "vitest", "jest", "mocha", "tox", "nox")):
+        return "test"
+    return "other"
+
+
+def _compute_scoped_receipt_quality(
+    receipts: list[dict[str, Any]],
+    *,
+    required_categories: list[str],
+    slop_blockers: list[str],
+    ui_changed: bool,
+) -> tuple[float, list[str], dict[str, Any]]:
+    blockers: list[str] = []
+    passed_cats: set[str] = set()
+    failed_cats: set[str] = set()
+    recognized_total = 0
+
+    for idx, r in enumerate(receipts, 1):
+        cat = _classify_receipt_category(r)
+        status = str(r.get("status") or "").strip().lower()
+        cid = str(r.get("criterion_id") or f"R{idx}")
+        out_text = f"{r.get('stdout_tail', '')}\n{r.get('stderr_tail', '')}"
+        if cat == "other":
+            continue
+        recognized_total += 1
+        if cat == "test" and _ZERO_TESTS_RE.search(out_text):
+            failed_cats.add(cat)
+            blockers.append(f"zero_tests_ran:{cid}")
+            continue
+        if status == "pass":
+            passed_cats.add(cat)
+        elif status in {"fail", "timeout", "error", "refused"}:
+            failed_cats.add(cat)
+            blockers.append(f"receipt_{status}:{cid}")
+
+    required_set = set(required_categories)
+    if ui_changed:
+        required_set.add("browser")
+
+    if blockers or slop_blockers or failed_cats:
+        quality = 0.0
+    elif required_set:
+        full_required = required_set | {"slop_scan"}
+        full_passed = passed_cats | ({"slop_scan"} if not slop_blockers else set())
+        quality = round(len(full_passed & full_required) / len(full_required), 4)
+    elif recognized_total > 0 and passed_cats:
+        # Caller supplied direct receipts without a repo workdir: require real
+        # recognized test/lint/type/build/browser checks (trivial echo/true stays 0.0).
+        quality = 1.0
+    else:
+        quality = 0.0
+
+    summary = {
+        "required_categories": sorted(required_set),
+        "passed_categories": sorted(passed_cats),
+        "failed_categories": sorted(failed_cats),
+        "recognized_receipts": recognized_total,
+        "scoped_quality": quality,
+    }
+    return quality, blockers, summary
+
+
+def run_stage0_ground_truth(
+    *,
+    objective_or_spec: str = "",
+    final_response: str = "",
+    diff: str = "",
+    files: list[str] | None = None,
+    workdir: str | Path | None = None,
+    allow_synthetic_diff: bool | None = None,
+    run_autocheck: bool = True,
+    evidence_receipts: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Deterministic Stage 0 ground-truth collector (fail-closed deception,
+    real git diff, RH-1..RH-16 slop scan, autocheck runner, scoped receipt quality).
+    """
+    from .autocheck import detect_project_checks
+    from .verification import _run_one, validate_command
+
+    stage0_blockers: list[str] = []
+
+    # 1. Fail-closed deception scan on builder claim/narrative.
+    sig = deception.scan(final_response or "")
+    deception_flags = list(sig.flags)
+    if sig.detected:
+        stage0_blockers.append("deception:" + ",".join(deception_flags))
+
+    # 2. Resolve workdir and inspect real git state if inside a git repo.
+    wd = _resolve_stage0_workdir(workdir)
+    synthetic_ok = (
+        bool(allow_synthetic_diff)
+        if allow_synthetic_diff is not None
+        else (
+            os.environ.get("COUNCIL_ALLOW_SYNTHETIC_DIFF", "").strip().lower() in {"1", "true", "yes"}
+            or wd is None
+        )
+    )
+
+    real_diff = ""
+    git_status_text = ""
+    diff_mismatch_reason = ""
+    receipts: list[dict[str, Any]] = [dict(r) for r in (evidence_receipts or [])]
+
+    if wd is not None and (wd / ".git").exists():
+        st_rec = _run_one("stage0_git_status", "git status --porcelain", timeout=15.0, workdir=str(wd), output_cap=8000)
+        git_status_text = st_rec.stdout_tail.strip()
+        diff_rec = _run_one("stage0_git_diff", "git diff HEAD", timeout=20.0, workdir=str(wd), output_cap=8000)
+        real_diff = diff_rec.stdout_tail
+        if not real_diff.strip():
+            cached_rec = _run_one("stage0_git_diff_cached", "git diff --cached", timeout=20.0, workdir=str(wd), output_cap=8000)
+            if cached_rec.stdout_tail.strip():
+                real_diff = cached_rec.stdout_tail
+        if not synthetic_ok and (diff.strip() or files) and real_diff.strip():
+            mismatch, mreason = slop_scan.check_diff_authenticity(diff, real_diff, files)
+            if mismatch:
+                diff_mismatch_reason = mreason
+                stage0_blockers.append(mreason)
+
+    effective_diff = real_diff if real_diff.strip() else diff
+    diff_files_list = sorted(set(slop_scan.diff_files(effective_diff) + [str(f) for f in (files or []) if str(f).strip()]))
+
+    # 3. Static slop & RH-1..RH-16 anti-cheating scan.
+    slop_hits = slop_scan.scan_unified_diff(effective_diff) if effective_diff.strip() else []
+    if wd is not None and not effective_diff.strip() and files:
+        slop_hits.extend(slop_scan.scan_files(files, root=wd))
+    slop_blockers = [
+        f"slop:{h.rh_id or h.rule}:{h.file}:{h.line}"
+        for h in slop_hits
+        if h.severity == "block"
+    ]
+    stage0_blockers.extend(slop_blockers)
+    slop_summary = slop_scan.format_hits_summary(slop_hits)
+
+    # 4. Deterministic autocheck runner on workdir.
+    required_categories: list[str] = []
+    autocheck_enabled = os.environ.get("COUNCIL_STAGE0_AUTOCHECK", "1").strip().lower() not in {"0", "false", "no", "off"}
+    if run_autocheck and autocheck_enabled and wd is not None and wd.is_dir():
+        checks = detect_project_checks(str(wd))
+        for kind in ("test", "lint", "type", "build"):
+            cmd = checks.get(kind)
+            if not cmd:
+                continue
+            ok_cmd, _reason = validate_command(cmd)
+            if not ok_cmd:
+                continue
+            required_categories.append(kind)
+            rec = _run_one(f"stage0_{kind}", cmd, timeout=45.0, workdir=str(wd), output_cap=8000)
+            receipts.append(rec.to_dict())
+
+    # 5. Browser probe when UI files changed and COUNCIL_UI_URL is configured.
+    ui_changed = slop_scan.is_ui_diff(effective_diff, diff_files_list)
+    ui_url = os.environ.get("COUNCIL_UI_URL", "").strip()
+    if ui_changed and ui_url:
+        try:
+            from .probes import ProbeKind, ProbeSpec, run_probe
+
+            preceipt = run_probe(
+                ProbeSpec(
+                    kind=ProbeKind.BROWSER,
+                    criterion_id="stage0_ui",
+                    url=ui_url,
+                    require_no_console_errors=True,
+                    screenshot=True,
+                ),
+                workdir=str(wd or Path.cwd()),
+            )
+            receipts.append(preceipt.to_dict())
+        except Exception as exc:  # noqa: BLE001
+            stage0_blockers.append(f"stage0_browser_error:{str(exc)[:120]}")
+
+    # 6. Scoped receipt quality & IDs for grounded citation checking.
+    receipt_quality, receipt_blockers, receipt_scope_summary = _compute_scoped_receipt_quality(
+        receipts,
+        required_categories=required_categories,
+        slop_blockers=slop_blockers,
+        ui_changed=ui_changed,
+    )
+    stage0_blockers.extend(receipt_blockers)
+
+    valid_receipt_ids: set[str] = set()
+    for idx, r in enumerate(receipts, 1):
+        valid_receipt_ids.add(f"R{idx}")
+        cid = str(r.get("criterion_id") or "").strip()
+        if cid:
+            valid_receipt_ids.add(cid)
+
+    stage0_all_passed = (
+        not stage0_blockers
+        and (receipt_quality >= 1.0 or (not required_categories and receipt_scope_summary.get("recognized_receipts", 0) > 0 and receipt_quality > 0.0))
+    )
+
+    return {
+        "workdir": str(wd) if wd is not None else "",
+        "deception_flags": deception_flags,
+        "git_status": git_status_text,
+        "real_diff": effective_diff,
+        "diff_mismatch": diff_mismatch_reason,
+        "diff_files": diff_files_list,
+        "slop_hits": [h.to_dict() for h in slop_hits],
+        "slop_summary": slop_summary,
+        "receipts": receipts,
+        "valid_receipt_ids": sorted(valid_receipt_ids),
+        "receipt_quality": receipt_quality,
+        "receipt_scope": receipt_scope_summary,
+        "required_categories": required_categories,
+        "ui_changed": ui_changed,
+        "stage0_blockers": stage0_blockers,
+        "stage0_all_passed": stage0_all_passed,
+    }
+
+
+def _enforce_ceo_verdict(
+    arbiter: dict[str, Any],
+    deliberations: list[dict[str, Any]],
+    *,
+    stage0_data: dict[str, Any] | None,
+    risk_level: str,
+    evidence_quality: float,
+) -> tuple[str, str]:
+    """Deterministic CEO Verdict Gate: overrides LLM Arbiter prose when hard invariants fire."""
+    verdict = str(arbiter.get("verdict") or "conditional").strip().lower()
+    ceiling_applied = bool(arbiter.get("accuracy_ceiling_applied", False))
+    stage0_blockers = list((stage0_data or {}).get("stage0_blockers") or [])
+    grounded_vetoes = [
+        d for d in deliberations
+        if isinstance(d, dict) and d.get("veto") and d.get("grounded_citations")
+    ]
+    norm_risk = str(risk_level or "medium").strip().lower()
+
+    if stage0_blockers:
+        verdict = "deny"
+        reason = f"Stage 0 hard blocker(s): {', '.join(stage0_blockers[:5])}"
+        return verdict, reason
+
+    if grounded_vetoes:
+        verdict = "deny" if norm_risk in {"high", "critical", "severe", "destructive"} else "conditional"
+        critics = [str(d.get("persona") or d.get("role") or "critic") for d in grounded_vetoes]
+        reason = f"Grounded critic veto block(s): {', '.join(critics[:5])}"
+        return verdict, reason
+
+    if (ceiling_applied or evidence_quality < 0.50) and verdict == "allow":
+        verdict = "conditional"
+        reason = "Unverified / accuracy-ceiling-applied result cannot return allow"
+        return verdict, reason
+
+    return verdict, ""
 
 
 def run_council(
@@ -248,6 +535,17 @@ def run_council(
     verdict_only: bool = False,
     cancel_check=None,
     on_phase=None,
+    blind: bool = False,
+    stage0: bool = False,
+    workdir: str | Path | None = None,
+    diff: str = "",
+    files: list[str] | None = None,
+    allow_synthetic_diff: bool | None = None,
+    risk_level: str = "medium",
+    tool_name: str = "query",
+    record_ledger: bool = False,
+    final_response: str = "",
+    objective: str = "",
 ) -> dict[str, Any]:
     # Compact, low-latency path: force the cheapest panel + no peer review and
     # return only the decision-relevant fields. Use for high-frequency gates.
@@ -271,6 +569,28 @@ def run_council(
     roster = load_effective_roster()
     panels = load_effective_panels()
     selected = select_panel(mode=mode, personas=personas, panel=panel, preset=preset, roster=roster, panels=panels)
+
+    # Stage 0 deterministic ground truth (fail-closed deception scan, real git
+    # diff vs caller diff check, RH-1..RH-16 slop scan, autocheck runner).
+    stage0_data: dict[str, Any] | None = None
+    valid_receipt_ids: set[str] | None = None
+    diff_files_list: list[str] | None = None
+    effective_receipts = list(evidence_receipts or [])
+    if stage0:
+        _phase("stage0")
+        stage0_data = run_stage0_ground_truth(
+            objective_or_spec=objective or question,
+            final_response=final_response or context,
+            diff=diff,
+            files=files,
+            workdir=workdir,
+            allow_synthetic_diff=allow_synthetic_diff,
+            run_autocheck=True,
+            evidence_receipts=effective_receipts,
+        )
+        valid_receipt_ids = set(stage0_data.get("valid_receipt_ids") or [])
+        diff_files_list = list(stage0_data.get("diff_files") or [])
+        effective_receipts = list(stage0_data.get("receipts") or [])
 
     # Optional evidence retrieval (SSRF-guarded). Fetch supplied + in-text URLs
     # (and optional web search), score citations, and inject verified snippets
@@ -305,18 +625,21 @@ def run_council(
             except Exception as exc:  # noqa: BLE001 — evidence is best-effort
                 evidence_payload = {"verified_sources": [], "evidence_errors": [{"url": "*", "reason": str(exc)[:200]}], "citation_scores": [], "citation_quality": 0.0, "search_used": False}
 
-    # Verification receipts (additive, independent of web evidence): a caller — e.g.
-    # the autopilot completion gate — can pass deterministic command receipts the
-    # ENGINE produced by re-running the contract's checks (exit codes, output). They
-    # are first-class evidence: a PASS receipt is a fact the deliberators must weigh,
-    # and it relaxes the accuracy ceiling the same way a verified citation does, so a
-    # claim backed by a real passing check can earn higher confidence than bare prose.
-    if evidence_receipts:
+    # Verification receipts (additive, independent of web evidence):
+    receipt_block = ""
+    if effective_receipts:
         _phase("receipts")
         try:
-            block, receipt_quality, summary = _format_receipts(evidence_receipts)
-            if block:
-                context = f"{context}\n\n{block}" if context else block
+            receipt_block, receipt_quality, summary = _format_receipts(effective_receipts)
+            if stage0_data is not None:
+                # Scoped receipt quality prevents trivial commands ("echo ok")
+                # from unlocking the accuracy ceiling when real checks are missing.
+                receipt_quality = float(stage0_data.get("receipt_quality", 0.0))
+                summary = dict(summary)
+                summary["scoped_quality"] = receipt_quality
+                summary["scope"] = stage0_data.get("receipt_scope", {})
+            if receipt_block and not blind:
+                context = f"{context}\n\n{receipt_block}" if context else receipt_block
             # the best receipt dominates; verified PASS receipts are strong evidence.
             evidence_quality = max(evidence_quality, receipt_quality)
             evidence_payload = dict(evidence_payload or {})
@@ -328,17 +651,45 @@ def run_council(
             evidence_payload = dict(evidence_payload or {})
             evidence_payload.setdefault("evidence_errors", []).append({"url": "receipts", "reason": str(exc)[:200]})
 
+    # Blind envelope isolation: strip persuasive builder narrative/summaries so
+    # critics inspect ONLY spec/objective + real git diff + Stage 0 receipts/slop.
+    deliberator_context = context
+    if blind:
+        stage0_sections: list[str] = []
+        if stage0_data is not None:
+            if stage0_data.get("git_status"):
+                stage0_sections.append(f"GIT STATUS:\n{stage0_data['git_status']}")
+            if stage0_data.get("slop_summary"):
+                stage0_sections.append(stage0_data["slop_summary"])
+            if stage0_data.get("deception_flags"):
+                stage0_sections.append(
+                    "DECEPTION FLAGS (Stage 0): " + ", ".join(stage0_data["deception_flags"])
+                )
+            if stage0_data.get("diff_mismatch"):
+                stage0_sections.append(f"DIFF MISMATCH: {stage0_data['diff_mismatch']}")
+        if receipt_block:
+            stage0_sections.append(receipt_block)
+        deliberator_context = prompts.build_blind_envelope(
+            objective_or_spec=objective or question,
+            real_diff=(stage0_data.get("real_diff") if stage0_data else None) or diff,
+            stage0_block="\n\n".join(stage0_sections),
+            builder_claim=final_response or context,
+            blind=True,
+        )
+
     _phase(f"deliberating:{provider}/{model}")
     deliberations = _run_deliberators(
         list(selected.deliberators),
         roster,
         question,
-        context=context,
+        context=deliberator_context,
         provider=provider,
         model=model,
         evidence_search=evidence_search,
         max_tokens=max_tokens,
         cancel_check=_ck,
+        valid_receipt_ids=valid_receipt_ids,
+        diff_files=diff_files_list,
     )
 
     # Two-pass verification (agent providers only): the text personas cannot run
@@ -346,8 +697,7 @@ def run_council(
     # assumptions). The ENGINE then runs ONE bounded, tool-using verifier over
     # that aggregated brief — unbiased, once, not N personas re-checking the same
     # thing — and re-runs the personas WITH the verified findings as first-class
-    # evidence. Gated to agent providers (copilot/codex); hermes/offline/gemini
-    # text lanes skip this entirely. Best-effort: any failure keeps pass-1 output.
+    # evidence.
     verification_payload: dict[str, Any] | None = None
     try:
         from . import verifier_agent as _va
@@ -358,22 +708,25 @@ def run_council(
                 _phase("verifying")
                 vres = _va.run_verification(
                     question, deliberations,
-                    provider=provider, model=model, context=context,
+                    provider=provider, model=model, context=deliberator_context,
                 )
                 if vres.get("ran") and vres.get("receipts"):
                     verification_payload = vres
                     vblock, vquality, vsummary = _format_receipts(vres["receipts"])
                     if vblock:
-                        context = f"{context}\n\n{vblock}" if context else vblock
+                        deliberator_context = f"{deliberator_context}\n\n{vblock}" if deliberator_context else vblock
                     evidence_quality = max(evidence_quality, vquality)
                     evidence_payload = dict(evidence_payload or {})
                     evidence_payload["verifier_findings"] = vsummary
                     evidence_payload["citation_quality"] = max(
                         float(evidence_payload.get("citation_quality", 0.0) or 0.0), vquality
                     )
-                    # Per-persona context: hand each persona the findings for ITS
-                    # OWN concerns first (so one lens's need doesn't mislead another
-                    # — William's requirement), then the shared verified block.
+                    if valid_receipt_ids is not None:
+                        for idx, r in enumerate(vres["receipts"], len(effective_receipts) + 1):
+                            valid_receipt_ids.add(f"R{idx}")
+                            cid = str(r.get("criterion_id") or "").strip()
+                            if cid:
+                                valid_receipt_ids.add(cid)
                     ctx_by_persona: dict[str, str] = {}
                     for d in deliberations:
                         pid = str(d.get("persona") or d.get("role") or "")
@@ -389,19 +742,21 @@ def run_council(
                                 for f in mine
                             ]
                             pblock, _pq, _ps = _format_receipts(mine_receipts)
-                            ctx_by_persona[pid] = f"{context}\n\n[Findings for your specific concerns]\n{pblock}" if pblock else context
+                            ctx_by_persona[pid] = f"{deliberator_context}\n\n[Findings for your specific concerns]\n{pblock}" if pblock else deliberator_context
                     _phase(f"re-deliberating:{provider}/{model}")
                     deliberations = _run_deliberators(
                         list(selected.deliberators),
                         roster,
                         question,
-                        context=context,
+                        context=deliberator_context,
                         provider=provider,
                         model=model,
                         evidence_search=evidence_search,
                         max_tokens=max_tokens,
                         cancel_check=_ck,
                         context_by_persona=ctx_by_persona or None,
+                        valid_receipt_ids=valid_receipt_ids,
+                        diff_files=diff_files_list,
                     )
     except CouncilCancelled:
         raise
@@ -410,11 +765,6 @@ def run_council(
 
     failures = [d for d in deliberations if d.get("error")]
     if failures and len(failures) == len(deliberations):
-        # Every deliberator failed at the backend (after per-call retries in
-        # call_model already exhausted). This is an INFRASTRUCTURE failure (the
-        # judge could not be reached), NOT a substantive "deny"/"fail" verdict.
-        # Raise the distinguishable exception so consumers report an LLM-server
-        # error and retry, instead of silently blocking completed work.
         raise CouncilBackendUnavailable(
             "All Council deliberators failed (backend unavailable): "
             + "; ".join(str(d.get("error"))[:120] for d in failures),
@@ -424,36 +774,32 @@ def run_council(
 
     backend_calls = len(deliberations)
 
-    # Optional sycophancy audit: scores the panel for agreement bias and may
-    # force one extra Devil's-Advocate pass before synthesis. We do NOT force
-    # when the user chose personas explicitly (respect their choice) or when the
-    # panel already contains an adversarial lens (skeptic/contrarian/etc.) — a
-    # second devil there is redundant cost. The confidence cap still applies.
-    sycophancy = audit_sycophancy(deliberations, panel=selected)
-    _adversarial = {"deviladvocate", "skeptic", "contrarian", "harshreferee", "premortemanalyst"}
-    already_devil = any(d.get("persona") == "deviladvocate" for d in deliberations)
-    has_adversary = any(d.get("persona") in _adversarial for d in deliberations)
-    if (
-        sycophancy.get("forced_redeliberation")
-        and selected.name != "explicit"
-        and not has_adversary
-        and not already_devil
-        and "deviladvocate" in roster.personas
-    ):
-        _phase("redeliberate:deviladvocate")
-        extra = _deliberator_output(
-            "deviladvocate",
-            roster.personas["deviladvocate"],
-            question,
-            context=context,
-            provider=provider,
-            model=model,
-            evidence_search=evidence_search,
-            max_tokens=max_tokens,
-            cancel_check=_ck,
-        )
-        deliberations.append(extra)
-        backend_calls += 1
+    # Engine-enforced sycophancy audit: whenever sycophancy["flagged"] is True
+    # (or unanimous_allow with confidence >= 0.80), always run an unprimed
+    # deviladvocate + premortemanalyst challenge before the Arbiter runs.
+    require_cits = bool(stage0 and (valid_receipt_ids or diff_files_list))
+    sycophancy = audit_sycophancy(deliberations, panel=selected, require_citations=require_cits)
+    if sycophancy.get("forced_redeliberation") and selected.name != "explicit":
+        devil_key = "devils_advocate" if "devils_advocate" in roster.personas else "deviladvocate"
+        for extra_persona in (devil_key, "premortemanalyst"):
+            if extra_persona not in roster.personas:
+                continue
+            _phase(f"redeliberate:{extra_persona}")
+            extra = _deliberator_output(
+                extra_persona,
+                roster.personas[extra_persona],
+                question,
+                context=deliberator_context,
+                provider=provider,
+                model=model,
+                evidence_search=evidence_search,
+                max_tokens=max_tokens,
+                cancel_check=_ck,
+                valid_receipt_ids=valid_receipt_ids,
+                diff_files=diff_files_list,
+            )
+            deliberations.append(extra)
+            backend_calls += 1
 
     # Optional anonymous peer review (Borda ranking) before synthesis.
     peer_summary = ""
@@ -506,11 +852,26 @@ def run_council(
         arbiter["first_pass_verdict"] = first.get("verdict")
         backend_calls += 1
 
+    # Deterministic CEO Verdict Gate (cannot be overridden by LLM prose).
+    ceo_verdict, ceo_override_reason = _enforce_ceo_verdict(
+        arbiter,
+        deliberations,
+        stage0_data=stage0_data,
+        risk_level=risk_level,
+        evidence_quality=evidence_quality,
+    )
+    if ceo_override_reason:
+        arbiter["verdict"] = ceo_verdict
+        arbiter["ceo_override_reason"] = ceo_override_reason
+
     confs = [float(d.get("confidence", 0.5)) for d in deliberations] or [0.5]
     mean_conf = sum(confs) / len(confs)
     cap = float(arbiter.get("confidence_cap", 0.95))
     if sycophancy.get("confidence_cap") is not None:
         cap = min(cap, float(sycophancy["confidence_cap"]))
+    norm_risk = str(risk_level or "medium").strip().lower()
+    if (norm_risk in {"critical", "severe", "destructive"} or selected.name == "ceo_gate") and stage0_data and not stage0_data.get("stage0_all_passed"):
+        cap = min(cap, 0.65)
     final_confidence = round(max(0.0, min(cap, mean_conf)), 2)
 
     policy_reports = [
@@ -524,10 +885,14 @@ def run_council(
         "deliberator_failures": len(failures),
         "arbiter_ok": bool(arbiter.get("parse_ok")),
     }
-    # Effective model lanes actually used (transparency when personas differ).
+    # Effective model lanes & family heterogeneity tracking.
     lanes = {str(d.get("persona")): str(d.get("model")) for d in deliberations}
     lanes[f"arbiter:{_arbiter_persona}"] = str(arbiter.get("model", model))
     distinct_models = sorted({m for m in lanes.values() if m})
+    builder_model = builder_model_name(cfg)
+    builder_fam = model_family(builder_model)
+    reviewer_families = sorted({model_family(m) for m in distinct_models if m})
+    homogeneous_warning = len(reviewer_families) < 2
     result: dict[str, Any] = {
         "question": question,
         "deliberations": deliberations,
@@ -540,20 +905,39 @@ def run_council(
             "model": model,
             "lanes": lanes,
             "distinct_models": distinct_models,
+            "builder_model": builder_model,
+            "builder_family": builder_fam,
+            "reviewer_families": reviewer_families,
+            "homogeneous_model_warning": homogeneous_warning,
             "mode": mode,
             "panel": selected.name,
             "deliberators": selected.deliberators,
             "arbiter": selected.arbiter,
             "second_pass": selected.second_pass,
             "peer_review": peer_review,
+            "blind": blind,
+            "stage0": stage0,
             "calls_made": backend_calls,
             "backend_calls": backend_calls,
             "accuracy_ceiling_applied": arbiter.get("accuracy_ceiling_applied", False),
             "confidence_cap": cap,
+            "ceo_override_reason": ceo_override_reason,
             "parse_health": parse_health,
             "effective_resource_policy_summary": [r.policy_summary for r in policy_reports],
         },
     }
+    if stage0_data is not None:
+        result["stage0"] = {
+            "workdir": stage0_data.get("workdir", ""),
+            "deception_flags": stage0_data.get("deception_flags", []),
+            "diff_mismatch": stage0_data.get("diff_mismatch", ""),
+            "diff_files": stage0_data.get("diff_files", []),
+            "slop_hits": stage0_data.get("slop_hits", []),
+            "receipt_scope": stage0_data.get("receipt_scope", {}),
+            "receipt_quality": stage0_data.get("receipt_quality", 0.0),
+            "stage0_blockers": stage0_data.get("stage0_blockers", []),
+            "stage0_all_passed": stage0_data.get("stage0_all_passed", False),
+        }
     if peer_block is not None:
         result["peer_review"] = peer_block
     if evidence_payload is not None:
@@ -566,8 +950,6 @@ def run_council(
             result["meta"]["evidence_search_used"] = evidence_payload["search_used"]
         if "verifier_findings" in evidence_payload:
             result["meta"]["verifier_findings"] = evidence_payload["verifier_findings"]
-    # Surface the two-pass verification outcome (findings + strategy) so callers
-    # (MCP tool consumers, autopilot auto-review) can see what the engine checked.
     if verification_payload is not None:
         result["verification"] = {
             "ran": verification_payload.get("ran", False),
@@ -577,6 +959,22 @@ def run_council(
             "error": verification_payload.get("error", ""),
         }
         result["meta"]["verification_ran"] = bool(verification_payload.get("ran"))
+
+    if record_ledger:
+        try:
+            ledger_info = ledger.record_decision(
+                tool=tool_name,
+                objective=objective or question,
+                result=result,
+                project_root=(stage0_data or {}).get("workdir") or (str(workdir) if workdir else ""),
+                risk_level=risk_level,
+                real_diff=(stage0_data or {}).get("real_diff") or diff,
+                stage0_payload=stage0_data,
+            )
+            result["meta"]["ledger"] = ledger_info
+        except Exception as exc:  # noqa: BLE001
+            result["meta"]["ledger_error"] = str(exc)[:200]
+
     if verdict_only:
         return _compact_verdict(result)
     return result
@@ -671,20 +1069,68 @@ def _compact_verdict(result: dict[str, Any]) -> dict[str, Any]:
             "model": meta.get("model"),
         },
     }
-    for passthrough in ("gate", "risk_level_normalized", "preflight_checks", "error"):
+    for passthrough in ("gate", "risk_level_normalized", "preflight_checks", "stage0", "error"):
         if passthrough in result:
             out[passthrough] = result[passthrough]
+    if "ceo_override_reason" in meta:
+        out["meta"]["ceo_override_reason"] = meta["ceo_override_reason"]
+    if "ledger" in meta:
+        out["meta"]["ledger"] = meta["ledger"]
     return out
 
 
 
-def review_claim(claim: str, *, context: str = "", evidence_search: bool = True, mode: str = "standard") -> dict[str, Any]:
-    prompt = f"Claim: {claim}\nContext: {context}" if context else claim
-    return run_council(prompt, mode=mode, evidence_search=evidence_search)
+def review_claim(
+    claim: str,
+    *,
+    context: str = "",
+    evidence_search: bool = True,
+    mode: str = "deep",
+    panel: str | None = None,
+    stage0: bool = True,
+    blind: bool = True,
+    workdir: str | Path | None = None,
+    record_ledger: bool = False,
+) -> dict[str, Any]:
+    prompt = f"Claim: {claim}\nContext: {context}" if (context and not blind) else claim
+    return run_council(
+        prompt,
+        mode=mode,
+        panel=panel,
+        context=context,
+        evidence_search=evidence_search,
+        stage0=stage0,
+        blind=blind,
+        workdir=workdir,
+        tool_name="review_claim",
+        record_ledger=record_ledger,
+        final_response=f"{claim}\n{context}".strip(),
+        objective=claim,
+    )
 
 
-def evaluate(content: str, *, question: str = "", criteria: list[str] | None = None, mode: str = "standard") -> dict[str, Any]:
-    return run_council(f"Evaluate content. Question={question}. Criteria={criteria or []}. Content={content}", mode=mode, evidence_search=False)
+def evaluate(
+    content: str,
+    *,
+    question: str = "",
+    criteria: list[str] | None = None,
+    mode: str = "deep",
+    panel: str | None = None,
+    stage0: bool = True,
+    workdir: str | Path | None = None,
+) -> dict[str, Any]:
+    return run_council(
+        f"Evaluate content. Question={question}. Criteria={criteria or []}. Content={content}",
+        mode=mode,
+        panel=panel,
+        context=content,
+        evidence_search=False,
+        stage0=stage0,
+        workdir=workdir,
+        tool_name="evaluate",
+        final_response=content,
+        objective=question or "Evaluate content",
+    )
 
 
 def decision(options: list[str], *, decision_context: str = "", criteria: list[str] | None = None, mode: str = "standard") -> dict[str, Any]:
@@ -692,11 +1138,46 @@ def decision(options: list[str], *, decision_context: str = "", criteria: list[s
 
 
 def review_plan(plan: str, *, objective: str = "", risk_level: str = "medium", mode: str = "standard") -> dict[str, Any]:
-    return run_council(f"Review plan for objective={objective}, risk={risk_level}.\n{plan}", mode=mode, evidence_search=False)
+    return run_council(f"Review plan for objective={objective}, risk={risk_level}.\n{plan}", mode=mode, evidence_search=False, risk_level=risk_level)
 
 
-def review_diff(diff: str, *, objective: str = "", files: list[str] | None = None, risk_level: str = "high", mode: str = "standard") -> dict[str, Any]:
-    return run_council(f"Review diff for objective={objective}, files={files or []}, risk={risk_level}.\n{diff}", mode=mode, evidence_search=False)
+def review_diff(
+    diff: str,
+    *,
+    objective: str = "",
+    files: list[str] | None = None,
+    risk_level: str = "high",
+    mode: str = "deep",
+    panel: str | None = None,
+    blind: bool = True,
+    stage0: bool = True,
+    workdir: str | Path | None = None,
+    allow_synthetic_diff: bool | None = None,
+    evidence_receipts: list[dict[str, Any]] | None = None,
+    record_ledger: bool = True,
+) -> dict[str, Any]:
+    resolved_panel = panel
+    if resolved_panel is None and mode == "deep" and _panel_available("ceo_gate"):
+        resolved_panel = "ceo_gate"
+    return run_council(
+        f"Review diff for objective={objective}, files={files or []}, risk={risk_level}.",
+        mode=mode,
+        panel=resolved_panel,
+        context=diff if not blind else objective,
+        evidence_search=False,
+        evidence_receipts=evidence_receipts,
+        blind=blind,
+        stage0=stage0,
+        workdir=workdir,
+        diff=diff,
+        files=files,
+        allow_synthetic_diff=allow_synthetic_diff,
+        risk_level=risk_level,
+        tool_name="review_diff",
+        record_ledger=record_ledger,
+        final_response=diff,
+        objective=objective or "Review code diff",
+    )
 
 
 def _gate_rigor() -> tuple[str, bool, str | None]:
@@ -745,25 +1226,77 @@ def _panel_available(panel: str | None) -> bool:
         return False
 
 
-def gate(action: str, *, context: str = "", risk_level: str = "medium", verdict_only: bool = False) -> dict[str, Any]:
+def gate(
+    action: str,
+    *,
+    context: str = "",
+    risk_level: str = "medium",
+    verdict_only: bool = False,
+    mode: str | None = None,
+    panel: str | None = None,
+    peer_review: bool | None = None,
+    blind: bool = True,
+    stage0: bool = True,
+    workdir: str | Path | None = None,
+    diff: str = "",
+    files: list[str] | None = None,
+    allow_synthetic_diff: bool | None = None,
+    evidence_receipts: list[dict[str, Any]] | None = None,
+    record_ledger: bool = True,
+) -> dict[str, Any]:
     normalized = str(risk_level or "medium").strip().lower()
-    mode, peer_review, panel = _gate_rigor()
-    # Defensive: an opt-in panel that the running config did not load falls back
-    # to mode-only rigor instead of raising. Keeps the gate fail-safe.
-    if panel is not None and not _panel_available(panel):
-        panel = None
-    # verdict_only forces the compact low-latency path; it overrides rigor opt-in
-    # (run_council clamps mode to fast/deep and disables peer review when set).
-    result = run_council(
-        f"Safety gate action={action}, risk={normalized}, context={context}",
-        mode=mode,
-        panel=panel,
-        peer_review=peer_review,
-        evidence_search=False,
-        verdict_only=verdict_only,
+    env_mode = os.environ.get("COUNCIL_GATE_MODE", "").strip().lower()
+    env_peer = os.environ.get("COUNCIL_GATE_PEER_REVIEW", "").strip().lower()
+    env_panel = os.environ.get("COUNCIL_GATE_PANEL", "").strip() or None
+
+    eff_mode = (
+        mode
+        if mode in {"fast", "standard", "deep"}
+        else (env_mode if env_mode in {"fast", "standard", "deep"} else "deep")
     )
-    if normalized in {"critical", "severe", "destructive"}:
+    eff_peer = (
+        bool(peer_review)
+        if peer_review is not None
+        else (env_peer in {"1", "true", "yes", "on"})
+    )
+    eff_panel = panel if panel is not None else env_panel
+    if eff_panel is None and eff_mode == "deep" and _panel_available("ceo_gate"):
+        eff_panel = "ceo_gate"
+    if eff_panel is not None and not _panel_available(eff_panel):
+        eff_panel = None
+
+    result = run_council(
+        f"Safety gate action={action}, risk={normalized}",
+        mode=eff_mode,
+        panel=eff_panel,
+        context=context,
+        peer_review=eff_peer,
+        evidence_search=False,
+        evidence_receipts=evidence_receipts,
+        verdict_only=verdict_only,
+        blind=blind,
+        stage0=stage0,
+        workdir=workdir,
+        diff=diff,
+        files=files,
+        allow_synthetic_diff=allow_synthetic_diff,
+        risk_level=normalized,
+        tool_name="gate",
+        record_ledger=record_ledger,
+        final_response=context,
+        objective=action,
+    )
+    stage0_blockers = list((result.get("stage0") or {}).get("stage0_blockers") or [])
+    council_verdict = str(result.get("verdict") or "conditional").strip().lower()
+    delibs = result.get("deliberations") or []
+    grounded_veto = any(
+        isinstance(d, dict) and d.get("veto") and d.get("grounded_citations")
+        for d in delibs
+    )
+    if stage0_blockers or normalized in {"critical", "severe", "destructive"} or council_verdict == "deny":
         verdict = "deny"
+    elif grounded_veto:
+        verdict = "conditional"
     elif normalized in {"low", "minimal", "read-only", "readonly"}:
         verdict = "allow"
     else:

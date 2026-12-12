@@ -51,14 +51,99 @@ def _normalize_tool_name(name: str) -> str:
 
 def _tool_schemas_canonical() -> list[dict[str, Any]]:
     text_prop = {"type": "string"}
+    bool_prop = {"type": "boolean"}
     return [
-        _schema("query", "Persona-first adversarial Council deliberation", {"question": text_prop, "mode": text_prop, "panel": text_prop, "preset": text_prop, "evidence_search": {"type": "boolean"}, "evidence_urls": {"type": "array", "items": text_prop}, "peer_review": {"type": "boolean"}, "verdict_only": {"type": "boolean"}, "max_tokens": {"type": "integer"}, "personas": {"type": "array", "items": text_prop}}, ["question"]),
-        _schema("review_claim", "Fact-check or stress-test a claim", {"claim": text_prop, "context": text_prop, "mode": text_prop, "evidence_search": {"type": "boolean"}}, ["claim"]),
-        _schema("evaluate", "Evaluate content quality", {"content": text_prop, "question": text_prop, "criteria": {"type": "array", "items": text_prop}, "mode": text_prop}, ["content"]),
+        _schema(
+            "query",
+            "Persona-first adversarial Council deliberation",
+            {
+                "question": text_prop,
+                "mode": text_prop,
+                "panel": text_prop,
+                "preset": text_prop,
+                "evidence_search": bool_prop,
+                "evidence_urls": {"type": "array", "items": text_prop},
+                "peer_review": bool_prop,
+                "verdict_only": bool_prop,
+                "max_tokens": {"type": "integer"},
+                "personas": {"type": "array", "items": text_prop},
+                "blind": bool_prop,
+                "stage0": bool_prop,
+                "workdir": text_prop,
+            },
+            ["question"],
+        ),
+        _schema(
+            "review_claim",
+            "Fact-check or stress-test a claim",
+            {
+                "claim": text_prop,
+                "context": text_prop,
+                "mode": text_prop,
+                "panel": text_prop,
+                "evidence_search": bool_prop,
+                "blind": bool_prop,
+                "stage0": bool_prop,
+                "workdir": text_prop,
+                "record_ledger": bool_prop,
+            },
+            ["claim"],
+        ),
+        _schema(
+            "evaluate",
+            "Evaluate content quality",
+            {
+                "content": text_prop,
+                "question": text_prop,
+                "criteria": {"type": "array", "items": text_prop},
+                "mode": text_prop,
+                "panel": text_prop,
+                "stage0": bool_prop,
+                "workdir": text_prop,
+            },
+            ["content"],
+        ),
         _schema("decision", "Compare options and recommend a decision", {"options": {"type": "array", "items": text_prop}, "decision_context": text_prop, "criteria": {"type": "array", "items": text_prop}, "mode": text_prop}, ["options"]),
         _schema("review_plan", "Review an implementation/execution plan", {"plan": text_prop, "objective": text_prop, "risk_level": text_prop, "mode": text_prop}, ["plan"]),
-        _schema("review_diff", "Review a code diff", {"diff": text_prop, "objective": text_prop, "files": {"type": "array", "items": text_prop}, "risk_level": text_prop, "mode": text_prop}, ["diff"]),
-        _schema("gate", "Quick safety gate", {"action": text_prop, "context": text_prop, "risk_level": text_prop, "verdict_only": {"type": "boolean"}}, ["action"]),
+        _schema(
+            "review_diff",
+            "Review a code diff with Stage 0 ground truth and blind isolation",
+            {
+                "diff": text_prop,
+                "objective": text_prop,
+                "files": {"type": "array", "items": text_prop},
+                "risk_level": text_prop,
+                "mode": text_prop,
+                "panel": text_prop,
+                "blind": bool_prop,
+                "stage0": bool_prop,
+                "workdir": text_prop,
+                "allow_synthetic_diff": bool_prop,
+                "record_ledger": bool_prop,
+            },
+            ["diff"],
+        ),
+        _schema(
+            "gate",
+            "Adversarial True-CEO safety and completion gate",
+            {
+                "action": text_prop,
+                "context": text_prop,
+                "risk_level": text_prop,
+                "verdict_only": bool_prop,
+                "mode": text_prop,
+                "panel": text_prop,
+                "peer_review": bool_prop,
+                "blind": bool_prop,
+                "stage0": bool_prop,
+                "workdir": text_prop,
+                "diff": text_prop,
+                "files": {"type": "array", "items": text_prop},
+                "allow_synthetic_diff": bool_prop,
+                "record_ledger": bool_prop,
+            },
+            ["action"],
+        ),
         _schema("preflight", "Structured risky-action preflight", {"action": text_prop, "context": text_prop, "risk_level": text_prop, "checks": {"type": "array", "items": text_prop}}, ["action"]),
     ]
 
@@ -84,13 +169,43 @@ def _call_tool_inprocess(name: str, args: dict[str, Any]) -> dict[str, Any]:
     canonical short names and legacy ``council_*`` aliases alike.
     """
     mapping: dict[str, Callable[..., dict[str, Any]]] = {
-        "query": lambda **kw: run_council(kw.get("question", ""), mode=kw.get("mode", "standard"), panel=kw.get("panel"), preset=kw.get("preset"), personas=kw.get("personas"), peer_review=kw.get("peer_review", False), max_tokens=int(kw.get("max_tokens", 2000)), evidence_search=kw.get("evidence_search", True), evidence_urls=kw.get("evidence_urls"), verdict_only=kw.get("verdict_only", False)),
+        "query": lambda **kw: run_council(
+            kw.get("question", ""),
+            mode=kw.get("mode", "standard"),
+            panel=kw.get("panel"),
+            preset=kw.get("preset"),
+            personas=kw.get("personas"),
+            peer_review=kw.get("peer_review", False),
+            max_tokens=int(kw.get("max_tokens", 2000)),
+            evidence_search=kw.get("evidence_search", True),
+            evidence_urls=kw.get("evidence_urls"),
+            verdict_only=kw.get("verdict_only", False),
+            blind=kw.get("blind", False),
+            stage0=kw.get("stage0", False),
+            workdir=kw.get("workdir"),
+        ),
         "review_claim": review_claim,
         "evaluate": evaluate,
         "decision": decision,
         "review_plan": review_plan,
         "review_diff": review_diff,
-        "gate": lambda **kw: gate(kw.get("action", ""), context=kw.get("context", ""), risk_level=kw.get("risk_level", "medium"), verdict_only=kw.get("verdict_only", False)),
+        "gate": lambda **kw: gate(
+            kw.get("action", ""),
+            context=kw.get("context", ""),
+            risk_level=kw.get("risk_level", "medium"),
+            verdict_only=kw.get("verdict_only", False),
+            mode=kw.get("mode"),
+            panel=kw.get("panel"),
+            peer_review=kw.get("peer_review"),
+            blind=kw.get("blind", True),
+            stage0=kw.get("stage0", True),
+            workdir=kw.get("workdir"),
+            diff=kw.get("diff", ""),
+            files=kw.get("files"),
+            allow_synthetic_diff=kw.get("allow_synthetic_diff"),
+            evidence_receipts=kw.get("evidence_receipts"),
+            record_ledger=kw.get("record_ledger", True),
+        ),
         "preflight": preflight,
     }
     canonical = _normalize_tool_name(name)
@@ -146,13 +261,45 @@ def _register_tools(mcp) -> None:
     """Register the 8 canonical short-named tools, plus legacy ``council_*``
     aliases when COUNCIL_LEGACY_TOOL_NAMES is enabled (default on)."""
 
-    def query(question: str, mode: str = "standard", evidence_search: bool = True, evidence_urls: list[str] | None = None, personas: list[str] | None = None, panel: str | None = None, preset: str | None = None, peer_review: bool = False, verdict_only: bool = False, max_tokens: int = 2000) -> str:
+    def query(
+        question: str,
+        mode: str = "standard",
+        evidence_search: bool = True,
+        evidence_urls: list[str] | None = None,
+        personas: list[str] | None = None,
+        panel: str | None = None,
+        preset: str | None = None,
+        peer_review: bool = False,
+        verdict_only: bool = False,
+        max_tokens: int = 2000,
+        blind: bool = False,
+        stage0: bool = False,
+        workdir: str | None = None,
+    ) -> str:
         return json.dumps(call_tool("query", locals()), ensure_ascii=False)
 
-    def review_claim(claim: str, context: str = "", evidence_search: bool = True, mode: str = "standard") -> str:
+    def review_claim(
+        claim: str,
+        context: str = "",
+        evidence_search: bool = True,
+        mode: str = "deep",
+        panel: str | None = None,
+        stage0: bool = True,
+        blind: bool = True,
+        workdir: str | None = None,
+        record_ledger: bool = False,
+    ) -> str:
         return json.dumps(call_tool("review_claim", locals()), ensure_ascii=False)
 
-    def evaluate(content: str, question: str = "", criteria: list[str] | None = None, mode: str = "standard") -> str:
+    def evaluate(
+        content: str,
+        question: str = "",
+        criteria: list[str] | None = None,
+        mode: str = "deep",
+        panel: str | None = None,
+        stage0: bool = True,
+        workdir: str | None = None,
+    ) -> str:
         return json.dumps(call_tool("evaluate", locals()), ensure_ascii=False)
 
     def decision(options: list[str], decision_context: str = "", criteria: list[str] | None = None, mode: str = "standard") -> str:
@@ -161,10 +308,37 @@ def _register_tools(mcp) -> None:
     def review_plan(plan: str, objective: str = "", risk_level: str = "medium", mode: str = "standard") -> str:
         return json.dumps(call_tool("review_plan", locals()), ensure_ascii=False)
 
-    def review_diff(diff: str, objective: str = "", files: list[str] | None = None, risk_level: str = "high", mode: str = "standard") -> str:
+    def review_diff(
+        diff: str,
+        objective: str = "",
+        files: list[str] | None = None,
+        risk_level: str = "high",
+        mode: str = "deep",
+        panel: str | None = None,
+        blind: bool = True,
+        stage0: bool = True,
+        workdir: str | None = None,
+        allow_synthetic_diff: bool | None = None,
+        record_ledger: bool = True,
+    ) -> str:
         return json.dumps(call_tool("review_diff", locals()), ensure_ascii=False)
 
-    def gate(action: str, context: str = "", risk_level: str = "medium", verdict_only: bool = False) -> str:
+    def gate(
+        action: str,
+        context: str = "",
+        risk_level: str = "medium",
+        verdict_only: bool = False,
+        mode: str | None = None,
+        panel: str | None = None,
+        peer_review: bool | None = None,
+        blind: bool = True,
+        stage0: bool = True,
+        workdir: str | None = None,
+        diff: str = "",
+        files: list[str] | None = None,
+        allow_synthetic_diff: bool | None = None,
+        record_ledger: bool = True,
+    ) -> str:
         return json.dumps(call_tool("gate", locals()), ensure_ascii=False)
 
     def preflight(action: str, context: str = "", risk_level: str = "medium", checks: list[str] | None = None) -> str:

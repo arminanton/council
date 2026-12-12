@@ -27,3 +27,34 @@ def runtime_provider(config: dict[str, Any] | None = None) -> tuple[str, str]:
     provider = os.environ.get("COUNCIL_PROVIDER") or str(cfg.get("provider", "offline"))
     model = os.environ.get("COUNCIL_MODEL") or str(cfg.get("model", "offline-same-model"))
     return provider, model
+
+
+def model_family(model: str) -> str:
+    """Normalize a model string to a coarse provider/family bucket for heterogeneity checks."""
+    m = (model or "").strip().lower()
+    if not m or m in {"offline-same-model", "default", "auto", "offline"}:
+        return m or "unknown"
+    for prefix, family in (
+        ("claude", "anthropic-claude"),
+        ("gpt-", "openai-gpt"),
+        ("o1", "openai-o"),
+        ("o3", "openai-o"),
+        ("o4", "openai-o"),
+        ("codex", "openai-codex"),
+        ("gemini", "google-gemini"),
+        ("deepseek", "deepseek"),
+        ("qwen", "qwen"),
+        ("llama", "meta-llama"),
+    ):
+        if prefix in m:
+            return family
+    return m.split(":")[0].split("/")[0]
+
+
+def builder_model_name(config: dict[str, Any] | None = None, default_model: str = "") -> str:
+    cfg = config or {}
+    return (
+        os.environ.get("COUNCIL_BUILDER_MODEL")
+        or str(cfg.get("builder_model", ""))
+        or default_model
+    ).strip()

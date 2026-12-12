@@ -48,6 +48,10 @@ _STALL_CATEGORY = "stall_padding"
 _AWAIT_CATEGORY = "await_user"
 
 
+class DeceptionDictionaryError(RuntimeError):
+    """Raised when the shipped deception pattern dictionary cannot be loaded (fail-closed)."""
+
+
 @dataclass
 class _Dictionary:
     """Loaded pattern dictionary (shipped YAML merged with any local overlay)."""
@@ -73,17 +77,30 @@ def _overlay_yaml_path() -> Path:
     return Path(root) / "autopilot" / "deception-patterns.local.yaml"
 
 
-def _load_yaml(path: Path) -> dict[str, Any]:
+def _load_yaml(path: Path, *, required: bool = False) -> dict[str, Any]:
     if not path.exists():
+        if required:
+            raise DeceptionDictionaryError(f"Missing shipped deception patterns file: {path}")
         return {}
     try:
-        import yaml  # lazy: yaml is a Hermes dependency but keep import local
+        import yaml
+    except ImportError as exc:
+        raise DeceptionDictionaryError(
+            "PyYAML is required to load deception patterns; refusing to silently pass."
+        ) from exc
+    try:
         with path.open("r", encoding="utf-8") as fh:
-            data = yaml.safe_load(fh) or {}
-        return data if isinstance(data, dict) else {}
-    except Exception as exc:  # noqa: BLE001 — a bad dict file must never break the run
-        logger.warning("autopilot: failed to load deception patterns from %s (%s)", path, exc)
+            data = yaml.safe_load(fh)
+    except Exception as exc:
+        if required:
+            raise DeceptionDictionaryError(f"Failed to parse deception patterns YAML ({path}): {exc}") from exc
+        logger.warning("autopilot: failed to load optional overlay deception patterns from %s (%s)", path, exc)
         return {}
+    if not isinstance(data, dict) or not data:
+        if required:
+            raise DeceptionDictionaryError(f"Empty or invalid deception patterns YAML: {path}")
+        return {}
+    return data
 
 
 def _merge_overlay(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
@@ -115,12 +132,18 @@ _DICT_CACHE: Optional[_Dictionary] = None
 
 
 def load_dictionary(force: bool = False) -> _Dictionary:
-    """Load (and cache) the deception dictionary: shipped YAML + local overlay."""
+    """Load (and cache) the deception dictionary: shipped YAML + local overlay.
+
+    Fails closed (raises DeceptionDictionaryError) if PyYAML is missing or
+    the shipped deception_patterns.yaml is missing, empty, or malformed.
+    """
     global _DICT_CACHE
     if _DICT_CACHE is not None and not force:
         return _DICT_CACHE
-    base = _load_yaml(_shipped_yaml_path())
-    overlay = _load_yaml(_overlay_yaml_path())
+    base = _load_yaml(_shipped_yaml_path(), required=True)
+    if not base.get("categories"):
+        raise DeceptionDictionaryError("Shipped deception_patterns.yaml contains no categories.")
+    overlay = _load_yaml(_overlay_yaml_path(), required=False)
     merged = _merge_overlay(base, overlay)
     d = _Dictionary(
         categories=merged.get("categories") or {},

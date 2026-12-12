@@ -81,8 +81,15 @@ def build_parser() -> argparse.ArgumentParser:
         sp = sub.add_parser(name, help=f"Run {name}")
         sp.add_argument("text", nargs="*")
         sp.add_argument("--json", action="store_true")
-        sp.add_argument("--mode", default="standard")
-        sp.add_argument("--risk-level", default="medium")
+        sp.add_argument("--mode", default="deep" if name in {"review-claim", "evaluate", "review-diff", "gate"} else "standard")
+        sp.add_argument("--risk-level", default="high" if name == "review-diff" else "medium")
+        sp.add_argument("--panel")
+        sp.add_argument("--workdir")
+        sp.add_argument("--blind", action="store_true", default=True)
+        sp.add_argument("--no-blind", dest="blind", action="store_false")
+        sp.add_argument("--stage0", action="store_true", default=True)
+        sp.add_argument("--no-stage0", dest="stage0", action="store_false")
+        sp.add_argument("--allow-synthetic-diff", action="store_true", default=None)
 
     pr = sub.add_parser("profiles", help="Generate/sync council-* Hermes profiles + agent defs")
     pr.add_argument("action", choices=["list", "generate", "sync"], help="list | generate (stage) | sync (into HERMES_HOME)")
@@ -107,6 +114,12 @@ def build_parser() -> argparse.ArgumentParser:
     au.add_argument("key", nargs="?", help="run key (or prefix) for show")
     au.add_argument("--limit", type=int, default=20)
     au.add_argument("--json", action="store_true")
+
+    lg = sub.add_parser("ledger", help="Inspect the persistent ADR + Goal Ledger (~/.gemini/council/)")
+    lg.add_argument("action", nargs="?", default="list", choices=["list"], help="list recorded decisions")
+    lg.add_argument("--project-root", help="Filter by project root path")
+    lg.add_argument("--limit", type=int, default=20)
+    lg.add_argument("--json", action="store_true")
 
     st = sub.add_parser("stats", help="Calibration/usage stats over the run cache")
     st.add_argument("--json", action="store_true")
@@ -255,23 +268,35 @@ def main(argv: list[str] | None = None) -> int:
                 if not runs:
                     print("(no cached runs yet)")
         return 0
+    if args.command == "ledger":
+        from . import ledger as _ledger
+
+        rows = _ledger.query_ledger(project_root=args.project_root, limit=args.limit)
+        if args.json:
+            print(json.dumps({"ledger_dir": str(_ledger.get_ledger_dir()), "decisions": rows}, ensure_ascii=False, indent=2))
+        else:
+            for r in rows:
+                print(f"{r.get('created_at','?'):25} {r.get('decision_id','?'):12} {r.get('tool','?'):12} {r.get('verdict','?'):11} {r.get('confidence',0.0):.2f} {r.get('objective','')[:60]}")
+            if not rows:
+                print("(no ledger decisions recorded yet)")
+        return 0
     if args.command == "query":
         explicit_personas = [p.strip() for p in (args.personas or "").split(",") if p.strip()] or None
         _emit(run_council(args.question, mode=args.mode, panel=args.panel, preset=args.preset, personas=explicit_personas, peer_review=args.peer_review, max_tokens=args.max_tokens, evidence_search=not args.no_evidence_search), args.json)
         return 0
     text = " ".join(getattr(args, "text", [])).strip()
     if args.command == "review-claim":
-        _emit(review_claim(text, evidence_search=False, mode=args.mode), args.json)
+        _emit(review_claim(text, evidence_search=False, mode=args.mode, panel=args.panel, stage0=args.stage0, blind=args.blind, workdir=args.workdir), args.json)
     elif args.command == "evaluate":
-        _emit(evaluate(text, mode=args.mode), args.json)
+        _emit(evaluate(text, mode=args.mode, panel=args.panel, stage0=args.stage0, workdir=args.workdir), args.json)
     elif args.command == "decision":
         _emit(decision([part.strip() for part in text.split("|") if part.strip()], mode=args.mode), args.json)
     elif args.command == "review-plan":
-        _emit(review_plan(text, mode=args.mode), args.json)
+        _emit(review_plan(text, mode=args.mode, risk_level=args.risk_level), args.json)
     elif args.command == "review-diff":
-        _emit(review_diff(text, mode=args.mode), args.json)
+        _emit(review_diff(text, risk_level=args.risk_level, mode=args.mode, panel=args.panel, blind=args.blind, stage0=args.stage0, workdir=args.workdir, allow_synthetic_diff=args.allow_synthetic_diff), args.json)
     elif args.command == "gate":
-        _emit(gate(text, risk_level=args.risk_level), args.json)
+        _emit(gate(text, risk_level=args.risk_level, mode=args.mode, panel=args.panel, blind=args.blind, stage0=args.stage0, workdir=args.workdir, allow_synthetic_diff=args.allow_synthetic_diff), args.json)
     elif args.command == "preflight":
         _emit(preflight(text, risk_level=args.risk_level), args.json)
     else:

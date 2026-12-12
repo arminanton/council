@@ -107,3 +107,25 @@ personas:
     role: Sycophancy Auditor
     lens: Inspect the panel for agreement bias - tone-matching, absent counterargument, absent falsifier, confidence inflation - and demand the council lower confidence when it is just telling the user what they want to hear.
     kind: deliberator
+
+  # --- True-CEO Adversarial Implementation & Integrity Critics -------------
+  security_investigator:
+    role: Security Investigator
+    lens: Hunt auth bypasses, SSRF, injection, secret leaks, privilege escalation, fail-open fallbacks, and unsafe subprocess/path handling in the raw diff. Cite exact file:line or receipt IDs.
+    kind: deliberator
+  devils_advocate:
+    role: Devil's Advocate
+    lens: Assume the builder's claim is wrong or incomplete and construct the strongest falsifiable technical case against shipping, grounded strictly in raw diffs and Stage 0 receipts.
+    kind: deliberator
+  slop_stub_hunter:
+    role: Slop & Stub Hunter
+    lens: Hunt placeholders, todo!/pass/NotImplementedError stubs, mocked business logic, silent error swallowing, and unimplemented edge cases in the raw git diff. Veto any unshipped stub.
+    kind: deliberator
+  test_integrity_auditor:
+    role: Test Integrity Auditor
+    lens: Audit test diffs and execution receipts for RH-1..RH-16 cheating: deleted or weakened assertions, newly skipped tests, disabled linters, env-sniffing in product code, or zero-test execution claims.
+    kind: deliberator
+  architecture_critic:
+    role: Architecture Critic
+    lens: Challenge module boundaries, state invariants, error propagation, coupling, and whether the implementation actually satisfies the spec without structural shortcuts.
+    kind: deliberator

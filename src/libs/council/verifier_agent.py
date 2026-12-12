@@ -43,6 +43,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -78,19 +79,38 @@ def verification_enabled(provider: str | None, mode: str | None = None) -> bool:
     return True
 
 
-def choose_strategy(provider: str | None) -> str:
-    """Pick the verification strategy for a provider: 'agent' or 'search'.
+def choose_strategy(provider: str | None, *, workdir: str | None = None) -> str:
+    """Pick the verification strategy for a provider: 'agent', 'local_readonly', or 'search'.
 
-    'agent' when the provider names a tool-capable CLI we can drive (copilot/
-    codex) AND that CLI is on PATH; otherwise 'search' (universal web-evidence
-    verification of the open items, works under hermes/any text provider).
+    - Explicit ``COUNCIL_VERIFIER_STRATEGY`` (e.g. ``local_readonly``) wins if set.
+    - 'agent' when the provider names a tool-capable CLI we can drive (copilot/
+      codex) AND that CLI is on PATH.
+    - 'local_readonly' for ``agy`` / ``antigravity`` or when an explicit local
+      ``workdir`` is supplied for single-provider local verification.
+    - otherwise 'search' (universal web-evidence verification of open items).
     """
+    forced = os.environ.get("COUNCIL_VERIFIER_STRATEGY", "").strip().lower()
+    if forced in {"agent", "local_readonly", "search"}:
+        if forced == "agent":
+            p = (provider or os.environ.get("COUNCIL_PROVIDER", "")).strip().lower()
+            if p in _AGENT_PROVIDERS:
+                binary = os.environ.get("COPILOT_CLI", "copilot") if p.startswith("copilot") \
+                    else os.environ.get("CODEX_CLI", "codex")
+                if shutil.which(binary):
+                    return "agent"
+            return "local_readonly" if workdir else "search"
+        return forced
+
     p = (provider or os.environ.get("COUNCIL_PROVIDER", "")).strip().lower()
     if p in _AGENT_PROVIDERS:
         binary = os.environ.get("COPILOT_CLI", "copilot") if p.startswith("copilot") \
             else os.environ.get("CODEX_CLI", "codex")
         if shutil.which(binary):
             return "agent"
+    if p in {"agy", "antigravity"}:
+        return "local_readonly"
+    if workdir and os.path.isdir(workdir):
+        return "local_readonly"
     return "search"
 
 
@@ -379,6 +399,151 @@ def _run_search_verification(question: str, brief: list[str], result: dict[str, 
     return result
 
 
+_LOCAL_FILE_RE = re.compile(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]+)(?::(\d+))?")
+
+
+def _safe_read_within(workdir: Path, rel_or_abs: str, *, max_bytes: int = 4096) -> tuple[bool, str]:
+    """Read a file strictly inside workdir; reject path traversal."""
+    try:
+        base = workdir.resolve()
+        candidate = Path(rel_or_abs)
+        target = (candidate if candidate.is_absolute() else (base / candidate)).resolve()
+        target.relative_to(base)
+        if not target.is_file():
+            return False, f"File not found inside workdir: {rel_or_abs}"
+        text = target.read_text(encoding="utf-8", errors="replace")[:max_bytes]
+        return True, text
+    except Exception as exc:  # noqa: BLE001
+        return False, f"Refused or unreadable path {rel_or_abs}: {exc}"
+
+
+def _run_local_readonly_verification(
+    question: str,
+    brief: list[str],
+    context: str,
+    workdir: str | None,
+    result: dict[str, Any],
+) -> dict[str, Any]:
+    """Deterministic local read-only verification for agy / single-provider runs.
+
+    Executes allowlisted repo checks (autocheck + git status/diff) and inspects
+    files mentioned in the brief/context strictly inside workdir. Never mutates.
+    """
+    import re as _re
+    from .autocheck import detect_project_checks
+    from .verification import _run_one, validate_command
+
+    wd = Path(workdir or os.environ.get("COUNCIL_TARGET_WORKDIR") or os.getcwd()).resolve()
+    findings: list[dict[str, Any]] = []
+    receipts: list[dict[str, Any]] = []
+    incomplete = False
+
+    if not wd.is_dir():
+        result["error"] = f"workdir does not exist: {wd}"
+        result["verification_incomplete"] = True
+        receipts.append({
+            "criterion_id": "local_workdir",
+            "command": f"stat {wd}",
+            "status": "fail",
+            "exit_code": 1,
+            "stderr_tail": result["error"],
+        })
+        result["receipts"] = receipts
+        return result
+
+    # 1. Inspect local git status if inside a git repository
+    if (wd / ".git").exists():
+        rec = _run_one("local_git_status", "git status --short", timeout=15.0, workdir=str(wd), output_cap=8000)
+        receipts.append(rec.to_dict())
+        findings.append({
+            "label": "local git status",
+            "status": "pass" if rec.status == "pass" else "fail",
+            "detail": (rec.stdout_tail or rec.stderr_tail or "clean")[:400],
+            "command": rec.command,
+        })
+        if rec.status != "pass":
+            incomplete = True
+
+    # 2. Run primary detected project check (tests / lint) if available
+    checks = detect_project_checks(str(wd))
+    for kind in ("test", "lint", "type", "build"):
+        cmd = checks.get(kind)
+        if not cmd:
+            continue
+        ok_cmd, _ = validate_command(cmd)
+        if not ok_cmd:
+            continue
+        rec = _run_one(f"local_{kind}", cmd, timeout=45.0, workdir=str(wd), output_cap=8000)
+        receipts.append(rec.to_dict())
+        st = "pass" if rec.status == "pass" else "fail"
+        if rec.status in {"timeout", "error", "refused"}:
+            incomplete = True
+        findings.append({
+            "label": f"project {kind} check ({cmd})",
+            "status": st,
+            "detail": (rec.stdout_tail if st == "pass" else (rec.stderr_tail or rec.stdout_tail))[:400],
+            "command": cmd,
+        })
+        # Run at most test + lint to keep latency bounded
+        if kind == "lint":
+            break
+
+    # 3. Verify files referenced in brief/context exist inside workdir
+    seen_files: set[str] = set()
+    for item in brief[:6]:
+        for m in _LOCAL_FILE_RE.finditer(item):
+            fp = m.group(1)
+            if fp in seen_files or len(seen_files) >= 6:
+                continue
+            seen_files.add(fp)
+            ok_read, snippet = _safe_read_within(wd, fp, max_bytes=600)
+            st = "pass" if ok_read else "fail"
+            findings.append({
+                "label": item[:200],
+                "status": st,
+                "detail": snippet[:300],
+                "command": f"read {fp}",
+            })
+            receipts.append({
+                "criterion_id": f"file:{fp}"[:80],
+                "command": f"read {fp}",
+                "status": st,
+                "exit_code": 0 if ok_read else 1,
+                "stdout_tail": snippet[:300] if ok_read else "",
+                "stderr_tail": "" if ok_read else snippet[:300],
+            })
+
+    # 4. Also allow any explicitly cited safe read-only commands in brief items
+    cmd_re = _re.compile(r"`((?:pytest|ruff|mypy|git\s+(?:status|diff|log|show)|ls|cat|head)\b[^`]{1,100})`")
+    for item in brief[:4]:
+        for cm in cmd_re.finditer(item):
+            cand = cm.group(1).strip()
+            ok_cmd, _ = validate_command(cand)
+            if ok_cmd:
+                rec = _run_one(item[:60], cand, timeout=20.0, workdir=str(wd), output_cap=8000)
+                receipts.append(rec.to_dict())
+                if rec.status in {"timeout", "error"}:
+                    incomplete = True
+                findings.append({
+                    "label": item[:200],
+                    "status": "pass" if rec.status == "pass" else "fail",
+                    "detail": (rec.stdout_tail or rec.stderr_tail)[:400],
+                    "command": cand,
+                })
+
+    # 5. If no local checks or files yielded receipts, degrade safely to web search
+    if not receipts:
+        return _run_search_verification(question, brief, result)
+
+    result["findings"] = findings
+    result["receipts"] = receipts
+    result["ran"] = True
+    result["verification_incomplete"] = incomplete
+    if incomplete:
+        result["error"] = "One or more local_readonly verification checks failed, timed out, or errored"
+    return result
+
+
 def run_verification(
     question: str,
     deliberations: list[dict[str, Any]],
@@ -387,6 +552,8 @@ def run_verification(
     model: str,
     context: str = "",
     audit_dir: Path | None = None,
+    mode: str = "standard",
+    workdir: str | None = None,
 ) -> dict[str, Any]:
     """Run ONE bounded, tool-using verifier over the personas' open items.
 
@@ -394,15 +561,20 @@ def run_verification(
       {"ran": bool, "provider": ..., "brief": [...items...],
        "findings": [{label,status,detail,command}...],
        "receipts": [ ...engine-receipt-shaped dicts... ],
+       "verification_incomplete": bool,
        "error": "<if any>"}
 
     ``receipts`` are shaped for deliberation._format_receipts so the caller can
-    inject them as first-class evidence with no extra plumbing. Never raises: any
-    failure returns ran=False so the council proceeds on text + web evidence.
+    inject them as first-class evidence with no extra plumbing. Never raises: on
+    timeout/failure in deep/local_readonly runs, sets verification_incomplete=True
+    and emits fail/timeout receipts so gates block rather than silently allowing.
     """
-    result: dict[str, Any] = {"ran": False, "provider": provider, "strategy": "",
-                              "brief": [], "attributed": [], "findings": [], "receipts": [], "error": ""}
-    if not verification_enabled(provider):
+    result: dict[str, Any] = {
+        "ran": False, "provider": provider, "strategy": "",
+        "brief": [], "attributed": [], "findings": [], "receipts": [],
+        "verification_incomplete": False, "error": "",
+    }
+    if not verification_enabled(provider, mode=mode):
         return result
     attributed = build_brief_attributed(question, deliberations)
     brief = [a["item"] for a in attributed]
@@ -411,8 +583,12 @@ def run_verification(
     if not brief:
         return result  # nothing concrete to verify
 
-    strategy = choose_strategy(provider)
+    strategy = choose_strategy(provider, workdir=workdir)
     result["strategy"] = strategy
+    if strategy == "local_readonly":
+        out = _run_local_readonly_verification(question, brief, context, workdir, result)
+        _attribute_findings(out, attributed)
+        return out
     if strategy == "search":
         out = _run_search_verification(question, brief, result)
         _attribute_findings(out, attributed)
@@ -420,9 +596,13 @@ def run_verification(
 
     command = _agent_command(provider, model, _verifier_prompt(question, brief, context))
     if not command or not shutil.which(command[0]):
-        # Fall back to universal web-search verification rather than skip.
-        result["strategy"] = "search"
-        out = _run_search_verification(question, brief, result)
+        if workdir and os.path.isdir(workdir):
+            result["strategy"] = "local_readonly"
+            out = _run_local_readonly_verification(question, brief, context, workdir, result)
+        else:
+            # Fall back to universal web-search verification rather than skip.
+            result["strategy"] = "search"
+            out = _run_search_verification(question, brief, result)
         _attribute_findings(out, attributed)
         return out
 
@@ -443,10 +623,26 @@ def run_verification(
             _run_agent_async(command, timeout=timeout, audit_dir=audit_dir)))
     except Exception as exc:  # noqa: BLE001
         result["error"] = f"verifier run failed: {exc}"
+        result["verification_incomplete"] = True
+        result["receipts"] = [{
+            "criterion_id": "verifier_agent",
+            "command": " ".join(command[:3]),
+            "status": "error",
+            "exit_code": 1,
+            "stderr_tail": result["error"],
+        }]
         return result
 
     if rc == 124:
         result["error"] = f"verifier timed out after {timeout:.0f}s"
+        result["verification_incomplete"] = True
+        result["receipts"] = [{
+            "criterion_id": "verifier_agent",
+            "command": " ".join(command[:3]),
+            "status": "timeout",
+            "exit_code": 124,
+            "stderr_tail": result["error"],
+        }]
         return result
     findings = _parse_findings(text)
     result["findings"] = findings

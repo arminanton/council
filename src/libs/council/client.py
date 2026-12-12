@@ -212,6 +212,9 @@ def _offline_json(system: str, prompt: str) -> str | None:
             "best_counterargument": "The opposite recommendation may hold if a key assumption is wrong.",
             "key_points": [f"{role}: pressure-test before acting."],
             "sources": [],
+            "grounded_citations": [],
+            "veto": False,
+            "veto_reason": "",
         }
         return json.dumps(obj, ensure_ascii=False)
     return None
@@ -456,6 +459,16 @@ def _cli_command(provider: str, model: str, prompt: str) -> list[str]:
         binary = os.environ.get("GEMINI_CLI", "gemini")
         # -y/yolo bypasses approval; --skip-trust avoids folder-trust prompts.
         return [binary, "-m", model, "-y", "--skip-trust", "-p", prompt]
+    if provider in ("agy", "antigravity"):
+        binary = os.environ.get("AGY_CLI", "agy")
+        cmd = [binary, "--disable-slash-commands", "--output-format", "text"]
+        if model and model.lower() not in {"offline-same-model", "default", "auto", "offline"}:
+            cmd += ["--model", model]
+        effort = os.environ.get("COUNCIL_REASONING_EFFORT", "").strip()
+        if effort:
+            cmd += ["--effort", effort]
+        cmd += ["-p", prompt]
+        return cmd
     raise ValueError(f"Unsupported Council provider: {provider}")
 
 
