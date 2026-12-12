@@ -5,7 +5,18 @@ import json
 import os
 from typing import Any, Callable
 
-from .deliberation import decision, evaluate, gate, preflight, review_claim, review_diff, review_plan, run_council
+from .deliberation import (
+    adjudicate_verdicts,
+    decision,
+    evaluate,
+    gate,
+    preflight,
+    prepare_blind_envelope,
+    review_claim,
+    review_diff,
+    review_plan,
+    run_council,
+)
 
 
 def _schema(name: str, description: str, properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -28,6 +39,7 @@ def _schema(name: str, description: str, properties: dict[str, Any], required: l
 _CANONICAL: tuple[str, ...] = (
     "query", "review_claim", "evaluate", "decision",
     "review_plan", "review_diff", "gate", "preflight",
+    "prepare_blind_envelope", "adjudicate_verdicts",
 )
 _LEGACY_PREFIX = "council_"
 
@@ -145,6 +157,36 @@ def _tool_schemas_canonical() -> list[dict[str, Any]]:
             ["action"],
         ),
         _schema("preflight", "Structured risky-action preflight", {"action": text_prop, "context": text_prop, "risk_level": text_prop, "checks": {"type": "array", "items": text_prop}}, ["action"]),
+        _schema(
+            "prepare_blind_envelope",
+            "Run Stage 0 ground truth and emit blind envelopes + persona briefs for parallel subagent reviewers",
+            {
+                "repo_path": text_prop,
+                "spec": text_prop,
+                "panel": text_prop,
+                "context": text_prop,
+                "files": {"type": "array", "items": text_prop},
+                "risk_level": text_prop,
+                "blind": bool_prop,
+            },
+            ["repo_path", "spec"],
+        ),
+        _schema(
+            "adjudicate_verdicts",
+            "Validate critic citations, audit sycophancy, enforce True-CEO veto coercion, and record verdict + git_state_hash",
+            {
+                "repo_path": text_prop,
+                "git_state_hash": text_prop,
+                "stage0_report": {"type": "object"},
+                "critic_verdicts": {"type": "array", "items": {"type": "object"}},
+                "arbiter_verdict": {"type": "object"},
+                "spec": text_prop,
+                "panel": text_prop,
+                "risk_level": text_prop,
+                "record_ledger": bool_prop,
+            },
+            ["repo_path", "git_state_hash", "stage0_report", "critic_verdicts", "arbiter_verdict"],
+        ),
     ]
 
 
@@ -207,6 +249,27 @@ def _call_tool_inprocess(name: str, args: dict[str, Any]) -> dict[str, Any]:
             record_ledger=kw.get("record_ledger", True),
         ),
         "preflight": preflight,
+        "prepare_blind_envelope": lambda **kw: prepare_blind_envelope(
+            kw["repo_path"],
+            kw["spec"],
+            panel=kw.get("panel", "ceo_gate"),
+            context=kw.get("context", ""),
+            files=kw.get("files"),
+            risk_level=kw.get("risk_level", "medium"),
+            blind=kw.get("blind", True),
+            evidence_receipts=kw.get("evidence_receipts"),
+        ),
+        "adjudicate_verdicts": lambda **kw: adjudicate_verdicts(
+            kw["repo_path"],
+            kw["git_state_hash"],
+            kw["stage0_report"],
+            kw["critic_verdicts"],
+            kw["arbiter_verdict"],
+            spec=kw.get("spec", ""),
+            panel=kw.get("panel", "ceo_gate"),
+            risk_level=kw.get("risk_level", "medium"),
+            record_ledger=kw.get("record_ledger", True),
+        ),
     }
     canonical = _normalize_tool_name(name)
     if canonical not in mapping:
@@ -258,7 +321,7 @@ def run_fastmcp(transport: str = "stdio") -> int:
 
 
 def _register_tools(mcp) -> None:
-    """Register the 8 canonical short-named tools, plus legacy ``council_*``
+    """Register the 10 canonical short-named tools, plus legacy ``council_*``
     aliases when COUNCIL_LEGACY_TOOL_NAMES is enabled (default on)."""
 
     def query(
@@ -344,10 +407,36 @@ def _register_tools(mcp) -> None:
     def preflight(action: str, context: str = "", risk_level: str = "medium", checks: list[str] | None = None) -> str:
         return json.dumps(call_tool("preflight", locals()), ensure_ascii=False)
 
+    def prepare_blind_envelope_tool(
+        repo_path: str,
+        spec: str,
+        panel: str = "ceo_gate",
+        context: str = "",
+        files: list[str] | None = None,
+        risk_level: str = "medium",
+        blind: bool = True,
+    ) -> str:
+        return json.dumps(call_tool("prepare_blind_envelope", locals()), ensure_ascii=False)
+
+    def adjudicate_verdicts_tool(
+        repo_path: str,
+        git_state_hash: str,
+        stage0_report: dict[str, Any],
+        critic_verdicts: list[dict[str, Any]],
+        arbiter_verdict: dict[str, Any],
+        spec: str = "",
+        panel: str = "ceo_gate",
+        risk_level: str = "medium",
+        record_ledger: bool = True,
+    ) -> str:
+        return json.dumps(call_tool("adjudicate_verdicts", locals()), ensure_ascii=False)
+
     fns = {
         "query": query, "review_claim": review_claim, "evaluate": evaluate,
         "decision": decision, "review_plan": review_plan, "review_diff": review_diff,
         "gate": gate, "preflight": preflight,
+        "prepare_blind_envelope": prepare_blind_envelope_tool,
+        "adjudicate_verdicts": adjudicate_verdicts_tool,
     }
     descriptions = {s["name"]: s["description"] for s in _tool_schemas_canonical()}
     for short, fn in fns.items():

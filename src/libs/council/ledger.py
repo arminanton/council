@@ -20,6 +20,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .git_state import compute_git_state_hash
+
 logger = logging.getLogger(__name__)
 
 
@@ -63,6 +65,7 @@ def _init_db(db_path: Path) -> None:
                 panel TEXT NOT NULL,
                 evidence_hash TEXT NOT NULL,
                 diff_hash TEXT NOT NULL,
+                git_state_hash TEXT NOT NULL DEFAULT '',
                 stage0_status TEXT NOT NULL,
                 ceo_override_reason TEXT NOT NULL,
                 rationale TEXT NOT NULL,
@@ -87,6 +90,9 @@ def _init_db(db_path: Path) -> None:
             )
             """
         )
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(decisions)").fetchall()}
+        if "git_state_hash" not in cols:
+            conn.execute("ALTER TABLE decisions ADD COLUMN git_state_hash TEXT NOT NULL DEFAULT ''")
         conn.commit()
 
 
@@ -99,6 +105,7 @@ def record_decision(
     risk_level: str = "medium",
     real_diff: str = "",
     stage0_payload: dict[str, Any] | None = None,
+    git_state_hash: str = "",
     ledger_dir: Path | None = None,
 ) -> dict[str, str]:
     """Persist a council decision to SQLite, ADR markdown, and Goal Ledger markdown."""
@@ -163,6 +170,7 @@ def record_decision(
     stage0_status = str(stage0.get("status") or ("skipped" if not stage0 else "checked"))
 
     proj = project_root or os.getcwd()
+    resolved_git_hash = (git_state_hash or "").strip() or compute_git_state_hash(proj)
     slug = _project_slug(proj)
     adr_path = adr_dir / f"ADR-{ts_slug}-{decision_id}.md"
     ledger_path = goal_dir / f"{slug}.md"
@@ -187,6 +195,7 @@ def record_decision(
         f"- **Verdict:** `{verdict}` | **Confidence:** `{confidence:.2f}`",
         f"- **Evidence Hash:** `{evidence_hash}`",
         f"- **Diff Hash:** `{diff_hash}`",
+        f"- **Git State Hash:** `{resolved_git_hash or 'none'}`",
         f"- **Stage 0 Status:** `{stage0_status}`",
         *(
             [f"- **CEO Override Reason:** {ceo_override_reason}"]
@@ -240,9 +249,9 @@ def record_decision(
             """
             INSERT INTO decisions (
                 id, created_at, tool, project_root, objective, verdict, confidence,
-                risk_level, mode, panel, evidence_hash, diff_hash, stage0_status,
+                risk_level, mode, panel, evidence_hash, diff_hash, git_state_hash, stage0_status,
                 ceo_override_reason, rationale, adr_path, ledger_path, payload_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 decision_id,
@@ -257,6 +266,7 @@ def record_decision(
                 panel,
                 evidence_hash,
                 diff_hash,
+                resolved_git_hash,
                 stage0_status,
                 ceo_override_reason,
                 rationale[:4000],
@@ -297,6 +307,7 @@ def record_decision(
         "goal_id": goal_id,
         "evidence_hash": evidence_hash,
         "diff_hash": diff_hash,
+        "git_state_hash": resolved_git_hash,
         "adr_path": str(adr_path),
         "ledger_path": str(ledger_path),
         "db_path": str(db_path),
@@ -306,6 +317,7 @@ def record_decision(
 def query_ledger(
     *,
     project_root: str | None = None,
+    git_state_hash: str | None = None,
     limit: int = 20,
     ledger_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
@@ -317,16 +329,37 @@ def query_ledger(
     _init_db(db_path)
     sql = (
         "SELECT id, created_at, tool, project_root, objective, verdict, confidence, "
-        "risk_level, mode, panel, evidence_hash, diff_hash, stage0_status, "
+        "risk_level, mode, panel, evidence_hash, diff_hash, git_state_hash, stage0_status, "
         "ceo_override_reason, rationale, adr_path, ledger_path FROM decisions"
     )
+    clauses: list[str] = []
     params: list[Any] = []
     if project_root:
-        sql += " WHERE project_root = ?"
+        clauses.append("project_root = ?")
         params.append(project_root)
+    if git_state_hash:
+        clauses.append("git_state_hash = ?")
+        params.append(git_state_hash)
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
     sql += " ORDER BY created_at DESC LIMIT ?"
     params.append(max(1, int(limit)))
     with sqlite3.connect(str(db_path), timeout=10.0) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(sql, params).fetchall()
     return [dict(r) for r in rows]
+
+
+def has_fresh_verdict(
+    git_state_hash: str,
+    *,
+    ledger_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """Return the latest allow/conditional decision matching ``git_state_hash``, or None."""
+    if not git_state_hash:
+        return None
+    rows = query_ledger(git_state_hash=git_state_hash, limit=10, ledger_dir=ledger_dir)
+    for row in rows:
+        if str(row.get("verdict") or "").strip().lower() in ("allow", "conditional"):
+            return row
+    return None

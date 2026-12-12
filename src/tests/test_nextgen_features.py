@@ -36,7 +36,8 @@ def test_legacy_disabled_gives_clean_surface(monkeypatch):
 
     monkeypatch.setenv("COUNCIL_LEGACY_TOOL_NAMES", "0")
     names = [s["name"] for s in server.list_tool_schemas()]
-    assert len(names) == 8
+    assert len(names) == len(server._CANONICAL) == 10
+    assert "prepare_blind_envelope" in names and "adjudicate_verdicts" in names
     assert not any(n.startswith("council_") for n in names)
 
 

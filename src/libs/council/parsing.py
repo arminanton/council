@@ -233,15 +233,18 @@ def validate_grounded_citations(
     valid: list[str] = []
     fabricated: list[str] = []
     has_ground_truth = bool(valid_receipt_ids or diff_files)
-    rids_upper = {r.upper() for r in (valid_receipt_ids or set())}
+    rids_by_upper = {r.upper(): r for r in (valid_receipt_ids or set())}
     dfiles = set(diff_files or set())
 
     for raw in citations:
         c = as_text(raw).strip()
         if not c:
             continue
+        if c.upper() in rids_by_upper:
+            valid.append(rids_by_upper[c.upper()])
+            continue
         if _RECEIPT_ID_RE.match(c):
-            if not has_ground_truth or c.upper() in rids_upper:
+            if not has_ground_truth:
                 valid.append(c.upper())
             else:
                 fabricated.append(c)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import uuid
@@ -9,6 +10,7 @@ from typing import Any
 from . import deception, ledger, parsing, prompts, slop_scan
 from .client import call_model
 from .config import builder_model_name, load_config, model_family, runtime_provider
+from .git_state import compute_git_state_hash, get_recent_commit_diff, resolve_git_root
 from .peer_review import run_peer_review
 from .personas import load_effective_panels, load_effective_roster, select_panel
 from .resources import resolve_resource_report
@@ -16,6 +18,7 @@ from .runstore import CouncilBackendUnavailable, CouncilCancelled
 from .sycophancy import audit_sycophancy
 from .schemas import ARBITER_REQUIRED_KEYS as ARBITER_KEYS  # noqa: F401  (re-export)
 from .schemas import DELIBERATOR_REQUIRED_KEYS as DELIBERATOR_KEYS  # noqa: F401  (re-export)
+from .schemas import DELIBERATOR_VETO_KEYS
 
 
 def _resolve_lane(persona: str, kind: str, meta: dict[str, Any], default_provider: str, default_model: str) -> tuple[str, str]:
@@ -372,15 +375,17 @@ def run_stage0_ground_truth(
     real_diff = ""
     git_status_text = ""
     diff_mismatch_reason = ""
+    git_root = resolve_git_root(wd) if wd is not None else None
+    git_state_hash = compute_git_state_hash(git_root) if git_root else ""
     receipts: list[dict[str, Any]] = [dict(r) for r in (evidence_receipts or [])]
 
-    if wd is not None and (wd / ".git").exists():
-        st_rec = _run_one("stage0_git_status", "git status --porcelain", timeout=15.0, workdir=str(wd), output_cap=8000)
+    if git_root is not None:
+        st_rec = _run_one("stage0_git_status", "git status --porcelain", timeout=15.0, workdir=str(git_root), output_cap=8000)
         git_status_text = st_rec.stdout_tail.strip()
-        diff_rec = _run_one("stage0_git_diff", "git diff HEAD", timeout=20.0, workdir=str(wd), output_cap=8000)
+        diff_rec = _run_one("stage0_git_diff", "git diff HEAD", timeout=20.0, workdir=str(git_root), output_cap=8000)
         real_diff = diff_rec.stdout_tail
         if not real_diff.strip():
-            cached_rec = _run_one("stage0_git_diff_cached", "git diff --cached", timeout=20.0, workdir=str(wd), output_cap=8000)
+            cached_rec = _run_one("stage0_git_diff_cached", "git diff --cached", timeout=20.0, workdir=str(git_root), output_cap=8000)
             if cached_rec.stdout_tail.strip():
                 real_diff = cached_rec.stdout_tail
         if not synthetic_ok and (diff.strip() or files) and real_diff.strip():
@@ -464,6 +469,8 @@ def run_stage0_ground_truth(
 
     return {
         "workdir": str(wd) if wd is not None else "",
+        "git_root": str(git_root) if git_root is not None else "",
+        "git_state_hash": git_state_hash,
         "deception_flags": deception_flags,
         "git_status": git_status_text,
         "real_diff": effective_diff,
@@ -929,6 +936,8 @@ def run_council(
     if stage0_data is not None:
         result["stage0"] = {
             "workdir": stage0_data.get("workdir", ""),
+            "git_root": stage0_data.get("git_root", ""),
+            "git_state_hash": stage0_data.get("git_state_hash", ""),
             "deception_flags": stage0_data.get("deception_flags", []),
             "diff_mismatch": stage0_data.get("diff_mismatch", ""),
             "diff_files": stage0_data.get("diff_files", []),
@@ -938,6 +947,8 @@ def run_council(
             "stage0_blockers": stage0_data.get("stage0_blockers", []),
             "stage0_all_passed": stage0_data.get("stage0_all_passed", False),
         }
+        if stage0_data.get("git_state_hash"):
+            result["meta"]["git_state_hash"] = stage0_data.get("git_state_hash", "")
     if peer_block is not None:
         result["peer_review"] = peer_block
     if evidence_payload is not None:
@@ -966,10 +977,11 @@ def run_council(
                 tool=tool_name,
                 objective=objective or question,
                 result=result,
-                project_root=(stage0_data or {}).get("workdir") or (str(workdir) if workdir else ""),
+                project_root=(stage0_data or {}).get("git_root") or (stage0_data or {}).get("workdir") or (str(workdir) if workdir else ""),
                 risk_level=risk_level,
                 real_diff=(stage0_data or {}).get("real_diff") or diff,
                 stage0_payload=stage0_data,
+                git_state_hash=str((stage0_data or {}).get("git_state_hash") or ""),
             )
             result["meta"]["ledger"] = ledger_info
         except Exception as exc:  # noqa: BLE001
@@ -1309,4 +1321,321 @@ def gate(
 def preflight(action: str, *, context: str = "", risk_level: str = "medium", checks: list[str] | None = None) -> dict[str, Any]:
     result = gate(action, context=f"{context}\nChecks={checks or []}", risk_level=risk_level)
     result["preflight_checks"] = checks or []
+    return result
+
+
+def prepare_blind_envelope(
+    repo_path: str,
+    spec: str,
+    *,
+    panel: str = "ceo_gate",
+    context: str = "",
+    files: list[str] | None = None,
+    risk_level: str = "medium",
+    blind: bool = True,
+    evidence_receipts: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run Stage 0 ground-truth checks and emit blind envelopes + persona briefs
+    for parallel native subagent reviewers (zero extra CLI subprocesses).
+    """
+    resolved_root = resolve_git_root(repo_path)
+    eff_repo = str(resolved_root) if resolved_root is not None else str(Path(repo_path).expanduser().resolve())
+    git_state_hash = compute_git_state_hash(eff_repo)
+
+    # Check if working tree is clean and there is a recent commit diff to inspect.
+    fallback_diff = ""
+    if resolved_root is not None:
+        stage0_probe = run_stage0_ground_truth(
+            workdir=eff_repo,
+            objective_or_spec=spec,
+            final_response=context,
+            diff="",
+            files=files,
+            allow_synthetic_diff=True,
+            run_autocheck=True,
+            evidence_receipts=evidence_receipts,
+        )
+        if not str(stage0_probe.get("real_diff") or "").strip():
+            recent_diff, _ = get_recent_commit_diff(resolved_root, max_age_seconds=600)
+            if recent_diff.strip():
+                fallback_diff = recent_diff
+                stage0_data = run_stage0_ground_truth(
+                    workdir=eff_repo,
+                    objective_or_spec=spec,
+                    final_response=context,
+                    diff=fallback_diff,
+                    files=files,
+                    allow_synthetic_diff=True,
+                    run_autocheck=False,
+                    evidence_receipts=stage0_probe.get("receipts") or evidence_receipts,
+                )
+                # Preserve autocheck receipts & quality from initial probe.
+                stage0_data["receipts"] = stage0_probe["receipts"]
+                stage0_data["valid_receipt_ids"] = stage0_probe["valid_receipt_ids"]
+                stage0_data["receipt_quality"] = stage0_probe["receipt_quality"]
+                stage0_data["receipt_scope"] = stage0_probe["receipt_scope"]
+                stage0_data["required_categories"] = stage0_probe["required_categories"]
+                merged_blockers = list(dict.fromkeys(list(stage0_probe.get("stage0_blockers") or []) + list(stage0_data.get("stage0_blockers") or [])))
+                stage0_data["stage0_blockers"] = merged_blockers
+                stage0_data["stage0_all_passed"] = not merged_blockers and bool(stage0_probe.get("stage0_all_passed"))
+            else:
+                stage0_data = stage0_probe
+        else:
+            stage0_data = stage0_probe
+    else:
+        stage0_data = run_stage0_ground_truth(
+            workdir=eff_repo,
+            objective_or_spec=spec,
+            final_response=context,
+            diff="",
+            files=files,
+            allow_synthetic_diff=True,
+            run_autocheck=True,
+            evidence_receipts=evidence_receipts,
+        )
+
+    stage0_data["git_state_hash"] = git_state_hash
+    roster = load_effective_roster()
+    panels = load_effective_panels()
+    eff_panel = panel if (panel and _panel_available(panel)) else ("ceo_gate" if _panel_available("ceo_gate") else None)
+    selected = select_panel(mode="deep", panel=eff_panel, panels=panels, roster=roster)
+
+    receipt_block = ""
+    if stage0_data.get("receipts"):
+        receipt_block, _, _ = _format_receipts(stage0_data["receipts"])
+
+    stage0_sections: list[str] = []
+    if stage0_data.get("git_status"):
+        stage0_sections.append(f"GIT STATUS:\n{stage0_data['git_status']}")
+    if stage0_data.get("slop_summary"):
+        stage0_sections.append(stage0_data["slop_summary"])
+    if stage0_data.get("deception_flags"):
+        stage0_sections.append("DECEPTION FLAGS (Stage 0): " + ", ".join(stage0_data["deception_flags"]))
+    if stage0_data.get("diff_mismatch"):
+        stage0_sections.append(f"DIFF MISMATCH: {stage0_data['diff_mismatch']}")
+    if receipt_block:
+        stage0_sections.append(receipt_block)
+    stage0_block = "\n\n".join(stage0_sections)
+
+    deliberator_context = prompts.build_blind_envelope(
+        objective_or_spec=spec,
+        real_diff=str(stage0_data.get("real_diff") or fallback_diff),
+        stage0_block=stage0_block,
+        builder_claim=context,
+        blind=blind,
+    )
+
+    persona_briefs: list[dict[str, Any]] = []
+    for pname in selected.deliberators:
+        meta = roster.personas.get(pname, {}) if hasattr(roster, "personas") else {}
+        role = str(meta.get("role", pname.title()))
+        lens = str(meta.get("lens", "Critique from the assigned lens."))
+        soul = str(meta.get("soul", ""))
+        persona_briefs.append(
+            {
+                "persona": pname,
+                "role": role,
+                "lens": lens,
+                "system_prompt": prompts.deliberator_system(role=role, lens=lens, soul=soul),
+                "user_prompt": prompts.deliberator_user(
+                    question=spec,
+                    context=deliberator_context,
+                    evidence_search=False,
+                ),
+                "required_keys": list(DELIBERATOR_KEYS) + list(DELIBERATOR_VETO_KEYS),
+            }
+        )
+
+    arb_name = selected.arbiter
+    arb_meta = roster.personas.get(arb_name, {}) if hasattr(roster, "personas") else {}
+    arbiter_brief = {
+        "persona": arb_name,
+        "role": str(arb_meta.get("role", "Arbiter")),
+        "lens": str(arb_meta.get("lens", "")),
+        "system_prompt": prompts.arbiter_system(soul=str(arb_meta.get("soul", ""))),
+        "arbiter_contract_instructions": prompts._ARBITER_CONTRACT,
+        "deliberator_context": deliberator_context,
+        "required_keys": list(ARBITER_KEYS),
+    }
+
+    return {
+        "repo_path": eff_repo,
+        "git_state_hash": git_state_hash,
+        "panel": selected.name,
+        "spec": spec,
+        "risk_level": str(risk_level or "medium").strip().lower(),
+        "blind": blind,
+        "stage0_report": stage0_data,
+        "deliberator_context": deliberator_context,
+        "valid_receipt_ids": stage0_data.get("valid_receipt_ids", []),
+        "diff_files": stage0_data.get("diff_files", []),
+        "persona_briefs": persona_briefs,
+        "arbiter_brief": arbiter_brief,
+        "instructions": (
+            "Invoke parallel subagents (one per entry in persona_briefs) returning strict JSON "
+            "matching DELIBERATOR_CONTRACT, then invoke the arbiter subagent with arbiter_brief "
+            "and the critic outputs, then call adjudicate_verdicts."
+        ),
+    }
+
+
+def adjudicate_verdicts(
+    repo_path: str,
+    git_state_hash: str,
+    stage0_report: dict[str, Any],
+    critic_verdicts: list[dict[str, Any]],
+    arbiter_verdict: dict[str, Any],
+    *,
+    spec: str = "",
+    panel: str = "ceo_gate",
+    risk_level: str = "medium",
+    record_ledger: bool = True,
+) -> dict[str, Any]:
+    """Deterministically validate grounded citations, audit sycophancy, enforce
+    True-CEO veto coercion, and record the verified verdict + git_state_hash.
+    """
+    resolved_root = resolve_git_root(repo_path)
+    eff_repo = str(resolved_root) if resolved_root is not None else str(Path(repo_path).expanduser().resolve())
+    current_git_hash = compute_git_state_hash(eff_repo)
+    resolved_hash = (git_state_hash or "").strip() or current_git_hash
+    stale_git_state = bool(git_state_hash and current_git_hash and git_state_hash.strip() != current_git_hash)
+
+    stage0_data = dict(stage0_report or {})
+    valid_receipt_ids = {str(r) for r in (stage0_data.get("valid_receipt_ids") or []) if str(r).strip()}
+    diff_files = [str(f) for f in (stage0_data.get("diff_files") or []) if str(f).strip()]
+    evidence_quality = float(stage0_data.get("receipt_quality", 0.0) or 0.0)
+
+    deliberations: list[dict[str, Any]] = []
+    for idx, item in enumerate(critic_verdicts or []):
+        if isinstance(item, dict):
+            raw_text = json.dumps(item, ensure_ascii=False, default=str)
+            parsed = item
+            persona = str(item.get("persona") or f"critic_{idx + 1}")
+            role = str(item.get("role") or persona.title())
+            lens = str(item.get("lens") or "")
+            model = str(item.get("model") or "subagent")
+        else:
+            raw_text = str(item)
+            parsed = parsing.extract_json_object(raw_text)
+            persona = f"critic_{idx + 1}"
+            role = "Critic"
+            lens = ""
+            model = "subagent"
+        parse_ok = parsing.has_required(parsed, arbiter=False)
+        deliberations.append(
+            parsing.coerce_deliberator(
+                parsed,
+                persona=persona,
+                role=role,
+                lens=lens,
+                model=model,
+                raw_text=raw_text,
+                parse_ok=parse_ok,
+                valid_receipt_ids=valid_receipt_ids,
+                diff_files=diff_files,
+            )
+        )
+
+    if isinstance(arbiter_verdict, dict):
+        arb_raw = json.dumps(arbiter_verdict, ensure_ascii=False, default=str)
+        arb_parsed = arbiter_verdict
+    else:
+        arb_raw = str(arbiter_verdict)
+        arb_parsed = parsing.extract_json_object(arb_raw)
+    arb_ok = parsing.has_required(arb_parsed, arbiter=True)
+    arbiter = parsing.coerce_arbiter(arb_parsed, raw_text=arb_raw, parse_ok=arb_ok)
+    arbiter["model"] = str((arbiter_verdict or {}).get("model", "subagent")) if isinstance(arbiter_verdict, dict) else "subagent"
+
+    applied, ceiling_reason, cap = _enforce_accuracy_ceiling(
+        deliberations,
+        arbiter,
+        evidence_quality=evidence_quality,
+    )
+    arbiter["accuracy_ceiling_applied"] = applied
+    arbiter["accuracy_ceiling_reason"] = ceiling_reason
+    arbiter["confidence_cap"] = cap
+
+    require_citations = bool(valid_receipt_ids or diff_files)
+    sycophancy = audit_sycophancy(deliberations, panel=panel, require_citations=require_citations)
+
+    ceo_verdict, ceo_override_reason = _enforce_ceo_verdict(
+        arbiter,
+        deliberations,
+        stage0_data=stage0_data,
+        risk_level=risk_level,
+        evidence_quality=evidence_quality,
+    )
+    if ceo_override_reason:
+        arbiter["verdict"] = ceo_verdict
+        arbiter["ceo_override_reason"] = ceo_override_reason
+
+    confs = [float(d.get("confidence", 0.5)) for d in deliberations] or [0.5]
+    mean_conf = sum(confs) / len(confs)
+    eff_cap = float(arbiter.get("confidence_cap", 0.95))
+    if sycophancy.get("confidence_cap") is not None:
+        eff_cap = min(eff_cap, float(sycophancy["confidence_cap"]))
+    norm_risk = str(risk_level or "medium").strip().lower()
+    if (norm_risk in {"critical", "severe", "destructive"} or panel == "ceo_gate") and stage0_data and not stage0_data.get("stage0_all_passed"):
+        eff_cap = min(eff_cap, 0.65)
+    final_confidence = round(max(0.0, min(eff_cap, mean_conf)), 2)
+
+    result: dict[str, Any] = {
+        "question": spec or "Subagent-native Council adjudication",
+        "deliberations": deliberations,
+        "arbiter": arbiter,
+        "verdict": arbiter["verdict"],
+        "confidence": final_confidence,
+        "git_state_hash": resolved_hash,
+        "sycophancy": sycophancy,
+        "stage0": {
+            "workdir": stage0_data.get("workdir", eff_repo),
+            "git_root": eff_repo,
+            "git_state_hash": resolved_hash,
+            "deception_flags": stage0_data.get("deception_flags", []),
+            "diff_mismatch": stage0_data.get("diff_mismatch", ""),
+            "diff_files": diff_files,
+            "slop_hits": stage0_data.get("slop_hits", []),
+            "receipt_scope": stage0_data.get("receipt_scope", {}),
+            "receipt_quality": evidence_quality,
+            "stage0_blockers": stage0_data.get("stage0_blockers", []),
+            "stage0_all_passed": bool(stage0_data.get("stage0_all_passed", False)),
+        },
+        "meta": {
+            "provider": "subagent",
+            "model": "invoke_subagent",
+            "mode": "deep",
+            "panel": panel,
+            "blind": True,
+            "stage0": True,
+            "subagent_native": True,
+            "git_state_hash": resolved_hash,
+            "current_git_state_hash": current_git_hash,
+            "stale_git_state": stale_git_state,
+            "accuracy_ceiling_applied": arbiter.get("accuracy_ceiling_applied", False),
+            "confidence_cap": eff_cap,
+            "ceo_override_reason": ceo_override_reason,
+            "parse_health": {
+                "deliberators_ok": sum(1 for d in deliberations if d.get("parse_ok")),
+                "deliberators_total": len(deliberations),
+                "arbiter_ok": bool(arbiter.get("parse_ok")),
+            },
+        },
+    }
+
+    if record_ledger:
+        try:
+            ledger_info = ledger.record_decision(
+                tool="adjudicate_verdicts",
+                objective=spec or f"Adjudicate {Path(eff_repo).name}",
+                result=result,
+                project_root=eff_repo,
+                risk_level=norm_risk,
+                real_diff=str(stage0_data.get("real_diff") or ""),
+                stage0_payload=stage0_data,
+                git_state_hash=resolved_hash,
+            )
+            result["meta"]["ledger"] = ledger_info
+        except Exception as exc:  # noqa: BLE001
+            result["meta"]["ledger_error"] = str(exc)[:200]
+
     return result

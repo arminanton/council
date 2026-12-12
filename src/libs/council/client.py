@@ -460,16 +460,43 @@ def _cli_command(provider: str, model: str, prompt: str) -> list[str]:
         # -y/yolo bypasses approval; --skip-trust avoids folder-trust prompts.
         return [binary, "-m", model, "-y", "--skip-trust", "-p", prompt]
     if provider in ("agy", "antigravity"):
-        binary = os.environ.get("AGY_CLI", "agy")
-        cmd = [binary, "--disable-slash-commands", "--output-format", "text"]
-        if model and model.lower() not in {"offline-same-model", "default", "auto", "offline"}:
-            cmd += ["--model", model]
-        effort = os.environ.get("COUNCIL_REASONING_EFFORT", "").strip()
-        if effort:
+        binary = (
+            os.environ.get("AGY_CLI")
+            or shutil.which("agy")
+            or ("/home/ubuntu/.local/bin/agy" if os.path.exists("/home/ubuntu/.local/bin/agy") else None)
+            or shutil.which("agy-bin")
+            or "agy"
+        )
+        cmd = [
+            binary,
+            "--disable-slash-commands",
+            "--output-format",
+            "text",
+            "--settings",
+            _agy_isolation_settings_json(),
+        ]
+        effective_model = (
+            model
+            if (model and model.lower() not in {"offline-same-model", "default", "auto", "offline"})
+            else "gemini-pro-orchestrator-neon"
+        )
+        cmd += ["--model", effective_model]
+        effort = os.environ.get("COUNCIL_REASONING_EFFORT", "high").strip() or "high"
+        # agy-bin rejects --effort on gemini-pro-orchestrator-* models; pass it for effort-capable models.
+        if effort and not effective_model.startswith("gemini-pro-orchestrator"):
             cmd += ["--effort", effort]
         cmd += ["-p", prompt]
         return cmd
     raise ValueError(f"Unsupported Council provider: {provider}")
+
+
+def _agy_isolation_settings_json() -> str:
+    """Return valid inline --settings JSON isolating agy-bin critic subprocesses."""
+    payload = {
+        "disableSlashCommands": True,
+        "allowNonWorkspaceAccess": False,
+    }
+    return json.dumps(payload, separators=(",", ":"))
 
 
 def _audit_root() -> Path:
@@ -530,9 +557,13 @@ async def cli_call(system: str, prompt: str, *, provider: str | None = None, mod
     ).encode("utf-8", errors="replace")
     log_fh.write(header)
 
+    sub_env = os.environ.copy()
+    sub_env["COUNCIL_SUBPROCESS"] = "1"
+    sub_env.pop("OMNIGLYPH_AGY_DEBUG", None)
     proc = await asyncio.create_subprocess_exec(
         *command,
         cwd=workdir,
+        env=sub_env,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
