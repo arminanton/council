@@ -58,21 +58,29 @@ def compute_git_state_hash(repo_path: str | Path) -> str:
         return ""
 
     head_proc = _git(root, "rev-parse", "--verify", "HEAD")
-    if head_proc is not None and head_proc.returncode == 0:
+    if head_proc is None:
+        return ""
+    if head_proc.returncode == 0:
         head_sha = head_proc.stdout.decode("utf-8", errors="replace").strip()
         diff_proc = _git(root, "diff", "HEAD", "--no-color", "--no-ext-diff", timeout=5.0)
-        diff_bytes = diff_proc.stdout if diff_proc is not None and diff_proc.returncode in (0, 1) else b""
+        if diff_proc is None or diff_proc.returncode not in (0, 1):
+            return ""
+        diff_bytes = diff_proc.stdout
     else:
         head_sha = "UNBORN"
         cached_proc = _git(root, "diff", "--cached", "--no-color", "--no-ext-diff", timeout=5.0)
         unstaged_proc = _git(root, "diff", "--no-color", "--no-ext-diff", timeout=5.0)
-        c_bytes = cached_proc.stdout if cached_proc is not None and cached_proc.returncode in (0, 1) else b""
-        u_bytes = unstaged_proc.stdout if unstaged_proc is not None and unstaged_proc.returncode in (0, 1) else b""
-        diff_bytes = c_bytes + b"\n--UNSTAGED--\n" + u_bytes
+        if cached_proc is None or cached_proc.returncode not in (0, 1):
+            return ""
+        if unstaged_proc is None or unstaged_proc.returncode not in (0, 1):
+            return ""
+        diff_bytes = cached_proc.stdout + b"\n--UNSTAGED--\n" + unstaged_proc.stdout
 
     untracked_proc = _git(root, "ls-files", "--others", "--exclude-standard", "-z", timeout=3.0)
+    if untracked_proc is None or untracked_proc.returncode != 0:
+        return ""
     untracked_paths: list[str] = []
-    if untracked_proc is not None and untracked_proc.returncode == 0 and untracked_proc.stdout:
+    if untracked_proc.stdout:
         raw_items = untracked_proc.stdout.split(b"\x00")
         untracked_paths = sorted(
             {item.decode("utf-8", errors="surrogateescape") for item in raw_items if item}
@@ -89,15 +97,15 @@ def compute_git_state_hash(repo_path: str | Path) -> str:
         if fp.is_symlink():
             try:
                 target = str(fp.readlink())
-            except Exception:
-                target = ""
+            except OSError:
+                return ""
             h.update(f"SYMLINK:{rel}:{target}\n".encode("utf-8", errors="surrogateescape"))
             continue
         if fp.is_file():
             try:
                 data = fp.read_bytes()
-            except Exception:
-                data = b""
+            except OSError:
+                return ""
             h.update(f"FILE:{rel}:{len(data)}\n".encode("utf-8", errors="surrogateescape"))
             h.update(hashlib.sha256(data).hexdigest().encode("ascii"))
             h.update(b"\n")

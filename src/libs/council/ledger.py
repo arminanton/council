@@ -353,13 +353,21 @@ def query_ledger(
 def has_fresh_verdict(
     git_state_hash: str,
     *,
+    project_root: str | None = None,
     ledger_dir: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Return the latest allow/conditional decision matching ``git_state_hash``, or None."""
+    """Return the latest decision matching ``git_state_hash`` iff it is allow/conditional."""
     if not git_state_hash:
         return None
-    rows = query_ledger(git_state_hash=git_state_hash, limit=10, ledger_dir=ledger_dir)
-    for row in rows:
-        if str(row.get("verdict") or "").strip().lower() in ("allow", "conditional"):
-            return row
+    rows = query_ledger(
+        project_root=project_root,
+        git_state_hash=git_state_hash,
+        limit=1,
+        ledger_dir=ledger_dir,
+    )
+    if not rows:
+        return None
+    latest = rows[0]
+    if str(latest.get("verdict") or "").strip().lower() in ("allow", "conditional"):
+        return latest
     return None

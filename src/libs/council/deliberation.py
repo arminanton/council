@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import uuid
 from pathlib import Path
 from typing import Any
@@ -984,7 +985,7 @@ def run_council(
                 git_state_hash=str((stage0_data or {}).get("git_state_hash") or ""),
             )
             result["meta"]["ledger"] = ledger_info
-        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        except (sqlite3.Error, OSError, RuntimeError, ValueError, TypeError) as exc:
             result["meta"]["ledger_error"] = str(exc)[:200]
 
     if verdict_only:
@@ -1635,7 +1636,7 @@ def adjudicate_verdicts(
                 git_state_hash=resolved_hash,
             )
             result["meta"]["ledger"] = ledger_info
-        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        except (sqlite3.Error, OSError, RuntimeError, ValueError, TypeError) as exc:
             result["meta"]["ledger_error"] = str(exc)[:200]
 
     return result

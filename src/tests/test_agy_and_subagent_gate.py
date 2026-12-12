@@ -273,6 +273,16 @@ def test_ledger_migration_and_gate_git_state_hash(tmp_path: Path):
     assert new_hash != g_hash
     assert ledger.has_fresh_verdict(new_hash) is None
 
+    # A newer deny on the same git_state_hash invalidates an older allow
+    ledger.record_decision(
+        tool="gate",
+        objective="Deny greet",
+        result={"verdict": "deny", "confidence": 0.9, "meta": {"panel": "ceo_gate"}},
+        project_root=str(repo),
+        git_state_hash=g_hash,
+    )
+    assert ledger.has_fresh_verdict(g_hash, project_root=str(repo)) is None
+
 
 # ---------------------------------------------------------------------------
 # 3. stop_stage0.py discovery, recent commits, slop blocking, and verdict gating
