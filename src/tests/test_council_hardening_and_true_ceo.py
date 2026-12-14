@@ -678,6 +678,9 @@ def test_round2_critic_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     # 2. DA-1: _scrubbed_env preserves CARGO_HOME / RUSTUP_HOME under ephemeral_root
     fake_home = tmp_path / "rust_home"
     (fake_home / ".cargo" / "bin").mkdir(parents=True)
+    (fake_home / ".cargo" / "registry").mkdir(parents=True)
+    (fake_home / ".cargo" / "git").mkdir(parents=True)
+    (fake_home / ".cargo" / "credentials.toml").write_text("token='secret'\n", encoding="utf-8")
     (fake_home / ".rustup").mkdir(parents=True)
     eph = tmp_path / "eph"
     (eph / "home").mkdir(parents=True)
@@ -688,6 +691,10 @@ def test_round2_critic_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     senv = verification._scrubbed_env(tmp_path, ephemeral_root=eph)
     assert senv["HOME"] == str(eph / "home")
     assert senv["CARGO_HOME"] == str(eph / "cargo")
+    assert senv["CARGO_TARGET_DIR"] == str(eph / "cargo-target")
+    assert (eph / "cargo" / "registry").is_symlink()
+    assert (eph / "cargo" / "git").is_symlink()
+    assert not (eph / "cargo" / "credentials.toml").exists()
     assert senv["RUSTUP_HOME"] == str(fake_home / ".rustup")
     assert str(fake_home / ".cargo" / "bin") in senv["PATH"].split(os.pathsep)
     monkeypatch.undo()
@@ -1342,9 +1349,12 @@ def test_round5_gate_and_polish_remediations(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setenv("CARGO_HOME", str(fake_cargo))
     monkeypatch.setenv("HOME", str(real_home))
     _, _abi = verification._build_landlock_preexec(repo, tmp_path / "eph_r5")
-    # Also verify CARGO_HOME is not present in the Landlock env candidate loop
+    # Also verify CARGO_HOME and credentials are not present in _build_landlock_preexec
     import inspect
-    assert '"CARGO_HOME"' not in inspect.getsource(verification._build_landlock_preexec)
+    preexec_src = inspect.getsource(verification._build_landlock_preexec)
+    assert '"CARGO_HOME"' not in preexec_src
+    assert '".cargo/credentials' not in preexec_src
+    assert '".cargo",' not in preexec_src
 
     # 9. slop_scan handles nested PEP 695 generics, Protocol stubs, and '#' inside string literals
     nested_diff = (

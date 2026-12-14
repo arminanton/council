@@ -619,6 +619,20 @@ def _scrubbed_env(
         ep_cargo = ep / "cargo"
         ep_cargo.mkdir(parents=True, exist_ok=True)
         env["CARGO_HOME"] = str(ep_cargo)
+        env["CARGO_TARGET_DIR"] = str(ep / "cargo-target")
+        for sub in ("registry", "git"):
+            src = real_home_path / ".cargo" / sub
+            dst = ep_cargo / sub
+            if (
+                src.is_dir()
+                and _is_safe_ro_toolchain_path(src, real_home_path)
+                and not dst.exists()
+                and not dst.is_symlink()
+            ):
+                try:
+                    os.symlink(src, dst)
+                except OSError:
+                    pass
         if "RUSTUP_HOME" not in env and (real_home_path / ".rustup").is_dir():
             env["RUSTUP_HOME"] = str(real_home_path / ".rustup")
     env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
@@ -822,7 +836,8 @@ def _build_landlock_preexec(
         if ev:
             runtime_candidates.append(Path(ev).expanduser())
     for rel_cand in (
-        ".local/bin", ".nvm/versions", ".cargo/bin", ".rustup",
+        ".local/bin", ".nvm/versions", ".cargo/bin", ".cargo/registry", ".cargo/git",
+        ".cargo/config.toml", ".cargo/config", ".rustup",
         ".cache/ms-playwright", ".local/share/uv", ".pyenv", ".asdf", ".local/share/mise",
     ):
         runtime_candidates.append(real_home / rel_cand)
