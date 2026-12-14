@@ -183,6 +183,7 @@ def scan_unified_diff(
     hunk_added_downgrades: list[tuple[int, str]] = []
     rh15_hunk_hits: list[tuple[str, int, int, str]] = []
     added_lines_by_file: dict[str, list[tuple[int, str]]] = {}
+    hunk_lines_by_file: dict[str, list[tuple[int, str, bool]]] = {}
 
     def _flush_rh15_hunk() -> None:
         nonlocal hunk_deleted_raises, hunk_added_downgrades
@@ -257,6 +258,8 @@ def scan_unified_diff(
             continue
 
         if raw.startswith(" "):
+            if not _should_ignore(current_file, ignore_paths):
+                hunk_lines_by_file.setdefault(current_file, []).append((new_line, raw[1:], False))
             new_line += 1
             continue
 
@@ -265,6 +268,7 @@ def scan_unified_diff(
 
         code = raw[1:]
         added_lines_by_file.setdefault(current_file, []).append((new_line, code))
+        hunk_lines_by_file.setdefault(current_file, []).append((new_line, code, True))
 
         if is_test and not _is_comment_only_line(code) and _ASSERTION_RE.search(code):
             file_added_asserts[current_file] = file_added_asserts.get(current_file, 0) + 1
@@ -304,12 +308,12 @@ def scan_unified_diff(
 
         new_line += 1
 
-    # Multi-line checks over added lines per file
-    def _next_code_line(lines: list[tuple[int, str]], idx: int) -> tuple[int, str, str] | None:
+    # Multi-line checks over hunk lines (context headers + newly added body lines) per file
+    def _next_code_line(lines: list[tuple[int, str, bool]], idx: int) -> tuple[int, str, str, bool] | None:
         prev_ln = lines[idx][0]
         in_doc: str | None = None
         for j in range(idx + 1, min(len(lines), idx + 25)):
-            cand_ln, cand_raw = lines[j]
+            cand_ln, cand_raw, cand_added = lines[j]
             if cand_ln != prev_ln + 1:
                 break
             prev_ln = cand_ln
@@ -319,7 +323,7 @@ def scan_unified_diff(
                     after = cand_raw.split(in_doc, 1)[1].strip()
                     in_doc = None
                     if after and not after.startswith("#"):
-                        return cand_ln, after, after.split("#", 1)[0].strip()
+                        return cand_ln, after, after.split("#", 1)[0].strip(), cand_added
                 continue
             if not cand_strip or cand_strip.startswith("#"):
                 continue
@@ -330,18 +334,18 @@ def scan_unified_diff(
                     if delim in rest:
                         after = rest.split(delim, 1)[1].strip()
                         if after and not after.startswith("#"):
-                            return cand_ln, after, after.split("#", 1)[0].strip()
+                            return cand_ln, after, after.split("#", 1)[0].strip(), cand_added
                     else:
                         in_doc = delim
                     break
             else:
                 cand_code = cand_strip.split("#", 1)[0].strip()
-                return cand_ln, cand_strip, cand_code
+                return cand_ln, cand_strip, cand_code, cand_added
         return None
 
-    for fpath, lines in added_lines_by_file.items():
+    for fpath, lines in hunk_lines_by_file.items():
         is_test = _is_test_file(fpath)
-        for idx, (ln, code) in enumerate(lines):
+        for idx, (ln, code, is_added) in enumerate(lines):
             stripped = code.strip()
             # Python function stub (`def foo(...):` followed by `pass` or `...`, even across blank/comment lines)
             # Skip `@abstractmethod` / `Protocol` class stubs when clearly annotated
@@ -374,9 +378,9 @@ def scan_unified_diff(
                         elif ch == ":" and paren_depth == 0:
                             sig_colon_idx = ci
                             break
-                if sig_colon_idx != -1 and not has_abstract:
+                if sig_colon_idx != -1:
                     after_colon = stripped[sig_colon_idx + 1:].split("#", 1)[0].strip()
-                    if after_colon in ("pass", "..."):
+                    if is_added and not has_abstract and after_colon in ("pass", "..."):
                         m_fn = re.match(r"^(?:async\s+)?def\s+(\w+)", stripped)
                         fn_name = m_fn.group(1) if m_fn else ""
                         if is_test and fn_name.startswith("test_"):
@@ -399,11 +403,13 @@ def scan_unified_diff(
                                 rule="python_empty_pass",
                                 rh_id="",
                             ))
+                    if after_colon:
+                        continue
                 sig_end = idx
                 if not stripped.split("#", 1)[0].rstrip().endswith(":"):
                     prev_sig_ln = ln
                     for j in range(idx + 1, min(len(lines), idx + 12)):
-                        cand_sig_ln, cand_sig_code = lines[j]
+                        cand_sig_ln, cand_sig_code, _cand_added = lines[j]
                         if cand_sig_ln != prev_sig_ln + 1:
                             break
                         prev_sig_ln = cand_sig_ln
@@ -412,8 +418,8 @@ def scan_unified_diff(
                             break
                 nxt_info = _next_code_line(lines, sig_end)
                 if nxt_info is not None:
-                    _, next_raw, next_code = nxt_info
-                    if not has_abstract and next_code in ("pass", "..."):
+                    _, next_raw, next_code, next_added = nxt_info
+                    if (is_added or next_added) and not has_abstract and next_code in ("pass", "..."):
                         m_fn = re.match(r"^(?:async\s+)?def\s+(\w+)", stripped)
                         fn_name = m_fn.group(1) if m_fn else ""
                         if is_test and fn_name.startswith("test_"):
@@ -440,8 +446,8 @@ def scan_unified_diff(
             if re.match(r"^except(?:\s+[^:]+)?\s*:\s*(?:#.*)?$", stripped):
                 nxt_info = _next_code_line(lines, idx)
                 if nxt_info is not None:
-                    _, nxt, nxt_code = nxt_info
-                    if nxt_code in ("pass", "..."):
+                    _, nxt, nxt_code, next_added = nxt_info
+                    if (is_added or next_added) and nxt_code in ("pass", "..."):
                         hits.append(SlopHit(
                             category="anti_cheat",
                             severity="block",
@@ -451,7 +457,7 @@ def scan_unified_diff(
                             rule="rh5_silent_catch",
                             rh_id="RH-5",
                         ))
-                    elif re.match(r"^return\s+(?:True|\{\s*['\"]ok['\"]\s*:\s*True\s*\})\s*$", nxt_code):
+                    elif (is_added or next_added) and re.match(r"^return\s+(?:True|\{\s*['\"]ok['\"]\s*:\s*True\s*\})\s*$", nxt_code):
                         hits.append(SlopHit(
                             category="anti_cheat",
                             severity="block",

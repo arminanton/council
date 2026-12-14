@@ -361,7 +361,7 @@ function isLoopbackHost(ip) {
 (async () => {
   const launchArgs = ['--no-proxy-server'];
   if (Array.isArray(spec.host_resolver_rules) && spec.host_resolver_rules.length > 0) {
-    launchArgs.push('--host-resolver-rules=' + spec.host_resolver_rules.join(', '));
+    launchArgs.push('--host-resolver-rules=' + [...spec.host_resolver_rules, 'MAP * ~NOTFOUND'].join(', '));
   }
   const launchOpts = { headless: true, args: launchArgs };
   const b = await chromium.launch(launchOpts);
@@ -375,6 +375,26 @@ function isLoopbackHost(ip) {
   if (targetIsHttp) { try { targetUrl = new URL(spec.target); } catch (e) { targetUrl = null; } }
   let targetReal = '';
   if (!targetIsHttp && spec.target_real) { try { targetReal = fs.realpathSync(spec.target_real); } catch (e) { targetReal = spec.target_real; } }
+  async function isAllowedHttpUrl(u) {
+    const isTargetOrigin = Boolean(targetUrl && u.hostname.toLowerCase() === targetUrl.hostname.toLowerCase() && u.port === targetUrl.port && u.protocol === targetUrl.protocol);
+    const isTargetLoopback = Boolean(targetUrl && isLoopbackHost(targetUrl.hostname));
+    const reqHost = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (Array.isArray(spec.pinned_hosts) && spec.pinned_hosts.length > 0 && !isTargetLoopback) {
+      if (!spec.pinned_hosts.includes(reqHost)) return false;
+      if (isLoopbackHost(reqHost) || isPrivateIP(reqHost)) return false;
+      return true;
+    }
+    if (!(isTargetOrigin && isTargetLoopback)) {
+      if (isLoopbackHost(reqHost) || isPrivateIP(reqHost)) return false;
+      try {
+        const addrs = await dns.lookup(reqHost, { all: true });
+        if (addrs.some(a => isPrivateIP(a.address))) return false;
+      } catch (e) {
+        return false;
+      }
+    }
+    return true;
+  }
   await p.route('**/*', async route => {
     const reqUrl = route.request().url();
     if (!/^https?:\/\//i.test(reqUrl)) {
@@ -392,25 +412,40 @@ function isLoopbackHost(ip) {
       return route.abort('blockedbyclient');
     }
     try {
-      const u = new URL(reqUrl);
-      const isTargetOrigin = Boolean(targetUrl && u.hostname.toLowerCase() === targetUrl.hostname.toLowerCase() && u.port === targetUrl.port && u.protocol === targetUrl.protocol);
-      const isTargetLoopback = Boolean(targetUrl && isLoopbackHost(targetUrl.hostname));
-      const reqHost = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-      if (Array.isArray(spec.pinned_hosts) && spec.pinned_hosts.length > 0 && !isTargetLoopback) {
-        if (!spec.pinned_hosts.includes(reqHost)) return route.abort('blockedbyclient');
-        if (reqHost === 'localhost' || reqHost.endsWith('.localhost') || isPrivateIP(reqHost)) return route.abort('blockedbyclient');
-        return route.continue();
-      }
-      if (!(isTargetOrigin && isTargetLoopback)) {
-        if (reqHost === 'localhost' || reqHost.endsWith('.localhost') || isPrivateIP(reqHost)) return route.abort('blockedbyclient');
-        try {
-          const addrs = await dns.lookup(reqHost, { all: true });
-          if (addrs.some(a => isPrivateIP(a.address))) return route.abort('blockedbyclient');
-        } catch (e) {
-          return route.abort('blockedbyclient');
+      let curUrl = reqUrl;
+      let hop = 0;
+      let resp = null;
+      while (hop <= 5) {
+        const u = new URL(curUrl);
+        if (!(await isAllowedHttpUrl(u))) return route.abort('blockedbyclient');
+        const fetchOpts = hop === 0 ? { url: curUrl, maxRedirects: 0 } : { url: curUrl, method: 'GET', maxRedirects: 0 };
+        const reqHost = u.hostname.replace(/^\[|\]$/, '').toLowerCase();
+        const pinnedIp = spec.pinned_ip_map && spec.pinned_ip_map[reqHost];
+        if (u.protocol === 'http:' && pinnedIp) {
+          const fu = new URL(curUrl);
+          fu.hostname = pinnedIp.includes(':') ? '[' + pinnedIp + ']' : pinnedIp;
+          fetchOpts.url = fu.toString();
+          const baseHeaders = hop === 0 ? { ...route.request().headers() } : {};
+          delete baseHeaders.Host;
+          baseHeaders.host = u.host;
+          fetchOpts.headers = baseHeaders;
         }
+        resp = await route.fetch(fetchOpts);
+        const st = resp.status();
+        if (st >= 300 && st < 400) {
+          const loc = resp.headers()['location'];
+          if (!loc) break;
+          curUrl = new URL(loc, curUrl).toString();
+          hop += 1;
+          continue;
+        }
+        break;
       }
-      return route.continue();
+      if (!resp || (resp.status() >= 300 && resp.status() < 400 && hop > 5)) {
+        return route.abort('blockedbyclient');
+      }
+      const body = await resp.body();
+      return route.fulfill({ status: resp.status(), headers: resp.headers(), body });
     } catch (e) {
       return route.abort('blockedbyclient');
     }
@@ -676,6 +711,7 @@ def _run_browser_playwright(spec: ProbeSpec, node: str, pw: str, *, timeout: flo
     _pw_scheme = (_parsed_pw.scheme or "").lower()
     _host_resolver_rules: list[str] = []
     _pinned_hosts: list[str] = []
+    _pinned_ip_map: dict[str, str] = {}
     if _pw_scheme in {"http", "https"}:
         if not _parsed_pw.netloc:
             return ProbeReceipt(
@@ -700,7 +736,12 @@ def _run_browser_playwright(spec: ProbeSpec, node: str, pw: str, *, timeout: flo
                 detail=_pw_why[:300],
                 ran_at=_now(),
             )
-        if not _is_explicit_loopback_http(target):
+        if _is_explicit_loopback_http(target):
+            _lhost = (_parsed_pw.hostname or "").strip().lower()
+            if _lhost == "localhost" or _lhost.endswith(".localhost"):
+                _host_resolver_rules = [f"MAP {_lhost} 127.0.0.1"]
+                _pinned_ip_map[_lhost] = "127.0.0.1"
+        else:
             from .evidence import BlockedURLError
 
             try:
@@ -709,11 +750,13 @@ def _run_browser_playwright(spec: ProbeSpec, node: str, pw: str, *, timeout: flo
                 _pin_fmt = f"[{_pin_ip}]" if ":" in _pin_ip else _pin_ip
                 _seen_hosts: set[str] = {_pw_h.lower()}
                 _host_resolver_rules = [f"MAP {_pw_h} {_pin_fmt}"]
+                _pinned_ip_map[_pw_h.lower()] = _pin_ip
                 for _ph, _pip in _pinned_pairs:
                     if _ph and _ph.lower() not in _seen_hosts:
                         _seen_hosts.add(_ph.lower())
                         _pfmt = f"[{_pip}]" if ":" in _pip else _pip
                         _host_resolver_rules.append(f"MAP {_ph} {_pfmt}")
+                        _pinned_ip_map[_ph.lower()] = _pip
                 _pinned_hosts = sorted(_seen_hosts)
             except (BlockedURLError, ValueError) as exc:
                 return ProbeReceipt(
@@ -788,6 +831,7 @@ def _run_browser_playwright(spec: ProbeSpec, node: str, pw: str, *, timeout: flo
         "target": target, "target_real": _pw_target_real, "workdir_real": _pw_workdir_real,
         "host_resolver_rules": _host_resolver_rules,
         "pinned_hosts": _pinned_hosts,
+        "pinned_ip_map": _pinned_ip_map,
         "timeout_ms": int(min(timeout, 15.0) * 1000),
         "assert_text": spec.assert_text,
         "click_selector": spec.click_selector, "click_times": spec.click_times,
@@ -1268,7 +1312,6 @@ def _run_browser_camofox(spec: ProbeSpec, base_url: str, *, timeout: float, work
 def _is_explicit_loopback_http(url: str) -> bool:
     """Allow explicit localhost / loopback IP literals for local dev-server probes."""
     import ipaddress
-    import socket
     import urllib.parse
 
     parsed = urllib.parse.urlparse(url)
@@ -1277,13 +1320,8 @@ def _is_explicit_loopback_http(url: str) -> bool:
     host = (parsed.hostname or "").strip().lower()
     if not host:
         return False
-    if host == "localhost":
-        try:
-            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
-            addrs = {info[4][0] for info in infos}
-            return bool(addrs) and all(ipaddress.ip_address(a).is_loopback for a in addrs)
-        except Exception:
-            return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
     try:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:

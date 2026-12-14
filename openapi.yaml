@@ -126,7 +126,7 @@ paths:
         content:
           application/json:
             schema:
-              oneOf:
+              anyOf:
                 - $ref: "#/components/schemas/QueryArgs"
                 - $ref: "#/components/schemas/GateArgs"
                 - $ref: "#/components/schemas/PreflightArgs"
@@ -184,7 +184,7 @@ components:
       default: true_ceo
     RiskLevel:
       type: string
-      enum: [low, medium, high, critical]
+      enum: [low, medium, high, critical, severe, destructive]
     QueryArgs:
       type: object
       required: [question]
@@ -259,6 +259,7 @@ components:
         session_id: { type: string }
     ReviewDiffArgs:
       type: object
+      required: [diff]
       properties:
         diff: { type: string }
         objective: { type: string }
@@ -336,7 +337,7 @@ components:
         best_counterargument: { type: string }
         key_points: { type: array, items: { type: string } }
         sources: { type: array, items: { type: string } }
-        grounded_citations: { type: array, items: { type: object } }
+        grounded_citations: { type: array, items: { type: string } }
         findings: { type: array, items: { type: object } }
         veto: { type: boolean }
         veto_reason: { type: string }

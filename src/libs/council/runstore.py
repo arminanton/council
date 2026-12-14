@@ -161,6 +161,8 @@ def job_key(tool: str, args: dict[str, Any]) -> str:
         )
         if not live_hash:
             live_hash = f"uncached:{uuid.uuid4().hex}"
+        from .config import EFFECTIVE_ENV_KEYS
+
         body["state"] = {
             "repo_dir": repo_dir,
             "git_root": git_root or "",
@@ -168,32 +170,11 @@ def job_key(tool: str, args: dict[str, Any]) -> str:
             "env": {
                 k: os.environ.get(k)
                 for k in (
-                    "COUNCIL_STAGE0_AUTOCHECK",
+                    *EFFECTIVE_ENV_KEYS,
                     "COUNCIL_UI_URL",
-                    "COUNCIL_SYCOPHANCY_THRESHOLD",
-                    "COUNCIL_ALLOW_SYNTHETIC_DIFF",
-                    "COUNCIL_GATE_MODE",
-                    "COUNCIL_GATE_PANEL",
-                    "COUNCIL_GATE_PEER_REVIEW",
-                    "COUNCIL_PROVIDER",
-                    "COUNCIL_MODEL",
-                    "COUNCIL_ARBITER_MODEL",
-                    "COUNCIL_ARBITER_PROVIDER",
-                    "COUNCIL_BUILDER_MODEL",
-                    "COUNCIL_DELIBERATOR_MODEL",
-                    "COUNCIL_VERIFIER_STRATEGY",
-                    "COUNCIL_STAGE0_CHECK_TIMEOUT",
-                    "COUNCIL_VERDICT_TTL_SECONDS",
-                    "AUTOPILOT_VERIFICATION_EXEC",
-                    "COUNCIL_LEDGER_DIR",
                     "COUNCIL_TARGET_WORKDIR",
                     "COUNCIL_SESSION_ID",
                     "AGY_CONVERSATION_ID",
-                    "COUNCIL_STAGE0_SANDBOX",
-                    "COUNCIL_STAGE0_EXTRA_RO_PATHS",
-                    "COUNCIL_NONGIT_MAX_FILES",
-                    "COUNCIL_NONGIT_MAX_BYTES",
-                    "COUNCIL_VERIFIER_CHECK_TIMEOUT",
                 )
             },
         }

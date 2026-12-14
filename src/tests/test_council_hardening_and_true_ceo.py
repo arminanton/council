@@ -680,7 +680,7 @@ def test_round2_critic_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     monkeypatch.delenv("RUSTUP_HOME", raising=False)
     senv = verification._scrubbed_env(tmp_path, ephemeral_root=eph)
     assert senv["HOME"] == str(eph / "home")
-    assert senv["CARGO_HOME"] == str(fake_home / ".cargo")
+    assert senv["CARGO_HOME"] == str(eph / "cargo")
     assert senv["RUSTUP_HOME"] == str(fake_home / ".rustup")
     assert str(fake_home / ".cargo" / "bin") in senv["PATH"].split(os.pathsep)
     monkeypatch.undo()
@@ -805,5 +805,114 @@ def test_round2_critic_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert res_cap["verdict"] == "deny"
     assert res_cap["confidence"] <= 0.50
     assert res_cap["stage0"]["stage0_all_passed"] is False
+
+
+def test_round3_critic_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Round 3 critic fixes: shared env registry, Playwright 302 redirect SSRF block, _is_explicit_loopback_http, and slop_scan context/one-line fixes."""
+    import http.server
+    import threading
+    from council import config, evidence, slop_scan
+
+    # 1. ARCH-01 / CO-R3-01 / PM-01: shared env-key parity across daemon, daemon_client, and runstore
+    assert set(config.PER_INVOCATION_OVERRIDE_ENV).issubset(set(daemon._EFFECTIVE_ENV_KEYS))
+    assert set(config.PER_INVOCATION_OVERRIDE_ENV) == set(daemon_client._PER_INVOCATION_OVERRIDE_ENV)
+    assert set(config.EFFECTIVE_ENV_KEYS).issubset(set(daemon_client._SPAWN_STRIP_ENV))
+    monkeypatch.setenv("COUNCIL_VERIFIER", "1")
+    jk1 = runstore.job_key("gate", {"action": "ship"})
+    monkeypatch.setenv("COUNCIL_VERIFIER", "0")
+    jk2 = runstore.job_key("gate", {"action": "ship"})
+    assert jk1 != jk2
+    monkeypatch.delenv("COUNCIL_VERIFIER", raising=False)
+
+    # 2. SEC-2: _is_explicit_loopback_http does not resolve non-localhost names and treats localhost without DNS
+    assert probes._is_explicit_loopback_http("http://localhost:8000/") is True
+    assert probes._is_explicit_loopback_http("http://sub.localhost:8000/") is True
+    assert probes._is_explicit_loopback_http("http://127.0.0.1:8000/") is True
+    assert probes._is_explicit_loopback_http("http://public.invalid:8000/") is False
+
+    # 3. SEC-1: live Chromium Playwright blocks GET 302 -> loopback SSRF after HEAD 200 preflight (if playwright available)
+    node = probes._node_bin()
+    pw_idx = probes._playwright_index()
+    if node and pw_idx:
+        secret_hits: list[str] = []
+
+        class _RedirectTrickHandler(http.server.BaseHTTPRequestHandler):
+            def do_HEAD(self) -> None:
+                self.send_response(200)
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                if self.path == "/secret":
+                    secret_hits.append(self.path)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.end_headers()
+                    self.wfile.write(b"TOP_SECRET_LOOPBACK_LEAK")
+                    return
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{srv.server_address[1]}/secret")
+                self.end_headers()
+
+            def log_message(self, *_a) -> None:
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectTrickHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        monkeypatch.setattr(probes, "_validate_probe_url", lambda _u: (True, ""))
+        monkeypatch.setattr(evidence, "_resolve_validated_ips", lambda _u: ("public.invalid", "http", ["127.0.0.1"]))
+        try:
+            res = probes._run_browser_playwright(
+                probes.ProbeSpec(
+                    kind=probes.BROWSER,
+                    criterion_id="sec1_302",
+                    target=f"http://public.invalid:{srv.server_address[1]}/",
+                    assert_text="TOP_SECRET_LOOPBACK_LEAK",
+                    screenshot=False,
+                ),
+                node,
+                pw_idx,
+                timeout=15.0,
+                workdir=str(tmp_path),
+            )
+            assert res.status != probes.PASS
+            assert secret_hits == []
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            monkeypatch.undo()
+
+    # 4. ARCH-02 & DA-3: slop_scan complete single-line def does not false-flag following block; context-header body edit IS caught
+    ok_oneline = (
+        "diff --git a/src/mod.py b/src/mod.py\n"
+        "--- a/src/mod.py\n"
+        "+++ b/src/mod.py\n"
+        "@@ -1,4 +1,4 @@\n"
+        "+def helper() -> int: return 42\n"
+        "+def real_fn() -> int:\n"
+        "+    if True:\n"
+        "+        return 1\n"
+    )
+    assert "python_empty_pass" not in {h.rule for h in slop_scan.scan_unified_diff(ok_oneline)}
+
+    ctx_catch = (
+        "diff --git a/src/mod.py b/src/mod.py\n"
+        "--- a/src/mod.py\n"
+        "+++ b/src/mod.py\n"
+        "@@ -10,3 +10,3 @@\n"
+        " try:\n"
+        "     work()\n"
+        " ex" + "cept Exception:\n"
+        "-    raise\n"
+        "+    " + "pass\n"
+    )
+    assert "rh5_silent_catch" in {h.rule for h in slop_scan.scan_unified_diff(ctx_catch)}
+
+    # 5. PM-02: _is_safe_ro_toolchain_path blocks real_home/.gemini while allowing unrelated dirs
+    real_home = Path.home()
+    assert verification._is_safe_ro_toolchain_path(real_home / ".gemini", real_home) is False
+    other_dir = tmp_path / ".docker" / "venv"
+    other_dir.mkdir(parents=True)
+    assert verification._is_safe_ro_toolchain_path(other_dir, real_home) is True
+
 
 

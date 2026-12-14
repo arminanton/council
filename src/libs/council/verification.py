@@ -616,8 +616,9 @@ def _scrubbed_env(
         env["XDG_DATA_HOME"] = str(ep / "home" / ".local" / "share")
         env["XDG_STATE_HOME"] = str(ep / "home" / ".local" / "state")
         real_home_path = Path.home()
-        if "CARGO_HOME" not in env and (real_home_path / ".cargo").is_dir():
-            env["CARGO_HOME"] = str(real_home_path / ".cargo")
+        ep_cargo = ep / "cargo"
+        ep_cargo.mkdir(parents=True, exist_ok=True)
+        env["CARGO_HOME"] = str(ep_cargo)
         if "RUSTUP_HOME" not in env and (real_home_path / ".rustup").is_dir():
             env["RUSTUP_HOME"] = str(real_home_path / ".rustup")
     env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
@@ -703,9 +704,14 @@ def _is_safe_ro_toolchain_path(p: Path, real_home: Path) -> bool:
         real_home,
     }:
         return False
-    s = str(rp).lower()
-    if any(m in s for m in _SENSITIVE_DOT_MARKERS):
-        return False
+    for m in _SENSITIVE_DOT_MARKERS:
+        cred_dir = real_home / m.lstrip("/")
+        try:
+            cred_res = cred_dir.resolve()
+        except OSError:
+            cred_res = cred_dir
+        if rp == cred_res or rp.is_relative_to(cred_res):
+            return False
     for parent in (real_home / ".local", real_home / ".cache", real_home / ".config", real_home / ".nvm"):
         if rp == parent:
             return False
@@ -785,7 +791,7 @@ def _build_landlock_preexec(
         if ev:
             runtime_candidates.append(Path(ev).expanduser())
     for rel_cand in (
-        ".local/bin", ".nvm/versions", ".cargo", ".cargo/bin", ".rustup",
+        ".local/bin", ".nvm/versions", ".cargo/bin", ".rustup",
         ".cache/ms-playwright", ".local/share/uv", ".pyenv", ".asdf", ".local/share/mise",
     ):
         runtime_candidates.append(real_home / rel_cand)
@@ -797,12 +803,16 @@ def _build_landlock_preexec(
             gr = Path(git_root).resolve()
             wd_res = workdir.resolve()
             rh_res = real_home.resolve()
+            in_sensitive_home = any(
+                gr == (rh_res / m.lstrip("/")).resolve() or gr.is_relative_to((rh_res / m.lstrip("/")).resolve())
+                for m in _SENSITIVE_DOT_MARKERS
+            )
             if (
                 gr != wd_res
                 and wd_res.is_relative_to(gr)
                 and gr != rh_res
                 and not rh_res.is_relative_to(gr)
-                and not any(m in str(gr) for m in _SENSITIVE_DOT_MARKERS)
+                and not in_sensitive_home
             ):
                 ro_candidates.append(gr)
     except OSError as exc:
