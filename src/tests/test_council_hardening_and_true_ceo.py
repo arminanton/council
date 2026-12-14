@@ -1551,6 +1551,15 @@ def test_round7_followup_polish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     )
     rh15_hits = [h for h in slop_scan.scan_unified_diff(headerless_rh15) if h.rh_id == "RH-15"]
     assert len(rh15_hits) == 1 and rh15_hits[0].file == "src/a.py"
+    comment_only_rh15 = (
+        "diff --git a/src/a.py b/src/a.py\n"
+        "--- a/src/a.py\n"
+        "+++ b/src/a.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-# raise ValueError('old comment')\n"
+        "+# return None in comment\n"
+    )
+    assert not [h for h in slop_scan.scan_unified_diff(comment_only_rh15) if h.rh_id == "RH-15"]
 
     multiline_inline_stub = (
         "diff --git a/src/mod.py b/src/mod.py\n"
@@ -1573,22 +1582,29 @@ def test_round7_followup_polish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     )
     assert "python_empty_pass" not in {h.rule for h in slop_scan.scan_unified_diff(multiline_inline_ok)}
 
-    # 5b. probes._BROWSER_JS includes 10MB byte cap and lowercase header normalization
-    assert "10 * 1024 * 1024" in probes._BROWSER_JS
+    # 5b. probes._BROWSER_JS is unlimited by default (optional COUNCIL_PROBE_MAX_BYTES) and lowercases headers
+    import inspect as _insp
+    assert "10 * 1024 * 1024" not in probes._BROWSER_JS
+    assert "max_response_bytes" in probes._BROWSER_JS
+    assert "COUNCIL_PROBE_MAX_BYTES" in _insp.getsource(probes._run_browser_playwright)
     assert "outHeaders[lk]" in probes._BROWSER_JS
     assert "clean[lk] = v;" in probes._BROWSER_JS
 
-    # 5c. verification._build_landlock_preexec gracefully skips disappeared optional ro_entries paths under Landlock
+    # 5c. verification._build_landlock_preexec gracefully skips disappeared or unreadable optional ro_entries paths under Landlock
     if verification._detect_landlock_abi() >= 1:
         vanish_dir = tmp_path / "vanish_ro"
         vanish_dir.mkdir()
-        preexec_fn, _abi = verification._build_landlock_preexec(repo, tmp_path / "eph_r7", venv_root=None)
-        # Re-build with vanish_dir passed via COUNCIL_STAGE0_EXTRA_RO_PATHS then delete it before running child
-        monkeypatch.setenv("COUNCIL_STAGE0_EXTRA_RO_PATHS", str(vanish_dir))
-        preexec_vanish, _abi2 = verification._build_landlock_preexec(repo, tmp_path / "eph_r7b", venv_root=None)
-        vanish_dir.rmdir()
-        proc = subprocess.run([sys.executable, "-c", "print('LANDLOCK_OK')"], preexec_fn=preexec_vanish, capture_output=True, text=True)
-        assert proc.returncode == 0 and "LANDLOCK_OK" in proc.stdout
+        unreadable_dir = tmp_path / "unreadable_ro"
+        unreadable_dir.mkdir()
+        unreadable_dir.chmod(0o000)
+        try:
+            monkeypatch.setenv("COUNCIL_STAGE0_EXTRA_RO_PATHS", f"{vanish_dir}{os.pathsep}{unreadable_dir}")
+            preexec_vanish, _abi2 = verification._build_landlock_preexec(repo, tmp_path / "eph_r7b", venv_root=None)
+            vanish_dir.rmdir()
+            proc = subprocess.run([sys.executable, "-c", "print('LANDLOCK_OK')"], preexec_fn=preexec_vanish, capture_output=True, text=True)
+            assert proc.returncode == 0 and "LANDLOCK_OK" in proc.stdout
+        finally:
+            unreadable_dir.chmod(0o755)
 
 
 

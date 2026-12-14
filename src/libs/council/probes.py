@@ -455,17 +455,17 @@ function isLoopbackHost(ip) {
       const req = mod.request(opts, res => {
         const chunks = [];
         let totalBytes = 0;
-        const maxBytes = 10 * 1024 * 1024;
+        const maxBytes = Number(spec.max_response_bytes) > 0 ? Number(spec.max_response_bytes) : 0;
         res.on('data', c => {
           totalBytes += c.length;
-          if (totalBytes > maxBytes) {
-            req.destroy(new Error('pinnedNodeFetch response exceeds 10MB cap'));
+          if (maxBytes > 0 && totalBytes > maxBytes) {
+            req.destroy(new Error('pinnedNodeFetch response exceeds configured max_response_bytes'));
             return;
           }
           chunks.push(c);
         });
         res.on('end', () => {
-          if (totalBytes > maxBytes) return;
+          if (maxBytes > 0 && totalBytes > maxBytes) return;
           const outHeaders = {};
           for (const [k, v] of Object.entries(res.headers || {})) {
             const lk = k.toLowerCase();
@@ -995,12 +995,17 @@ def _run_browser_playwright(spec: ProbeSpec, node: str, pw: str, *, timeout: flo
         fh.write(_BROWSER_JS)
     shot_slug = _safe_criterion_slug(spec.criterion_id, "shot")
     shot_path = os.path.join(probe_dir, f"probe_{shot_slug}_{int(datetime.now().timestamp())}.png")
+    try:
+        _probe_max_bytes = max(0, int(os.environ.get("COUNCIL_PROBE_MAX_BYTES", "0") or 0))
+    except (TypeError, ValueError):
+        _probe_max_bytes = 0
     payload = {
         "target": target, "target_real": _pw_target_real, "workdir_real": _pw_workdir_real,
         "host_resolver_rules": _host_resolver_rules,
         "pinned_hosts": _pinned_hosts,
         "pinned_ip_map": _pinned_ip_map,
         "timeout_ms": int(min(timeout, 15.0) * 1000),
+        "max_response_bytes": _probe_max_bytes,
         "assert_text": spec.assert_text,
         "click_selector": spec.click_selector, "click_times": spec.click_times,
         "expect_text_in": spec.expect_text_in, "expect_text_equals": spec.expect_text_equals,

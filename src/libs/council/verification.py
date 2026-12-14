@@ -884,7 +884,7 @@ def _build_landlock_preexec(
             def _add_path(path_str: str, access_mask: int, *, optional: bool = False) -> None:
                 try:
                     fd = os.open(path_str, o_path_cloexec)
-                except FileNotFoundError:
+                except (FileNotFoundError, PermissionError):
                     if optional:
                         return
                     raise

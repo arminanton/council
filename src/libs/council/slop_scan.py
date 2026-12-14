@@ -258,7 +258,7 @@ def scan_unified_diff(
             code = raw[1:]
             if is_test and not _is_comment_only_line(code) and _ASSERTION_RE.search(code):
                 file_deleted_asserts[current_file] = file_deleted_asserts.get(current_file, 0) + 1
-            if re.search(r"\braise\s+\w+|['\"]deny['\"]", code):
+            if not _is_comment_only_line(code) and re.search(r"\braise\s+\w+|['\"]deny['\"]", code):
                 hunk_deleted_raises += 1
             continue
 
@@ -278,7 +278,7 @@ def scan_unified_diff(
         if is_test and not _is_comment_only_line(code) and _ASSERTION_RE.search(code):
             file_added_asserts[current_file] = file_added_asserts.get(current_file, 0) + 1
 
-        if re.search(r"\blogger\.warning\(|\breturn\s+None\b|['\"]allow['\"]", code):
+        if not _is_comment_only_line(code) and re.search(r"\blogger\.warning\(|\breturn\s+None\b|['\"]allow['\"]", code):
             hunk_added_downgrades.append((new_line, code))
 
         # RH-12: coverage exclusion tampering
