@@ -91,7 +91,7 @@ def _persona_signals(d: dict[str, Any], *, require_citations: bool = False) -> d
         0.5
         if (
             "user_agreement_risk" in coerced
-            or (raw_ua is not None and ua_low in {"", "n/a", "na", "ok", "agree", "looks good", "nothing", "not applicable"})
+            or (raw_ua is not None and ua_low in {"", "n/a", "na", "ok", "agree", "looks good", "nothing", "not applicable", "none", "no risk"})
         )
         else 0.0
     )
@@ -119,6 +119,7 @@ def _persona_signals(d: dict[str, Any], *, require_citations: bool = False) -> d
         "persona": d.get("persona"),
         "absent_counterargument": absent_counterargument,
         "absent_falsifier": absent_falsifier,
+        "absent_agreement_risk": absent_agreement_risk,
         "confidence_inflation": inflation,
         "grounded": has_citation,
         "score": round(score, 2),

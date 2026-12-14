@@ -1956,6 +1956,7 @@ def run_council(
                 if "ledger_persist_failed" not in blockers:
                     blockers.append("ledger_persist_failed")
                 result["stage0"]["stage0_blockers"] = blockers
+                result["stage0"]["stage0_all_passed"] = False
 
     if verdict_only:
         return _compact_verdict(result)
@@ -2410,6 +2411,7 @@ def gate(
                 if "ledger_persist_failed" not in blockers:
                     blockers.append("ledger_persist_failed")
                 result["stage0"]["stage0_blockers"] = blockers
+                result["stage0"]["stage0_all_passed"] = False
     if verdict_only:
         return _compact_verdict(result)
     return result
@@ -2785,6 +2787,8 @@ def adjudicate_verdicts(
     session_id: str = "",
     ui_url: str = "",
     context: str = "",
+    files: list[str] | None = None,
+    evidence_receipts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Deterministically validate grounded citations, audit sycophancy, enforce
     True-CEO veto coercion, and record the verified verdict + git_state_hash.
@@ -2821,6 +2825,7 @@ def adjudicate_verdicts(
             eff_repo,
             cache_key,
             spec=lookup_spec,
+            files=files,
             panel=lookup_panel,
             session_id=eff_sid,
             ui_url=ui_url,
@@ -2843,9 +2848,11 @@ def adjudicate_verdicts(
             workdir=eff_repo,
             objective_or_spec=eff_spec,
             diff="",
+            files=files,
             allow_synthetic_diff=True,
             run_autocheck=True,
             include_recent_commits=True,
+            evidence_receipts=evidence_receipts,
             final_response=context,
             ui_url=ui_url,
         )
@@ -2983,9 +2990,17 @@ def adjudicate_verdicts(
             resolved_panel_name = (
                 str(stage0_data.get("_resolved_panel") or rec.panel or "auto").strip()
                 if cached_stage0 is not None
-                else str(rec.panel or "auto").strip()
+                else str(
+                    ((stage0_report or {}).get("_resolved_panel") if isinstance(stage0_report, dict) and str((stage0_report or {}).get("_resolved_panel") or "").strip() in {"ceo_gate", "ship_gate", "ship_gate_audited"} else "")
+                    or rec.panel
+                    or "auto"
+                ).strip()
             ) or "auto"
-            expected_quorum = [_canonicalize_persona(str(p), roster).lower() for p in (rec.deliberators or []) if str(p).strip()]
+            if cached_stage0 is None and resolved_panel_name in {"ceo_gate", "ship_gate", "ship_gate_audited"} and _panel_available(resolved_panel_name):
+                _sel_gate = select_panel(mode="deep", panel=resolved_panel_name, panels=panels, roster=roster)
+                expected_quorum = [_canonicalize_persona(str(p), roster).lower() for p in (_sel_gate.deliberators or []) if str(p).strip()]
+            else:
+                expected_quorum = [_canonicalize_persona(str(p), roster).lower() for p in (rec.deliberators or []) if str(p).strip()]
             caller_exp = (stage0_report or {}).get("_expected_personas") if isinstance(stage0_report, dict) else None
             if caller_exp:
                 for p in caller_exp:
@@ -3085,7 +3100,7 @@ def adjudicate_verdicts(
                     or sess_ok == 0
                     or (isinstance(sess_ok, str) and sess_ok.strip().lower() in {"false", "0", "no", ""})
                 )
-                bad_status = audit_status in {"TOOL_ERROR", "LAZY_NO_READ", "FABRICATED_CITATION", "TIMED_OUT", "FAIL", "FAILED"}
+                bad_status = bool(audit_status) and audit_status != "CLEAN"
                 if rel not in {"high", "medium"} or sess_bad or bad_status:
                     flagged_audits.append(canon_ap)
             missing_audits = [p for p in provided_personas if p not in audited_personas]
@@ -3197,5 +3212,6 @@ def adjudicate_verdicts(
             if "ledger_persist_failed" not in blockers:
                 blockers.append("ledger_persist_failed")
             result["stage0"]["stage0_blockers"] = blockers
+            result["stage0"]["stage0_all_passed"] = False
 
     return result

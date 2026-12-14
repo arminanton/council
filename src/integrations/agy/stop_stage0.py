@@ -501,7 +501,8 @@ def main() -> int:
     try:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
-    except Exception:
+    except Exception as exc:
+        print(f"the-council stop_stage0 stdin parse error: {exc}", file=sys.stderr)
         return _allow()
 
     try:

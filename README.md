@@ -142,9 +142,9 @@ The original council. Present in the default `truth`/`deep` panels.
 | ♟️ | **Contrarian** | Argue the neglected, unpopular, non-obvious path the group is most likely to dismiss. |
 | ⚖️ | **Arbiter** | Synthesize the critics into one verdict *without* treating user preference as truth. Separates what the user wants from what the evidence supports. |
 
-### 🛡️ The 18 specialist lenses
+### 🛡️ The 25 specialist lenses
 
-The anti-sycophancy roster. Each is a domain expert with a single sharp question.
+The anti-sycophancy, code-gate, and UI/desktop verification roster. Each is a domain expert with a single sharp question.
 
 <details>
 <summary><b>🔬 Truth &amp; assumptions</b> — 4 lenses that attack the reasoning itself</summary>
@@ -264,9 +264,9 @@ deliberations) for low-latency gating. `query` accepts `evidence_search=true`
 
 | Mode | Deliberators | Use |
 |------|-------------|-----|
-| ⚡ `fast` | 1 critic + Arbiter | Cheap pre-checks and gates |
-| 🎯 `standard` | 3 critics + Arbiter | Default review |
-| 🌊 `deep` | 4 critics + second Arbiter pass | High-stakes or contentious decisions |
+| ⚡ `fast` | 6 critics + Arbiter | Bounded fast gate |
+| 🎯 `standard` | 7 critics + Arbiter | Default review (`truth`) |
+| 🌊 `deep` | 7 critics + second Arbiter pass | High-stakes or contentious decisions |
 
 Panels keep runs **bounded** — `standard` council never accidentally invokes all
 30 personas. For a hard decision, add `peer_review=true`.
@@ -435,6 +435,13 @@ Set in the MCP server `env` block (or the environment):
 | `COUNCIL_EVIDENCE_SEARCH` | Enable DuckDuckGo evidence search | `0` |
 | `COUNCIL_VERIFIER` | Enable the two/three-pass tool-using verification (skipped in `fast` mode regardless) | `1` |
 | `COUNCIL_VERIFIER_TIMEOUT` | Hard wall-clock bound (s) for the verifier agent | `180` |
+| `COUNCIL_VERIFIER_CHECK_TIMEOUT` | Per-check command timeout (s) inside local read-only verification | `300` |
+| `COUNCIL_STAGE0_CHECK_TIMEOUT` | Per-check command timeout (s) inside Stage 0 autocheck | `300` |
+| `COUNCIL_STAGE0_SANDBOX` | Stage 0 Landlock + ephemeral `$HOME` isolation (`1`/`0`/`off`) | `1` |
+| `COUNCIL_STAGE0_EXTRA_RO_PATHS` | Additional colon-separated safe read-only paths for Landlock | unset |
+| `COUNCIL_DIFF_CAP` | Envelope diff char cap before external artifact pointer | `512000` |
+| `COUNCIL_NONGIT_MAX_FILES` / `_BYTES` | Optional file/byte caps for non-git dir hashing (`0` = unlimited) | unlimited |
+| `COUNCIL_VERDICT_TTL_SECONDS` | Fresh ledger verdict max age (s) for Stop gate | `86400` |
 | `COUNCIL_VERIFIER_TOOLS` | Bounded tool allowlist for the copilot/codex verifier | `shell,read,fetch` |
 | `COUNCIL_VERIFIER_EFFORT` | Reasoning effort for the verifier agent (falls back to `COUNCIL_REASONING_EFFORT`) | `medium` |
 | `COUNCIL_VERIFIER_CONTEXT` | Verifier context window tier (`long`/`long_context` for large reads) | CLI default |
@@ -444,6 +451,8 @@ Set in the MCP server `env` block (or the environment):
 | `COUNCIL_LEGACY_TOOL_NAMES` | Expose `council_*` tool aliases | `1` |
 | `COUNCIL_HTTP_HOST` / `COUNCIL_HTTP_PORT` | Bind for `--http`/`--sse`/`--api` | `127.0.0.1` / `8848` |
 | `COUNCIL_API_TOKEN` | Bearer token for the REST API | unset (open on loopback) |
+| `COUNCIL_API_ALLOWED_WORKDIR` | Colon-separated root(s) restricting REST `workdir` | unset (required for non-loopback) |
+| `COUNCIL_API_ALLOW_LOOPBACK_UI_URL` | Allow loopback `ui_url` on authenticated remote REST API (`1`/`0`) | `0` |
 
 ### Per-persona model lanes
 
@@ -453,7 +462,7 @@ critics, or a code-specialized model for the security lens:
 ```bash
 COUNCIL_ARBITER_MODEL=claude-opus-4.7 \
 COUNCIL_DELIBERATOR_MODEL=claude-haiku-4.5 \
-COUNCIL_MODEL_SECURITYAUDITOR=gpt-5.3-codex \
+COUNCIL_MODEL_SECURITY_AUDITOR=gpt-5.3-codex \
   council-server
 ```
 

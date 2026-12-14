@@ -753,7 +753,7 @@ def has_fresh_verdict(
                     return None
                 if require_stage0_pass and (
                     s0_row not in ("checked", "passed", "ok", "allow")
-                    or (v_row == "conditional" and _conditional_has_unresolved_conditions(row))
+                    or (v_row == "conditional" and (bool(override_row) or _conditional_has_unresolved_conditions(row)))
                 ):
                     return None
             if panel in allowed_panels:
@@ -769,11 +769,12 @@ def has_fresh_verdict(
                     continue
                 ov = str(older.get("verdict") or "").strip().lower()
                 os0 = str(older.get("stage0_status") or "").strip().lower()
+                o_override = str(older.get("ceo_override_reason") or "").strip()
                 if ov == "deny":
                     return None
                 if require_stage0_pass and (
                     os0 not in ("checked", "passed", "ok", "allow")
-                    or (ov == "conditional" and _conditional_has_unresolved_conditions(older))
+                    or (ov == "conditional" and (bool(o_override) or _conditional_has_unresolved_conditions(older)))
                 ):
                     return None
                 break

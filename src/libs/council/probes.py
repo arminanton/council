@@ -294,11 +294,17 @@ def _run_process(spec: ProbeSpec, *, timeout: float, workdir: str) -> ProbeRecei
     if os.environ.get("AUTOPILOT_VERIFICATION", "").strip() == "1":
         return ProbeReceipt(PROCESS, UNAVAILABLE, spec.criterion_id,
                             summary="nested probe suppressed (already inside a probe run)", ran_at=_now())
+    ephemeral_root: Path | None = None
     try:
-        env = _verification._scrubbed_env(workdir)
+        ephemeral_root = Path(tempfile.mkdtemp(prefix="council-probe-proc-"))
+        for sub in ("home", "tmp", "config", "cache", "local_share", "local_state"):
+            (ephemeral_root / sub).mkdir(parents=True, exist_ok=True)
+        env = _verification._scrubbed_env(workdir, ephemeral_root=ephemeral_root)
         env["AUTOPILOT_VERIFICATION"] = "1"
+        preexec_fn, _ll_abi = _verification._build_landlock_preexec(Path(workdir), ephemeral_root)
         proc = subprocess.run(  # nosec B602 — allowlist-validated above
             spec.command, shell=True, cwd=workdir, env=env,
+            preexec_fn=preexec_fn,
             capture_output=True, text=True, timeout=timeout, check=False,
         )
         status = PASS if proc.returncode == 0 else FAIL
@@ -312,6 +318,9 @@ def _run_process(spec: ProbeSpec, *, timeout: float, workdir: str) -> ProbeRecei
     except Exception as exc:  # noqa: BLE001
         return ProbeReceipt(PROCESS, ERROR, spec.criterion_id, summary="process probe error",
                             detail=str(exc)[:300], ran_at=_now())
+    finally:
+        if ephemeral_root is not None:
+            shutil.rmtree(ephemeral_root, ignore_errors=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -1211,6 +1220,8 @@ def _run_browser_camofox(spec: ProbeSpec, base_url: str, *, timeout: float, work
         if spec.expect_text_in and spec.expect_text_equals:
             if spec.expect_text_in in selectors_map:
                 text_equals = str(selectors_map[spec.expect_text_in]).strip() == spec.expect_text_equals
+            elif selectors_map:
+                text_equals = False
             else:
                 text_equals = (
                     snapshot_text.strip() == spec.expect_text_equals

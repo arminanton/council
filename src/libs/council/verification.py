@@ -252,27 +252,34 @@ _READ_PATH_CONFINED_VERBS = frozenset({
     "cat", "head", "tail", "ls", "find", "stat", "file",
     "grep", "rg", "egrep", "fgrep", "sed", "awk", "jq",
     "wc", "sort", "uniq", "diff", "sha256sum", "md5sum", "cksum",
+    "python", "python3", "node", "make", "pytest", "ruff", "mypy",
 })
 
 
 def _check_segment_path_confinement(verb: str, tokens: list[str]) -> tuple[bool, str]:
     """Block sensitive system/user paths, home dotdirs, and parent-dir traversal in command args."""
     for tok in tokens[1:]:
-        low_tok = tok.lower()
-        for sensitive in _SENSITIVE_ABS_PATHS:
-            if sensitive in low_tok:
-                return False, f"sensitive system path not allowlisted: {tok!r}"
-        for dot_marker in _SENSITIVE_DOT_MARKERS:
-            if dot_marker in low_tok:
-                return False, f"sensitive dotdir path not allowlisted: {tok!r}"
-        if tok.startswith("~") or tok == "/root" or tok.startswith("/root/"):
-            return False, f"home/root path reference not allowlisted: {tok!r}"
-        if tok == ".." or tok.startswith("../") or "/../" in tok or tok.endswith("/..") or tok == "\\..":
-            return False, f"parent path traversal not allowlisted: {tok!r}"
-        if re.search(r"/(?:home|users)/[^/]+/\.[^/]", tok, re.I):
-            return False, f"user hidden dotfile path not allowlisted: {tok!r}"
-        if verb in _READ_PATH_CONFINED_VERBS and tok.startswith(("/home/", "/Users/", "/etc/", "/var/", "/proc/", "/sys/")):
-            return False, f"outside-workdir absolute path not allowlisted for {verb}: {tok!r}"
+        parts_to_check = [tok]
+        if "=" in tok:
+            parts_to_check.append(tok.split("=", 1)[1])
+        if tok.startswith(("-C", "-f")) and len(tok) > 2:
+            parts_to_check.append(tok[2:])
+        for item in parts_to_check:
+            low_tok = item.lower()
+            for sensitive in _SENSITIVE_ABS_PATHS:
+                if sensitive in low_tok:
+                    return False, f"sensitive system path not allowlisted: {tok!r}"
+            for dot_marker in _SENSITIVE_DOT_MARKERS:
+                if dot_marker in low_tok:
+                    return False, f"sensitive dotdir path not allowlisted: {tok!r}"
+            if item.startswith("~") or item == "/root" or item.startswith("/root/"):
+                return False, f"home/root path reference not allowlisted: {tok!r}"
+            if item == ".." or item.startswith("../") or "/../" in item or item.endswith("/..") or item == "\\..":
+                return False, f"parent path traversal not allowlisted: {tok!r}"
+            if re.search(r"/(?:home|users)/[^/]+/\.[^/]", item, re.I):
+                return False, f"user hidden dotfile path not allowlisted: {tok!r}"
+            if verb in _READ_PATH_CONFINED_VERBS and item.startswith(("/home/", "/Users/", "/etc/", "/var/", "/proc/", "/sys/")):
+                return False, f"outside-workdir absolute path not allowlisted for {verb}: {tok!r}"
     return True, ""
 
 
@@ -301,9 +308,9 @@ def _segment_ok(segment: str) -> tuple[bool, str]:
         ):
             return False, f"{verb} inline/hook/plugin flags not allowed"
         if args in (["--version"], ["-V"]):
-            return True, ""
+            return _check_segment_path_confinement(verb, tokens)
         if len(args) >= 2 and args[0] == "-m" and args[1] in _PYTHON_ALLOWED_MODULES:
-            return True, ""
+            return _check_segment_path_confinement(verb, tokens)
         return False, f"{verb} requires --version/-V or -m <allowlisted_module>"
     if verb == "pylint":
         if any(
@@ -325,7 +332,7 @@ def _segment_ok(segment: str) -> tuple[bool, str]:
             for a in args[1:]
         ):
             return False, "node eval/require/loader/env-file flags not allowed"
-        return True, ""
+        return _check_segment_path_confinement(verb, tokens)
     if verb == "make":
         args = tokens[1:]
         targets: list[str] = []
@@ -349,7 +356,7 @@ def _segment_ok(segment: str) -> tuple[bool, str]:
                 return False, f"make target not allowlisted: {t}"
         if not targets:
             return False, "make requires at least one allowlisted target"
-        return True, ""
+        return _check_segment_path_confinement(verb, tokens)
     if verb == "git":
         if any(
             a in {"-c", "--config-env", "--git-dir", "--work-tree", "--output", "--exec-path", "--upload-pack", "--receive-pack"}

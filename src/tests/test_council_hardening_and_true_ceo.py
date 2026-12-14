@@ -511,3 +511,144 @@ def test_personas_panels_yaml_sycophancy_and_lossless_adr(tmp_path: Path, monkey
     assert parsed_row["truncated"] is True
     assert parsed_row["dossier_json_path"] == rec["dossier_json_path"]
     assert parsed_row["dossier_sha256"] == rec["dossier_sha256"]
+
+
+def test_round1_critic_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Round 1 True-CEO critic blocker/warning fixes across verification, slop_scan, ledger, deliberation, probes, and openapi."""
+    from council import __version__, slop_scan
+
+    # 1. PM-1 / DA-01: python3 -m, node --test, make -C cannot bypass path confinement
+    for bad_cmd in (
+        "python3 -m pytest /home/ubuntu/.ssh/id_rsa",
+        "python3 -m unittest /etc/passwd",
+        "node --test /etc/passwd",
+        "make -C ../secret test",
+        "make -f /etc/passwd check",
+    ):
+        ok, _ = verification.validate_command(bad_cmd)
+        assert ok is False, f"Expected path confinement to reject: {bad_cmd!r}"
+    for good_cmd in ("python3 -m pytest -q tests/test_ok.py", "node --version", "make test"):
+        ok, why = verification.validate_command(good_cmd)
+        assert ok is True, f"Expected valid command to pass: {good_cmd!r} ({why})"
+
+    # 2. slop_scan catches single-line python stub defs and silent ellipsis catch blocks
+    single_diff = (
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,3 @@\n"
+        "+def stub_one(): " + "pass\n"
+        "+try:\n+    x = 1\n+ex" + "cept Exception: " + "...\n"
+    )
+    rules = {h.rule for h in slop_scan.scan_unified_diff(single_diff)}
+    assert "python_empty_pass" in rules
+    assert "rh5_silent_catch" in rules
+
+    # 3. F1 Architecture: has_fresh_verdict rejects gate_panels row with ceo_override_reason on non-gate allowed_panels
+    ldir = tmp_path / "ledger_f1"
+    monkeypatch.setenv("COUNCIL_LEDGER_DIR", str(ldir))
+    repo = tmp_path / "repo_f1"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    gh = git_state.compute_git_state_hash(repo)
+    ledger.record_decision(
+        tool="adjudicate_verdicts",
+        objective="gate override",
+        result={
+            "verdict": "conditional",
+            "confidence": 0.5,
+            "arbiter": {"verdict": "conditional", "ceo_override_reason": "Ceiling coerced", "required_checks": []},
+            "meta": {"panel": "ceo_gate", "stage0": {"stage0_all_passed": True}},
+            "stage0": {"stage0_all_passed": True, "stage0_blockers": []},
+            "deliberations": [],
+        },
+        project_root=str(repo),
+        git_state_hash=gh,
+        session_id="s-f1",
+        ledger_dir=ldir,
+    )
+    assert ledger.has_fresh_verdict(gh, project_root=str(repo), session_id="s-f1", allowed_panels=("truth",), require_stage0_pass=True, ledger_dir=ldir) is None
+
+    # 4. F2/SSH-04 & SSH-03 & DA-03: ledger_persist_failed sets stage0_all_passed=False; non-CLEAN status rejected; cache miss keeps gate panel
+    deliberation._PREPARED_STAGE0.clear()
+    (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+    prep = deliberation.prepare_blind_envelope(repo_path=str(repo), spec="Check remediations", panel="ship_gate_audited", session_id="s-f2")
+    critics = [
+        {
+            "persona": p,
+            "claim": f"{p} reviewed app.py:1",
+            "confidence": 0.85,
+            "evidence": ["app.py:1"],
+            "assumptions": ["a"],
+            "falsifier": f"Would fail if app.py line 1 reverted for {p}.",
+            "user_agreement_risk": "independent check of app.py",
+            "best_counterargument": f"Edge behavior could still diverge for {p}.",
+            "key_points": ["app.py:1"],
+            "sources": ["app.py:1"],
+            "grounded_citations": ["app.py:1"],
+            "veto": False,
+            "veto_reason": "",
+        }
+        for p in prep["personas"]
+    ]
+    arb_ok = {
+        "what_user_seems_to_want": "ship",
+        "what_evidence_supports": "app.py:1",
+        "safest_reversible_path": "commit",
+        "most_likely_wrong_point": "none",
+        "fastest_uncertainty_reducing_check": "pytest",
+        "accuracy_ceiling_applied": False,
+        "accuracy_ceiling_reason": "verified",
+        "verdict": "allow",
+        "required_checks": [],
+        "safe_alternative": "revert",
+    }
+    bad_status_audits = [
+        {"persona": p, "reliability": "high", "status": "UNVERIFIED" if i == 0 else "CLEAN", "session_ok": True, "flaws": []}
+        for i, p in enumerate(prep["personas"])
+    ]
+    res_bad_stat = deliberation.adjudicate_verdicts(
+        repo_path=str(repo),
+        git_state_hash=prep["git_state_hash"],
+        stage0_report=prep["stage0_report"],
+        critic_verdicts=critics,
+        arbiter_verdict=arb_ok,
+        critic_session_audits=bad_status_audits,
+        panel="ship_gate_audited",
+        session_id="s-f2",
+        record_ledger=False,
+    )
+    assert res_bad_stat["verdict"] == "deny"
+    assert prep["personas"][0] in res_bad_stat["meta"]["forensic_error"]
+
+    # Cache miss with panel="auto" preserves _resolved_panel="ship_gate_audited"
+    deliberation._PREPARED_STAGE0.clear()
+    clean_audits = [{"persona": p, "reliability": "high", "status": "CLEAN", "session_ok": True, "flaws": []} for p in prep["personas"]]
+    monkeypatch.setattr(ledger, "record_decision", lambda **_kw: (_ for _ in ()).throw(OSError("readonly ledger")))
+    res_lfail = deliberation.adjudicate_verdicts(
+        repo_path=str(repo),
+        git_state_hash=prep["git_state_hash"],
+        stage0_report={"_resolved_panel": "ship_gate_audited"},
+        critic_verdicts=critics,
+        arbiter_verdict=arb_ok,
+        critic_session_audits=clean_audits,
+        panel="auto",
+        session_id="s-f2",
+        record_ledger=True,
+    )
+    assert res_lfail["meta"]["panel"] == "ship_gate_audited"
+    assert res_lfail["verdict"] == "deny"
+    assert "ledger_persist_failed" in res_lfail["stage0"]["stage0_blockers"]
+    assert res_lfail["stage0"]["stage0_all_passed"] is False
+
+    # 5. OpenAPI 1.2.0 schema/version parity
+    spec = yaml.safe_load((ROOT / "openapi.yaml").read_text(encoding="utf-8"))
+    assert __version__ == "1.2.0"
+    assert spec["info"]["version"] == "1.2.0"
+    assert {"audited", "ceo"}.issubset(set(spec["components"]["schemas"]["QueryArgs"]["properties"]["preset"]["enum"]))
+    assert spec["components"]["schemas"]["ReviewClaimArgs"]["properties"]["stage0"]["default"] is True
+    assert spec["components"]["schemas"]["ReviewClaimArgs"]["properties"]["blind"]["default"] is True
+    assert spec["components"]["schemas"]["EvaluateArgs"]["properties"]["stage0"]["default"] is True
+    assert "fix_plan" in spec["components"]["schemas"]["Arbiter"]["properties"]
+    assert "finding_dispositions" in spec["components"]["schemas"]["Arbiter"]["properties"]
+

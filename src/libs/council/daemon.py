@@ -337,6 +337,10 @@ class CouncilDaemon:
         finally:
             os.umask(old_umask)
         os.chmod(str(path), 0o600)
+        try:
+            sock_ino: int | None = path.stat().st_ino
+        except OSError:
+            sock_ino = None
         srv.listen(64)
         self._sock = srv
         pid_path().write_text(str(os.getpid()), encoding="utf-8")
@@ -362,7 +366,10 @@ class CouncilDaemon:
         finally:
             self.pool.shutdown(wait=True)
             try:
-                path.unlink()
+                if sock_ino is None or path.stat().st_ino == sock_ino:
+                    path.unlink()
+            except FileNotFoundError as exc:
+                logging.getLogger(__name__).debug("daemon socket already removed: %s", exc)
             except OSError as exc:
                 logging.getLogger(__name__).debug("daemon socket unlink failed: %s", exc)
             try:

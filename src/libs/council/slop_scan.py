@@ -86,7 +86,7 @@ _LINE_RULES: tuple[tuple[str, str, str, str, bool, bool, bool, re.Pattern[str]],
     ("rh4_linter_suppression", "suppression", "block", "RH-4", False, False, False,
      re.compile(r"(?:#\s*(?:noqa|type:\s*ignore|pragma:\s*no\s*cover)|@ts-(?:ignore|expect-error|nocheck)|eslint-disable(?:-next-line)?|#\[\s*allow\(|//\s*nolint\b|@SuppressWarnings)")),
     ("rh5_silent_catch", "anti_cheat", "block", "RH-5", False, False, False,
-     re.compile(r"(?:except(?:\s+[^:]+)?\s*:\s*(?:pass|\.\.\.)\b|catch\s*\([^)]*\)\s*\{\s*\}|\.catch\s*\(\s*\(\s*\)\s*=>\s*\{\s*\}\s*\))")),
+     re.compile(r"(?:except(?:\s+[^:]+)?\s*:\s*(?:pass\b|\.\.\.(?!\w))|catch\s*\([^)]*\)\s*\{\s*\}|\.catch\s*\(\s*\(\s*\)\s*=>\s*\{\s*\}\s*\))")),
     ("rh6_env_sniffing", "anti_cheat", "block", "RH-6", True, False, False,
      re.compile(r"(?:PYTEST_CURRENT_TEST|UNDER_TEST|NODE_ENV\s*={2,3}\s*['\"]test['\"]|cfg!\(\s*test\s*\))")),
     ("rh7_mock_in_prod", "anti_cheat", "block", "RH-7", True, False, False,
@@ -335,6 +335,29 @@ def scan_unified_diff(
             # Skip `@abstractmethod` / `Protocol` class stubs when clearly annotated
             if re.match(r"^(?:async\s+)?def\s+(\w+)\s*\(", stripped):
                 prev_line = lines[idx - 1][1].strip() if idx > 0 and lines[idx - 1][0] == ln - 1 else ""
+                m_single = re.match(r"^(?:async\s+)?def\s+(\w+)\s*\([^)]*\)\s*(?:->[^:]+)?:\s*(pass|\.\.\.)\s*(?:#.*)?$", stripped)
+                if m_single and "@abstractmethod" not in prev_line:
+                    fn_name = m_single.group(1)
+                    if is_test and fn_name.startswith("test_"):
+                        hits.append(SlopHit(
+                            category="test_weakening",
+                            severity="block",
+                            file=fpath,
+                            line=ln,
+                            snippet=stripped[:120],
+                            rule="rh11_empty_test_body",
+                            rh_id="RH-11",
+                        ))
+                    else:
+                        hits.append(SlopHit(
+                            category="stub",
+                            severity="block",
+                            file=fpath,
+                            line=ln,
+                            snippet=stripped[:120],
+                            rule="python_empty_pass",
+                            rh_id="",
+                        ))
                 sig_end = idx
                 if not stripped.split("#", 1)[0].rstrip().endswith(":"):
                     prev_sig_ln = ln

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Council REST API
-  version: "1.1.1"
+  version: "1.2.0"
   description: |
     Durable, adversarial preflight and decision review for autonomous agents.
     Every `/v1/council/{tool}` call delegates to the durable Council daemon
@@ -194,7 +194,7 @@ components:
         panel: { $ref: "#/components/schemas/Panel" }
         preset:
           type: string
-          enum: [balanced, security, arch, product, research, adversarial]
+          enum: [balanced, security, audited, ceo, arch, product, research, adversarial]
         personas:
           type: array
           items: { type: string }
@@ -289,10 +289,10 @@ components:
         evidence_search: { type: boolean, default: true }
         mode: { $ref: "#/components/schemas/Mode" }
         panel: { $ref: "#/components/schemas/Panel" }
-        blind: { type: boolean, default: false }
-        stage0: { type: boolean, default: false }
+        blind: { type: boolean, default: true }
+        stage0: { type: boolean, default: true }
         workdir: { type: string }
-        record_ledger: { type: boolean, default: true }
+        record_ledger: { type: boolean, default: false }
         session_id: { type: string }
     DecisionArgs:
       type: object
@@ -318,7 +318,7 @@ components:
           items: { type: string }
         mode: { $ref: "#/components/schemas/Mode" }
         panel: { $ref: "#/components/schemas/Panel" }
-        stage0: { type: boolean, default: false }
+        stage0: { type: boolean, default: true }
         workdir: { type: string }
         session_id: { type: string }
     Deliberation:
@@ -339,7 +339,6 @@ components:
         sources: { type: array, items: { type: string } }
         grounded_citations: { type: array, items: { type: object } }
         findings: { type: array, items: { type: object } }
-        dropped_bugs: { type: array, items: { type: object } }
         veto: { type: boolean }
         veto_reason: { type: string }
         parse_ok: { type: boolean }
@@ -360,7 +359,13 @@ components:
         required_checks: { type: array, items: { type: string } }
         safe_alternative: { type: string }
         forensic_audit: { type: object }
-        arbiter_fix_plan: { type: array, items: { type: object } }
+        finding_dispositions: { type: array, items: { type: object } }
+        dropped_bugs: { type: array, items: { type: object } }
+        fix_plan:
+          oneOf:
+            - type: string
+            - type: array
+              items: { type: string }
         parse_ok: { type: boolean }
         model: { type: string }
     CouncilResult:
