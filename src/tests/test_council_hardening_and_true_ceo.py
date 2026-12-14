@@ -1607,6 +1607,91 @@ def test_round7_followup_polish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
             unreadable_dir.chmod(0o755)
 
 
+def test_agy_ephemeral_session_autodelete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify agy CLI calls switch to JSON output, parse response, and delete ephemeral conversation IDs."""
+    import asyncio
+    import http.server
+    import threading
+    from council import client
+
+    # 1. ConversationService/DeleteConversation HTTP path
+    deleted_ids: list[str] = []
+
+    class _DelHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            ln = int(self.headers.get("Content-Length", "0") or 0)
+            body = json.loads(self.rfile.read(ln).decode("utf-8"))
+            if self.path.endswith("/DeleteConversation") and self.headers.get("x-antigravity-csrf-token") == "csrf-tok":
+                deleted_ids.append(body.get("conversationId", ""))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, *_a) -> None:
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DelHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        fake_agy = tmp_path / "agy-bin"
+        fake_agy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "assert sys.argv[sys.argv.index('--output-format') + 1] == 'json'\n"
+            "print(json.dumps({'conversation_id': 'ephem-123', 'response': '{\"ok\": true}', 'status': 'OK'}))\n"
+        )
+        fake_agy.chmod(0o755)
+        monkeypatch.setenv("AGY_CLI", str(fake_agy))
+        monkeypatch.setenv("COUNCIL_WORKDIR", str(tmp_path))
+        monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", f"127.0.0.1:{srv.server_address[1]}")
+        monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "csrf-tok")
+        monkeypatch.delenv("COUNCIL_KEEP_AGY_SESSIONS", raising=False)
+
+        resp = asyncio.run(client.cli_call("sys", "prompt", provider="agy", model="default"))
+        assert resp.text == '{"ok": true}'
+        assert deleted_ids == ["ephem-123"]
+
+        # 2. COUNCIL_KEEP_AGY_SESSIONS=1 retains session and uses text output
+        fake_keep = tmp_path / "agy-bin"
+        fake_keep.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "assert sys.argv[sys.argv.index('--output-format') + 1] == 'text'\n"
+            "print('KEPT_TEXT')\n"
+        )
+        fake_keep.chmod(0o755)
+        monkeypatch.setenv("COUNCIL_KEEP_AGY_SESSIONS", "1")
+        resp_keep = asyncio.run(client.cli_call("sys", "prompt", provider="agy", model="default"))
+        assert resp_keep.text == "KEPT_TEXT"
+        assert deleted_ids == ["ephem-123"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 3. Fallback to `agy-bin conversations clean -y <id>` when ConversationService env is absent
+    cleaned_log = tmp_path / "cleaned.txt"
+    fake_fb = tmp_path / "agy-bin"
+    fake_fb.write_text(
+        f"#!/usr/bin/env python3\n"
+        f"import json, sys\n"
+        f"if sys.argv[1:4] == ['conversations', 'clean', '-y']:\n"
+        f"    open({str(cleaned_log)!r}, 'a').write(sys.argv[4] + '\\n')\n"
+        f"    sys.exit(0)\n"
+        f"print(json.dumps({{'conversation_id': 'ephem-456', 'response': 'FB_OK'}}))\n"
+    )
+    fake_fb.chmod(0o755)
+    monkeypatch.delenv("COUNCIL_KEEP_AGY_SESSIONS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+    resp_fb = asyncio.run(client.cli_call("sys", "prompt", provider="agy", model="default"))
+    assert resp_fb.text == "FB_OK"
+    assert cleaned_log.read_text().strip() == "ephem-456"
+
+
+
 
 
 

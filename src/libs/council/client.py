@@ -11,6 +11,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -591,6 +593,64 @@ def _scrubbed_cli_env(provider: str | None = None) -> dict[str, str]:
     return sub_env
 
 
+def _delete_ephemeral_agy_conversation(conversation_id: str, binary: str = "") -> bool:
+    """Best-effort deletion of ephemeral standalone `agy -p` Council runs so they do not clutter `/resume`."""
+    cid = (conversation_id or "").strip()
+    if not cid or os.environ.get("COUNCIL_KEEP_AGY_SESSIONS", "").strip() == "1":
+        return False
+    ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if ls_addr and csrf:
+        try:
+            url = f"http://{ls_addr}/product.v1.ConversationService/DeleteConversation"
+            req = urllib.request.Request(
+                url,
+                data=json.dumps({"conversationId": cid}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Connect-Protocol-Version": "1",
+                    "x-antigravity-csrf-token": csrf,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:  # nosec B310 - local ANTIGRAVITY_LS_ADDRESS RPC
+                return 200 <= getattr(resp, "status", 200) < 300
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+            logger.debug("ConversationService DeleteConversation failed for %s: %s", cid, exc)
+    clean_bin = (
+        binary if (binary and os.path.basename(binary) == "agy-bin") else ""
+    ) or shutil.which("agy-bin") or shutil.which("agy") or binary
+    if not clean_bin:
+        return False
+    try:
+        proc = subprocess.run(
+            [clean_bin, "conversations", "clean", "-y", cid],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("agy conversations clean failed for %s: %s", cid, exc)
+        return False
+
+
+def _extract_agy_json_response(raw_text: str) -> tuple[str, str]:
+    """Extract (response_text, conversation_id) from `agy --output-format json`, or fall back to raw text."""
+    stripped = (raw_text or "").strip()
+    if not stripped.startswith("{"):
+        return stripped, ""
+    try:
+        obj = json.loads(stripped)
+    except (ValueError, TypeError):
+        return stripped, ""
+    if not isinstance(obj, dict) or "response" not in obj:
+        return stripped, ""
+    cid = str(obj.get("conversation_id") or obj.get("conversationId") or obj.get("session_id") or "").strip()
+    resp_text = str(obj.get("response") or "").strip()
+    return (resp_text or stripped), cid
+
+
 async def cli_call(
     system: str,
     prompt: str,
@@ -604,7 +664,13 @@ async def cli_call(
     model = model or os.environ.get("COUNCIL_MODEL", "offline-same-model")
     if provider == "offline":
         return await offline_call(system, prompt, model=model, max_tokens=max_tokens)
-    command = _cli_command(provider, model, f"{system}\n\n{prompt}")
+    command = list(_cli_command(provider, model, f"{system}\n\n{prompt}"))
+    is_agy = provider.strip().lower() in ("agy", "antigravity")
+    keep_agy = os.environ.get("COUNCIL_KEEP_AGY_SESSIONS", "").strip() == "1"
+    if is_agy and not keep_agy and "--output-format" in command:
+        fmt_idx = command.index("--output-format")
+        if fmt_idx + 1 < len(command) and command[fmt_idx + 1] == "text":
+            command[fmt_idx + 1] = "json"
     if not shutil.which(command[0]):
         raise FileNotFoundError(f"Council provider executable not found for {provider}: {command[0]}")
     # Default: 300s wall-clock cap. Set COUNCIL_CLI_TIMEOUT=0 for explicit unbounded waits.
@@ -724,7 +790,13 @@ async def cli_call(
             f"{bytes(stderr_buf).decode(errors='replace')[-2000:]} "
             f"(full log: {log_path})"
         )
-    text = bytes(stdout_buf).decode(errors="replace").strip()
+    raw_text = bytes(stdout_buf).decode(errors="replace").strip()
+    if is_agy:
+        text, ephem_cid = _extract_agy_json_response(raw_text)
+        if ephem_cid and not keep_agy:
+            _delete_ephemeral_agy_conversation(ephem_cid, binary=command[0] if command else "")
+    else:
+        text = raw_text
     return ModelResponse(text=text, tokens=max(1, len(text.split())))
 
 
