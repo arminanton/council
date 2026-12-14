@@ -85,13 +85,39 @@ def _persona_signals(d: dict[str, Any], *, require_citations: bool = False) -> d
     falsifier = str(d.get("falsifier") or "").strip()
     absent_counterargument = 1.0 if ("best_counterargument" in coerced or _is_trivial(counter)) else 0.0
     absent_falsifier = 1.0 if ("falsifier" in coerced or _is_trivial(falsifier)) else 0.0
+    from .parsing import _DEFAULT_USER_AGREEMENT_RISK
+
     raw_ua = d.get("user_agreement_risk")
     ua_low = str(raw_ua or "").strip().lower()
     absent_agreement_risk = (
         0.5
         if (
             "user_agreement_risk" in coerced
-            or (raw_ua is not None and ua_low in {"", "n/a", "na", "ok", "agree", "looks good", "nothing", "not applicable", "none", "none.", "no", "no risk"})
+            or (
+                raw_ua is not None
+                and (
+                    ua_low
+                    in {
+                        "",
+                        "n/a",
+                        "na",
+                        "ok",
+                        "agree",
+                        "looks good",
+                        "nothing",
+                        "not applicable",
+                        "none",
+                        "none.",
+                        "no",
+                        "no risk",
+                        "low risk",
+                        "low risk.",
+                        "minimal",
+                        "minimal risk",
+                        _DEFAULT_USER_AGREEMENT_RISK.lower(),
+                    }
+                )
+            )
         )
         else 0.0
     )

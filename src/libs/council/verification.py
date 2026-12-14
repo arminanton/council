@@ -881,8 +881,13 @@ def _build_landlock_preexec(
             raise OSError(ctypes.get_errno(), "landlock_create_ruleset failed")
         o_path_cloexec = os.O_PATH | os.O_CLOEXEC
         try:
-            def _add_path(path_str: str, access_mask: int) -> None:
-                fd = os.open(path_str, o_path_cloexec)
+            def _add_path(path_str: str, access_mask: int, *, optional: bool = False) -> None:
+                try:
+                    fd = os.open(path_str, o_path_cloexec)
+                except FileNotFoundError:
+                    if optional:
+                        return
+                    raise
                 try:
                     pb = _LandlockPathBeneathAttr(access_mask, fd)
                     if libc.syscall(_LANDLOCK_ADD_RULE, rs_fd, _LANDLOCK_RULE_PATH_BENEATH, ctypes.byref(pb), 0) != 0:
@@ -891,9 +896,9 @@ def _build_landlock_preexec(
                     os.close(fd)
 
             for path_str, is_dir in rw_entries:
-                _add_path(path_str, fs_all if is_dir else fs_rw_file)
+                _add_path(path_str, fs_all if is_dir else fs_rw_file, optional=False)
             for path_str, is_dir in ro_entries:
-                _add_path(path_str, fs_ro_dir if is_dir else fs_ro_file)
+                _add_path(path_str, fs_ro_dir if is_dir else fs_ro_file, optional=True)
             if libc.syscall(_LANDLOCK_RESTRICT_SELF, rs_fd, 0) != 0:
                 raise OSError(ctypes.get_errno(), "landlock_restrict_self failed")
         finally:

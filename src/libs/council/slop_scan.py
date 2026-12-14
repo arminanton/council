@@ -203,22 +203,27 @@ def scan_unified_diff(
             continue
         in_hunk = hunk_old_rem > 0 or hunk_new_rem > 0
         if not in_hunk and (raw.startswith("--- a/") or raw.startswith('--- "a/')):
+            _flush_rh15_hunk()
             pending_old_file = _unquote_diff_path(raw[6:] if raw.startswith("--- a/") else '"' + raw[7:])
             continue
         if not in_hunk and raw.startswith("--- "):
+            _flush_rh15_hunk()
             pending_old_file = ""
             continue
         if not in_hunk and (raw.startswith("+++ b/") or raw.startswith('+++ "b/')):
+            _flush_rh15_hunk()
             current_file = _unquote_diff_path(raw[6:] if raw.startswith("+++ b/") else '"' + raw[7:])
             pending_old_file = ""
             new_line = 0
             continue
         if not in_hunk and raw.startswith("+++ /dev/null") and pending_old_file:
+            _flush_rh15_hunk()
             current_file = pending_old_file
             pending_old_file = ""
             new_line = 0
             continue
         if not in_hunk and raw.startswith("+++ "):
+            _flush_rh15_hunk()
             pending_old_file = ""
             new_line = 0
             continue
@@ -453,16 +458,75 @@ def scan_unified_diff(
                     if after_colon:
                         continue
                 sig_end = idx
+                multi_inline_handled = False
                 if not _strip_inline_comment(stripped).rstrip().endswith(":"):
                     prev_sig_ln = ln
+                    m_paren = paren_depth
+                    m_bracket = bracket_depth
                     for j in range(idx + 1, min(len(lines), idx + 12)):
-                        cand_sig_ln, cand_sig_code, _cand_added = lines[j]
+                        cand_sig_ln, cand_sig_code, cand_sig_added = lines[j]
                         if cand_sig_ln != prev_sig_ln + 1:
                             break
                         prev_sig_ln = cand_sig_ln
                         sig_end = j
-                        if _strip_inline_comment(cand_sig_code).rstrip().endswith(":"):
+                        cand_clean = _strip_inline_comment(cand_sig_code).strip()
+                        c_in_sq = False
+                        c_in_dq = False
+                        c_in_esc = False
+                        c_colon_idx = -1
+                        for ci2, ch2 in enumerate(cand_clean):
+                            if c_in_esc:
+                                c_in_esc = False
+                                continue
+                            if (c_in_sq or c_in_dq) and ch2 == "\\":
+                                c_in_esc = True
+                                continue
+                            if ch2 == "'" and not c_in_dq:
+                                c_in_sq = not c_in_sq
+                            elif ch2 == '"' and not c_in_sq:
+                                c_in_dq = not c_in_dq
+                            elif not c_in_sq and not c_in_dq:
+                                if ch2 == "(":
+                                    m_paren += 1
+                                elif ch2 == ")":
+                                    m_paren = max(0, m_paren - 1)
+                                elif ch2 == "[":
+                                    m_bracket += 1
+                                elif ch2 == "]":
+                                    m_bracket = max(0, m_bracket - 1)
+                                elif ch2 == ":" and m_paren == 0 and m_bracket == 0:
+                                    c_colon_idx = ci2
+                                    break
+                        if c_colon_idx != -1:
+                            after_c = cand_clean[c_colon_idx + 1:].strip()
+                            if after_c:
+                                multi_inline_handled = True
+                                if (is_added or cand_sig_added) and not has_abstract and after_c in ("pass", "..."):
+                                    m_fn = re.match(r"^(?:async\s+)?def\s+(\w+)", stripped)
+                                    fn_name = m_fn.group(1) if m_fn else ""
+                                    if is_test and fn_name.startswith("test_"):
+                                        hits.append(SlopHit(
+                                            category="test_weakening",
+                                            severity="block",
+                                            file=fpath,
+                                            line=ln,
+                                            snippet=f"{stripped} ... {cand_clean}"[:120],
+                                            rule="rh11_empty_test_body",
+                                            rh_id="RH-11",
+                                        ))
+                                    else:
+                                        hits.append(SlopHit(
+                                            category="stub",
+                                            severity="block",
+                                            file=fpath,
+                                            line=ln,
+                                            snippet=f"{stripped} ... {cand_clean}"[:120],
+                                            rule="python_empty_pass",
+                                            rh_id="",
+                                        ))
                             break
+                if multi_inline_handled:
+                    continue
                 nxt_info = _next_code_line(lines, sig_end)
                 if nxt_info is not None:
                     _, next_raw, next_code, next_added = nxt_info

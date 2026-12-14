@@ -454,13 +454,23 @@ function isLoopbackHost(ip) {
       }
       const req = mod.request(opts, res => {
         const chunks = [];
-        res.on('data', c => chunks.push(c));
+        let totalBytes = 0;
+        const maxBytes = 10 * 1024 * 1024;
+        res.on('data', c => {
+          totalBytes += c.length;
+          if (totalBytes > maxBytes) {
+            req.destroy(new Error('pinnedNodeFetch response exceeds 10MB cap'));
+            return;
+          }
+          chunks.push(c);
+        });
         res.on('end', () => {
+          if (totalBytes > maxBytes) return;
           const outHeaders = {};
           for (const [k, v] of Object.entries(res.headers || {})) {
             const lk = k.toLowerCase();
-            if (Array.isArray(v)) outHeaders[k] = lk === 'set-cookie' ? v.join('\n') : v.join(', ');
-            else if (v !== undefined) outHeaders[k] = String(v);
+            if (Array.isArray(v)) outHeaders[lk] = lk === 'set-cookie' ? v.join('\n') : v.join(', ');
+            else if (v !== undefined) outHeaders[lk] = String(v);
           }
           resolve({
             status: res.statusCode || 200,
@@ -485,7 +495,7 @@ function isLoopbackHost(ip) {
       const lk = k.toLowerCase();
       if (hopByHop.has(lk)) continue;
       if (isDecoded && (lk === 'content-encoding' || lk === 'content-length')) continue;
-      clean[k] = v;
+      clean[lk] = v;
     }
     if (isDecoded && bodyBuf) {
       clean['content-length'] = String(bodyBuf.length);

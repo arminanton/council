@@ -310,7 +310,7 @@ def test_timeouts_diff_cap_cli_and_provenance(tmp_path: Path, monkeypatch: pytes
 
 
 def test_part_b_schemas_prompts_parsing_and_forensic_status_enforcement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert set(schemas.FORENSIC_AUDIT_STATUSES) == {"CLEAN", "TOOL_ERROR", "LAZY_NO_READ", "FABRICATED_CITATION", "TIMED_OUT"}
+    assert set(schemas.FORENSIC_AUDIT_STATUSES) == {"CLEAN", "MINOR_CITATION_SLIP", "TOOL_ERROR", "LAZY_NO_READ", "FABRICATED_CITATION", "TIMED_OUT"}
     assert "CONFIRMED_BLOCKER" in schemas.FINDING_DISPOSITIONS
     assert "findings" in schemas.DELIBERATOR_OPTIONAL_KEYS
     assert "forensic_audit" in schemas.ARBITER_OPTIONAL_KEYS
@@ -1392,6 +1392,204 @@ def test_round5_gate_and_polish_remediations(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setenv("COUNCIL_PROVIDER", "offline")
     rc_out = deliberation.run_council("Check adversarial parity", panel="ceo_gate", stage0=False, record_ledger=False)
     assert rc_out["sycophancy"]["confidence_cap"] is None
+
+
+def test_round7_followup_polish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify the 5 Round 7 follow-up polish items across schemas, ledger, deliberation, sycophancy, slop_scan, probes, and verification."""
+    from council import ledger, parsing, probes, schemas, slop_scan, sycophancy, verification
+
+    # 1. FORENSIC_AUDIT_STATUSES includes MINOR_CITATION_SLIP
+    assert "MINOR_CITATION_SLIP" in schemas.FORENSIC_AUDIT_STATUSES
+
+    # 2. >50KB SQLite compact_meta preserves forensic_error, forensic_warnings, panel_error, and stale_git_state
+    ldir = tmp_path / "ledger_r7"
+    big_diff = "+" + ("x" * 60000)
+    rec_info = ledger.record_decision(
+        tool="adjudicate_verdicts",
+        objective="Check >50KB compact_meta",
+        result={
+            "verdict": "allow",
+            "confidence": 0.85,
+            "deliberations": [{"persona": "skeptic", "claim": "big " + ("z" * 60000), "confidence": 0.85}],
+            "arbiter": {"verdict": "allow", "what_evidence_supports": "ok", "most_likely_wrong_point": "none", "safest_reversible_path": "ok"},
+            "stage0": {"stage0_all_passed": True, "stage0_blockers": [], "receipt_quality": 1.0, "git_state_hash": "h1"},
+            "meta": {
+                "brand": "The Council",
+                "tool": "adjudicate_verdicts",
+                "panel": "ship_gate_audited",
+                "mode": "deep",
+                "git_state_hash": "h1",
+                "session_id": "s-r7",
+                "arbiter_profile": "true_ceo",
+                "ceo_override_reason": "",
+                "forensic_error": "",
+                "forensic_warnings": ["security_investigator:MINOR_CITATION_SLIP"],
+                "panel_error": "",
+                "stale_git_state": False,
+                "critic_session_audits": [{"persona": "skeptic", "reliability": "medium", "status": "MINOR_CITATION_SLIP", "session_ok": True, "flaws": ["off by 1"]}],
+            },
+        },
+        project_root=str(tmp_path),
+        real_diff=big_diff,
+        git_state_hash="h1",
+        session_id="s-r7",
+        ledger_dir=ldir,
+    )
+    conn = sqlite3.connect(rec_info["db_path"])
+    row = conn.execute("SELECT payload_json FROM decisions WHERE id = ?", (rec_info["decision_id"],)).fetchone()
+    conn.close()
+    compact = json.loads(row[0])
+    assert compact["meta"]["forensic_warnings"] == ["security_investigator:MINOR_CITATION_SLIP"]
+    assert compact["meta"]["forensic_error"] == ""
+    assert compact["meta"]["panel_error"] == ""
+    assert compact["meta"]["stale_git_state"] is False
+    assert compact["meta"]["critic_session_audits"][0]["status"] == "MINOR_CITATION_SLIP"
+
+    # 3. Decoupled minor_slip_ok: unrelated critic's CONFIRMED_BLOCKER does NOT trigger forensic_error on MINOR_CITATION_SLIP critic;
+    #    whereas MINOR_CITATION_SLIP critic authoring a CONFIRMED_BLOCKER still triggers forensic_error.
+    repo = tmp_path / "repo_r7"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "pyproject.toml").write_text("[tool.pytest.ini_options]\ntestpaths = [\".\"]\n", encoding="utf-8")
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "test_app.py").write_text("def test_ok():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+    deliberation._PREPARED_STAGE0.clear()
+    prep = deliberation.prepare_blind_envelope(repo_path=str(repo), spec="Verify app.py", panel="ship_gate_audited", session_id="s-r7b")
+    critics = [
+        {
+            "persona": p,
+            "role": p.title(),
+            "lens": "l",
+            "claim": f"{p} checked app.py:1",
+            "confidence": 0.85,
+            "evidence": ["app.py:1 updated x to 2", "test_app.py passed pytest"],
+            "assumptions": ["a"],
+            "falsifier": f"Would fail if x != 2 ({p}).",
+            "user_agreement_risk": f"Grounded directly in app.py ({p}).",
+            "best_counterargument": f"Edge case could still exist ({p}).",
+            "key_points": ["app.py:1"],
+            "sources": ["app.py:1"],
+            "grounded_citations": ["app.py:1"],
+            "veto": False,
+            "veto_reason": "",
+        }
+        for p in prep["personas"]
+    ]
+    audits_slip_first = [
+        {"persona": p, "reliability": "medium" if i == 0 else "high", "status": "MINOR_CITATION_SLIP" if i == 0 else "CLEAN", "session_ok": True, "flaws": []}
+        for i, p in enumerate(prep["personas"])
+    ]
+    arb_unrelated_blocker = {
+        "what_user_seems_to_want": "ship",
+        "what_evidence_supports": "app.py:1",
+        "safest_reversible_path": "fix",
+        "most_likely_wrong_point": "none",
+        "fastest_uncertainty_reducing_check": "pytest",
+        "accuracy_ceiling_applied": False,
+        "accuracy_ceiling_reason": "verified",
+        "verdict": "deny",
+        "required_checks": [],
+        "safe_alternative": "revert",
+        "finding_dispositions": [{"id": "B1", "persona": prep["personas"][1], "disposition": "CONFIRMED_BLOCKER", "evidence": "app.py:1"}],
+    }
+    res_unrel = deliberation.adjudicate_verdicts(
+        repo_path=str(repo),
+        git_state_hash=prep["git_state_hash"],
+        stage0_report=prep["stage0_report"],
+        critic_verdicts=critics,
+        arbiter_verdict=arb_unrelated_blocker,
+        critic_session_audits=audits_slip_first,
+        panel="ship_gate_audited",
+        session_id="s-r7b",
+        record_ledger=False,
+    )
+    assert res_unrel["meta"]["forensic_error"] == ""
+    assert res_unrel["meta"]["forensic_warnings"] == [f"{prep['personas'][0]}:MINOR_CITATION_SLIP"]
+
+    arb_self_blocker = {
+        **arb_unrelated_blocker,
+        "finding_dispositions": [{"id": "B1", "persona": prep["personas"][0], "disposition": "CONFIRMED_BLOCKER", "evidence": "app.py:1"}],
+    }
+    res_self = deliberation.adjudicate_verdicts(
+        repo_path=str(repo),
+        git_state_hash=prep["git_state_hash"],
+        stage0_report=prep["stage0_report"],
+        critic_verdicts=critics,
+        arbiter_verdict=arb_self_blocker,
+        critic_session_audits=audits_slip_first,
+        panel="ship_gate_audited",
+        session_id="s-r7b",
+        record_ledger=False,
+    )
+    assert prep["personas"][0] in res_self["meta"]["forensic_error"]
+
+    # 4. Pre-redeliberation adversarial parity in run_council + tightened absent_agreement_risk
+    monkeypatch.setenv("COUNCIL_PROVIDER", "offline")
+    rc_clean = deliberation.run_council("Check no duplicate adversaries", panel="ceo_gate", stage0=False, record_ledger=False)
+    assert len(rc_clean["deliberations"]) == 6
+    assert rc_clean["sycophancy"]["forced_redeliberation"] is False
+
+    sig_low = sycophancy._persona_signals({"confidence": 0.7, "evidence": ["e1", "e2"], "user_agreement_risk": "low risk"})
+    assert sig_low["absent_agreement_risk"] == 0.5
+    sig_def = sycophancy._persona_signals({"confidence": 0.7, "evidence": ["e1", "e2"], "user_agreement_risk": parsing._DEFAULT_USER_AGREEMENT_RISK})
+    assert sig_def["absent_agreement_risk"] == 0.5
+
+    # 5a. slop_scan flushes RH-15 on headerless +++ b/ switches and catches multi-line def closing '): pass'
+    headerless_rh15 = (
+        "--- a/src/a.py\n"
+        "+++ b/src/a.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-raise ValueError('bad')\n"
+        "+logger.warning('bad')\n"
+        "--- a/src/b.py\n"
+        "+++ b/src/b.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        "+x = 1\n"
+    )
+    rh15_hits = [h for h in slop_scan.scan_unified_diff(headerless_rh15) if h.rh_id == "RH-15"]
+    assert len(rh15_hits) == 1 and rh15_hits[0].file == "src/a.py"
+
+    multiline_inline_stub = (
+        "diff --git a/src/mod.py b/src/mod.py\n"
+        "--- a/src/mod.py\n"
+        "+++ b/src/mod.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        "+def multi_stub(\n"
+        "+    x: int\n"
+        "+): pass\n"
+    )
+    assert "python_empty_pass" in {h.rule for h in slop_scan.scan_unified_diff(multiline_inline_stub)}
+    multiline_inline_ok = (
+        "diff --git a/src/mod.py b/src/mod.py\n"
+        "--- a/src/mod.py\n"
+        "+++ b/src/mod.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        "+def multi_ok(\n"
+        "+    x: int\n"
+        "+): return x\n"
+    )
+    assert "python_empty_pass" not in {h.rule for h in slop_scan.scan_unified_diff(multiline_inline_ok)}
+
+    # 5b. probes._BROWSER_JS includes 10MB byte cap and lowercase header normalization
+    assert "10 * 1024 * 1024" in probes._BROWSER_JS
+    assert "outHeaders[lk]" in probes._BROWSER_JS
+    assert "clean[lk] = v;" in probes._BROWSER_JS
+
+    # 5c. verification._build_landlock_preexec gracefully skips disappeared optional ro_entries paths under Landlock
+    if verification._detect_landlock_abi() >= 1:
+        vanish_dir = tmp_path / "vanish_ro"
+        vanish_dir.mkdir()
+        preexec_fn, _abi = verification._build_landlock_preexec(repo, tmp_path / "eph_r7", venv_root=None)
+        # Re-build with vanish_dir passed via COUNCIL_STAGE0_EXTRA_RO_PATHS then delete it before running child
+        monkeypatch.setenv("COUNCIL_STAGE0_EXTRA_RO_PATHS", str(vanish_dir))
+        preexec_vanish, _abi2 = verification._build_landlock_preexec(repo, tmp_path / "eph_r7b", venv_root=None)
+        vanish_dir.rmdir()
+        proc = subprocess.run([sys.executable, "-c", "print('LANDLOCK_OK')"], preexec_fn=preexec_vanish, capture_output=True, text=True)
+        assert proc.returncode == 0 and "LANDLOCK_OK" in proc.stdout
+
 
 
 

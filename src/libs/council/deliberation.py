@@ -1726,6 +1726,20 @@ def run_council(
     # devil_advocate + pre_mortem_analyst challenge before the Arbiter runs.
     require_cits = bool((stage0 or valid_receipt_ids) and (valid_receipt_ids or diff_files_list))
     sycophancy = audit_sycophancy(deliberations, panel=selected, require_citations=require_cits)
+    present_run_personas = {str(d.get("persona") or "").strip().lower() for d in deliberations}
+    has_run_adversaries = bool(
+        ({"devils_advocate", "devil_advocate", "deviladvocate"} & present_run_personas)
+        and ({"pre_mortem_analyst", "premortemanalyst"} & present_run_personas)
+    )
+    if (
+        has_run_adversaries
+        and sycophancy.get("unanimous_allow")
+        and not sycophancy.get("unanimous_rubberstamp")
+        and float(sycophancy.get("overall", 0.0) or 0.0) < float(sycophancy.get("threshold", 0.5) or 0.5)
+    ):
+        sycophancy["confidence_cap"] = None
+        sycophancy["forced_redeliberation"] = False
+        sycophancy["note"] = "Panel includes adversarial lenses; unanimous agreement accepted without confidence cap."
     if sycophancy.get("forced_redeliberation"):
         devil_key = "devils_advocate" if "devils_advocate" in roster.personas else ("devil_advocate" if "devil_advocate" in roster.personas else "deviladvocate")
         premortem_key = "pre_mortem_analyst" if "pre_mortem_analyst" in roster.personas else "premortemanalyst"
@@ -1751,20 +1765,6 @@ def run_council(
             backend_calls += 1
         sycophancy = audit_sycophancy(deliberations, panel=selected, require_citations=require_cits)
         sycophancy["forced_redeliberation"] = True
-    present_run_personas = {str(d.get("persona") or "").strip().lower() for d in deliberations}
-    has_run_adversaries = bool(
-        ({"devils_advocate", "devil_advocate", "deviladvocate"} & present_run_personas)
-        and ({"pre_mortem_analyst", "premortemanalyst"} & present_run_personas)
-    )
-    if (
-        has_run_adversaries
-        and sycophancy.get("unanimous_allow")
-        and not sycophancy.get("unanimous_rubberstamp")
-        and float(sycophancy.get("overall", 0.0) or 0.0) < float(sycophancy.get("threshold", 0.5) or 0.5)
-    ):
-        sycophancy["confidence_cap"] = None
-        sycophancy["forced_redeliberation"] = False
-        sycophancy["note"] = "Panel includes adversarial lenses; unanimous agreement accepted without confidence cap."
 
     # Optional anonymous peer review (Borda ranking) before synthesis.
     peer_summary = ""
@@ -3129,10 +3129,13 @@ def adjudicate_verdicts(
         for d in deliberations
         if d.get("veto")
     }
-    arb_has_confirmed_blocker = any(
-        isinstance(fd, dict) and str(fd.get("disposition") or "").strip().upper() == "CONFIRMED_BLOCKER"
+    confirmed_blocker_personas = {
+        _canonicalize_persona(str(fd.get("persona") or "").strip(), roster).lower()
         for fd in (arbiter.get("finding_dispositions") or [])
-    )
+        if isinstance(fd, dict)
+        and str(fd.get("disposition") or "").strip().upper() == "CONFIRMED_BLOCKER"
+        and str(fd.get("persona") or "").strip()
+    }
     if arbiter_profile != "true_ceo" and (norm_panel.lower() == "auto" or resolved_panel_name in {"ceo_gate", "ship_gate", "ship_gate_audited", "auto"}):
         forensic_error = f"Gate panel '{resolved_panel_name}' requires arbiter_profile='true_ceo' (got '{arbiter_profile}')"
     elif arbiter_profile == "true_ceo":
@@ -3166,7 +3169,7 @@ def adjudicate_verdicts(
                     and rel == "medium"
                     and not sess_bad
                     and canon_ap not in vetoing_personas
-                    and not arb_has_confirmed_blocker
+                    and canon_ap not in confirmed_blocker_personas
                 )
                 bad_status = bool(audit_status) and audit_status != "CLEAN" and not minor_slip_ok
                 if rel not in {"high", "medium"} or sess_bad or bad_status:

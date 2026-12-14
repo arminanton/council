@@ -308,6 +308,10 @@ def record_decision(
                         "session_id",
                         "arbiter_profile",
                         "ceo_override_reason",
+                        "forensic_error",
+                        "forensic_warnings",
+                        "panel_error",
+                        "stale_git_state",
                     )
                     if k in meta
                 }
