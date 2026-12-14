@@ -401,7 +401,7 @@ def test_document_pdf_text_assertion(wd):
                       workdir=wd)
     # pdftotext should extract the token → PASS; if the minimal PDF lacks a text layer
     # the probe still must not crash (PASS or FAIL, never ERROR/exception).
-    assert hit.status in (P.PASS, P.FAIL)
+    assert hit.status == P.PASS
 
 
 def _write_minimal_pdf(path, text):

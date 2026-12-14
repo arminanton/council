@@ -173,11 +173,11 @@ components:
   schemas:
     Mode:
       type: string
-      enum: [fast, standard, deep, truth]
+      enum: [fast, standard, deep]
       default: standard
     Panel:
       type: string
-      enum: [truth, anti_sycophancy, architecture, ship_gate, ship_gate_audited, ceo_gate, product_strategy, research_review, fast, deep]
+      enum: [truth, anti_sycophancy, architecture, ship_gate, ship_gate_audited, ceo_gate, product_strategy, research_review, fast, deep, auto]
     ArbiterProfile:
       type: string
       enum: [ceo, true_ceo]
@@ -259,7 +259,6 @@ components:
         session_id: { type: string }
     ReviewDiffArgs:
       type: object
-      required: [diff]
       properties:
         diff: { type: string }
         objective: { type: string }
@@ -414,3 +413,9 @@ components:
             distinct_models: { type: array, items: { type: string } }
             accuracy_ceiling_applied: { type: boolean }
             citation_quality: { type: number }
+            ledger: { type: object }
+            critic_session_audits:
+              type: array
+              items: { type: object }
+            forensic_error: { type: string }
+            panel_error: { type: string }

@@ -311,12 +311,18 @@ def _load_prepared_stage0(
         (eff_repo, key_hash, ac_flag, eff_ui_url, spec_hash, files_hash, panel_norm, sid),
     ]
     if files is None and files_hash == "":
-        if not spec_hash:
-            candidate_keys.append((eff_repo, key_hash, ac_flag, eff_ui_url, "", "", panel_norm, sid))
-            if not panel_norm:
-                candidate_keys.append((eff_repo, key_hash, ac_flag, eff_ui_url, "", "", "ceo_gate", sid))
-        elif not panel_norm:
-            candidate_keys.append((eff_repo, key_hash, ac_flag, eff_ui_url, spec_hash, "", "ceo_gate", sid))
+        alt_panels = [panel_norm] if panel_norm else ["", "auto", "ship_gate_audited", "ceo_gate", "ship_gate"]
+        if panel_norm == "auto":
+            alt_panels = ["auto", "ship_gate_audited", "ceo_gate", "ship_gate", ""]
+        for ap in alt_panels:
+            if not spec_hash:
+                cand = (eff_repo, key_hash, ac_flag, eff_ui_url, "", "", ap, sid)
+                if cand not in candidate_keys:
+                    candidate_keys.append(cand)
+            else:
+                cand = (eff_repo, key_hash, ac_flag, eff_ui_url, spec_hash, "", ap, sid)
+                if cand not in candidate_keys:
+                    candidate_keys.append(cand)
 
     def _is_fresh(entry: dict[str, Any]) -> bool:
         try:
@@ -517,6 +523,10 @@ def _enforce_accuracy_ceiling(
         reasons.append("one or more passes returned unparseable output")
 
     applied = cap < 0.95
+    if not applied and bool(arbiter_rec.get("accuracy_ceiling_applied")):
+        cap = min(cap, 0.70)
+        reasons.append("arbiter requested conservative accuracy ceiling")
+        applied = True
     if applied:
         reason = "Accuracy ceiling applied: " + "; ".join(reasons) + "."
     else:
@@ -1948,9 +1958,11 @@ def run_council(
             result["meta"]["ledger"] = ledger_info
         except (sqlite3.Error, OSError, RuntimeError, ValueError, TypeError) as exc:
             result["verdict"] = "deny"
+            result["confidence"] = min(float(result.get("confidence", 0.5) or 0.5), 0.50)
             if isinstance(result.get("arbiter"), dict):
                 result["arbiter"]["verdict"] = "deny"
             result["meta"]["ledger_error"] = str(exc)[:200]
+            result["meta"]["confidence_cap"] = min(float(result["meta"].get("confidence_cap", 0.50) or 0.50), 0.50)
             if isinstance(result.get("stage0"), dict):
                 blockers = list(result["stage0"].get("stage0_blockers") or [])
                 if "ledger_persist_failed" not in blockers:
@@ -2402,10 +2414,12 @@ def gate(
         except (sqlite3.Error, OSError, RuntimeError, ValueError, TypeError) as exc:
             result["verdict"] = "deny"
             result["gate"] = "deny"
+            result["confidence"] = min(float(result.get("confidence", 0.5) or 0.5), 0.50)
             if isinstance(result.get("arbiter"), dict):
                 result["arbiter"]["verdict"] = "deny"
             if isinstance(result.get("meta"), dict):
                 result["meta"]["ledger_error"] = str(exc)[:200]
+                result["meta"]["confidence_cap"] = min(float(result["meta"].get("confidence_cap", 0.50) or 0.50), 0.50)
             if isinstance(result.get("stage0"), dict):
                 blockers = list(result["stage0"].get("stage0_blockers") or [])
                 if "ledger_persist_failed" not in blockers:
@@ -2987,18 +3001,24 @@ def adjudicate_verdicts(
                 roster=roster,
                 panels=panels,
             )
+            caller_panel = str((stage0_report or {}).get("_resolved_panel") or "").strip() if isinstance(stage0_report, dict) else ""
+            valid_caller_panel = caller_panel if (caller_panel and caller_panel != "auto" and _panel_available(caller_panel)) else ""
+            gate_set = {"ceo_gate", "ship_gate", "ship_gate_audited"}
+            if valid_caller_panel and valid_caller_panel not in gate_set and (valid_caller_panel == "fast" or rec.panel in gate_set):
+                valid_caller_panel = ""
             resolved_panel_name = (
                 str(stage0_data.get("_resolved_panel") or rec.panel or "auto").strip()
                 if cached_stage0 is not None
-                else str(
-                    ((stage0_report or {}).get("_resolved_panel") if isinstance(stage0_report, dict) and str((stage0_report or {}).get("_resolved_panel") or "").strip() in {"ceo_gate", "ship_gate", "ship_gate_audited"} else "")
-                    or rec.panel
-                    or "auto"
-                ).strip()
+                else str(valid_caller_panel or rec.panel or "auto").strip()
             ) or "auto"
-            if cached_stage0 is None and resolved_panel_name in {"ceo_gate", "ship_gate", "ship_gate_audited"} and _panel_available(resolved_panel_name):
-                _sel_gate = select_panel(mode="deep", panel=resolved_panel_name, panels=panels, roster=roster)
+            if cached_stage0 is None and valid_caller_panel and _panel_available(valid_caller_panel):
+                _sel_gate = select_panel(mode="deep", panel=valid_caller_panel, panels=panels, roster=roster)
                 expected_quorum = [_canonicalize_persona(str(p), roster).lower() for p in (_sel_gate.deliberators or []) if str(p).strip()]
+                for p in (rec.deliberators or []):
+                    if str(p).strip():
+                        cp = _canonicalize_persona(str(p), roster).lower()
+                        if cp not in expected_quorum:
+                            expected_quorum.append(cp)
             else:
                 expected_quorum = [_canonicalize_persona(str(p), roster).lower() for p in (rec.deliberators or []) if str(p).strip()]
             caller_exp = (stage0_report or {}).get("_expected_personas") if isinstance(stage0_report, dict) else None
@@ -3072,7 +3092,7 @@ def adjudicate_verdicts(
     parse_failed = (not arbiter.get("parse_ok", True)) or any(not d.get("parse_ok", True) for d in deliberations)
 
     forensic_error = ""
-    if arbiter_profile != "true_ceo" and resolved_panel_name in {"ceo_gate", "ship_gate", "ship_gate_audited", "auto"}:
+    if arbiter_profile != "true_ceo" and (norm_panel.lower() == "auto" or resolved_panel_name in {"ceo_gate", "ship_gate", "ship_gate_audited", "auto"}):
         forensic_error = f"Gate panel '{resolved_panel_name}' requires arbiter_profile='true_ceo' (got '{arbiter_profile}')"
     elif arbiter_profile == "true_ceo":
         if not critic_session_audits:
@@ -3132,7 +3152,7 @@ def adjudicate_verdicts(
     if sycophancy.get("confidence_cap") is not None:
         eff_cap = min(eff_cap, float(sycophancy["confidence_cap"]))
     norm_risk = str(risk_level or "medium").strip().lower()
-    if (norm_risk in {"critical", "severe", "destructive"} or resolved_panel_name in {"ceo_gate", "ship_gate", "ship_gate_audited"}) and stage0_data and not stage0_data.get("stage0_all_passed"):
+    if (norm_risk in {"critical", "severe", "destructive"} or norm_panel.lower() == "auto" or resolved_panel_name in {"ceo_gate", "ship_gate", "ship_gate_audited"}) and stage0_data and not stage0_data.get("stage0_all_passed"):
         eff_cap = min(eff_cap, 0.65)
     final_confidence = round(max(0.0, min(eff_cap, mean_conf)), 2)
 
@@ -3206,8 +3226,10 @@ def adjudicate_verdicts(
             result["meta"]["ledger"] = ledger_info
         except (sqlite3.Error, OSError, RuntimeError, ValueError, TypeError) as exc:
             result["verdict"] = "deny"
+            result["confidence"] = min(float(result.get("confidence", 0.5) or 0.5), 0.50)
             result["arbiter"]["verdict"] = "deny"
             result["meta"]["ledger_error"] = str(exc)[:200]
+            result["meta"]["confidence_cap"] = min(float(result["meta"].get("confidence_cap", 0.50) or 0.50), 0.50)
             blockers = list(result["stage0"].get("stage0_blockers") or [])
             if "ledger_persist_failed" not in blockers:
                 blockers.append("ledger_persist_failed")

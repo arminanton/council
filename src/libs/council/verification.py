@@ -587,7 +587,7 @@ def _scrubbed_env(
     Strips credentials/tokens/user identity so a verify command can't read them out."""
     keep = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR",
             "PYTHONPATH",
-            "VIRTUAL_ENV", "GOPATH", "GOCACHE", "GOMODCACHE")
+            "VIRTUAL_ENV", "GOPATH", "GOCACHE", "GOMODCACHE", "CARGO_HOME", "RUSTUP_HOME")
     if ephemeral_root is None:
         keep = keep + ("HOME",)
     env = {k: os.environ[k] for k in keep if k in os.environ}
@@ -615,6 +615,11 @@ def _scrubbed_env(
         env["XDG_CACHE_HOME"] = str(ep / "home" / ".cache")
         env["XDG_DATA_HOME"] = str(ep / "home" / ".local" / "share")
         env["XDG_STATE_HOME"] = str(ep / "home" / ".local" / "state")
+        real_home_path = Path.home()
+        if "CARGO_HOME" not in env and (real_home_path / ".cargo").is_dir():
+            env["CARGO_HOME"] = str(real_home_path / ".cargo")
+        if "RUSTUP_HOME" not in env and (real_home_path / ".rustup").is_dir():
+            env["RUSTUP_HOME"] = str(real_home_path / ".rustup")
     env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
     existing_parts = [p for p in env["PATH"].split(os.pathsep) if p]
     candidates: list[str] = []
@@ -636,8 +641,9 @@ def _scrubbed_env(
                 break
     if sys.executable:
         candidates.append(os.path.dirname(os.path.abspath(sys.executable)))
-    if ephemeral_root is None:
-        candidates.append(os.path.join(os.path.expanduser("~"), ".cargo", "bin"))
+    cargo_bin = os.path.join(str(Path.home()), ".cargo", "bin")
+    if os.path.isdir(cargo_bin):
+        candidates.append(cargo_bin)
     append: list[str] = []
     seen = set(existing_parts)
     for d in candidates:
@@ -691,7 +697,11 @@ def _is_safe_ro_toolchain_path(p: Path, real_home: Path) -> bool:
         return False
     if not rp.exists():
         return False
-    if rp == Path("/") or rp == Path("/home") or rp == Path("/Users") or rp == real_home:
+    if rp in {
+        Path("/"), Path("/home"), Path("/Users"), Path("/etc"),
+        Path("/var"), Path("/proc"), Path("/sys"), Path("/root"), Path("/tmp"),
+        real_home,
+    }:
         return False
     s = str(rp).lower()
     if any(m in s for m in _SENSITIVE_DOT_MARKERS):
@@ -765,6 +775,7 @@ def _build_landlock_preexec(
         for vn in (".venv", "venv"):
             py_cand = anchor / vn / "bin" / "python"
             if py_cand.exists():
+                runtime_candidates.append(py_cand.parent.parent)
                 try:
                     runtime_candidates.append(py_cand.resolve().parent.parent)
                 except OSError as exc:
@@ -773,7 +784,10 @@ def _build_landlock_preexec(
         ev = os.environ.get(env_k, "").strip()
         if ev:
             runtime_candidates.append(Path(ev).expanduser())
-    for rel_cand in (".local/bin", ".nvm/versions", ".cargo/bin", ".cache/ms-playwright"):
+    for rel_cand in (
+        ".local/bin", ".nvm/versions", ".cargo", ".cargo/bin", ".rustup",
+        ".cache/ms-playwright", ".local/share/uv", ".pyenv", ".asdf", ".local/share/mise",
+    ):
         runtime_candidates.append(real_home / rel_cand)
     try:
         from . import git_state as _git_state

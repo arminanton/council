@@ -10,8 +10,8 @@ original copyright notice is retained above as required by the MIT License.
 
 The bulk of this build is original work added in this fork, including: the
 persona deliberation engine, the durability daemon (re-attach, single-flight
-dedup, self-recovery reaper, wall-clock bounds), the expanded 24-persona roster
-and nine bounded panels, anonymous Borda peer review, the engine-enforced
+dedup, self-recovery reaper, wall-clock bounds), the expanded 30-persona roster
+and ten bounded panels, anonymous Borda peer review, the engine-enforced
 accuracy ceiling, sycophancy auditing, two/three-pass tool-using verification,
 multi-lane providers (hermes / codex-cli / copilot-cli / gemini-cli / offline),
 the streamable-HTTP / SSE / REST transports, RL/DPO reward signals, and the

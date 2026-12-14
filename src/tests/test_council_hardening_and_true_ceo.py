@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -143,33 +144,38 @@ def test_browser_probe_js_loopback_and_dynamic_playwright_discovery(tmp_path: Pa
     assert "isLoopbackHost" in probes._BROWSER_JS
     assert "isTargetOrigin && isTargetLoopback" in probes._BROWSER_JS
     node = probes._node_bin()
-    if node:
-        # Execute the exact URL classification expressions extracted from _BROWSER_JS via Node
-        js_harness = r"""
-function isLocalhost(h) { return h === 'localhost' || h.endsWith('.localhost'); }
-const targetUrl = 'http://127.0.0.1:3000/';
-const uTarget = new URL(targetUrl);
-const targetHost = (uTarget.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
-const isTargetLoopback = targetHost === '127.0.0.1' || isLocalhost(targetHost);
+    assert node, "node binary required to test extracted _BROWSER_JS loopback rules"
+    # Extract the actual isLoopbackHost function from probes._BROWSER_JS and verify it via Node
+    m_fn = re.search(r"function isLoopbackHost\(ip\)\s*\{[^}]+\}", probes._BROWSER_JS)
+    assert m_fn is not None
+    js_harness = (
+        m_fn.group(0)
+        + "\n"
+        + r"""
+const targetUrl = new URL('http://127.0.0.1:3000/');
+const isTargetLoopback = isLoopbackHost(targetUrl.hostname);
 function classify(reqUrl) {
   const u = new URL(reqUrl);
-  const reqHost = (u.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
-  const isTargetOrigin = u.origin === uTarget.origin && u.port === uTarget.port && u.protocol === uTarget.protocol;
+  const reqHost = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const isTargetOrigin = u.hostname.toLowerCase() === targetUrl.hostname.toLowerCase() && u.port === targetUrl.port && u.protocol === targetUrl.protocol;
   if (isTargetOrigin && isTargetLoopback) return 'allow';
-  if (reqHost === '127.0.0.1' || isLocalhost(reqHost)) return 'block_cross_origin_loopback';
+  if (isLoopbackHost(reqHost)) return 'block_cross_origin_loopback';
   return 'allow_public';
 }
 console.log(JSON.stringify({
   same: classify('http://127.0.0.1:3000/api'),
   otherPort: classify('http://127.0.0.1:8080/admin'),
   otherHost: classify('http://localhost:3000/admin'),
+  ipv6: isLoopbackHost('[::1]'),
 }));
 """
-        res = subprocess.run([node, "-e", js_harness], capture_output=True, text=True, check=True)
-        out = json.loads(res.stdout)
-        assert out["same"] == "allow"
-        assert out["otherPort"] == "block_cross_origin_loopback"
-        assert out["otherHost"] == "block_cross_origin_loopback"
+    )
+    res = subprocess.run([node, "-e", js_harness], capture_output=True, text=True, check=True)
+    out = json.loads(res.stdout)
+    assert out["same"] == "allow"
+    assert out["otherPort"] == "block_cross_origin_loopback"
+    assert out["otherHost"] == "block_cross_origin_loopback"
+    assert out["ipv6"] is True
 
 
 def test_stage0_landlock_ephemeral_home_and_user_isolation(tmp_path: Path) -> None:
@@ -651,4 +657,153 @@ def test_round1_critic_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert spec["components"]["schemas"]["EvaluateArgs"]["properties"]["stage0"]["default"] is True
     assert "fix_plan" in spec["components"]["schemas"]["Arbiter"]["properties"]
     assert "finding_dispositions" in spec["components"]["schemas"]["Arbiter"]["properties"]
+
+
+def test_round2_critic_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Round 2 critic fixes: ARCH-01/DA-4, ARCH-02, DA-1/DA-2, DA-3/PM-R2-05, CO-2, CO-4, SYC-03."""
+    from council import slop_scan
+
+    # 1. ARCH-02: _is_safe_ro_toolchain_path rejects /etc, /var, /proc, /sys, /root, /tmp
+    real_home = Path.home()
+    for bad_root in ("/etc", "/var", "/proc", "/sys", "/root", "/tmp"):
+        assert verification._is_safe_ro_toolchain_path(Path(bad_root), real_home) is False
+
+    # 2. DA-1: _scrubbed_env preserves CARGO_HOME / RUSTUP_HOME under ephemeral_root
+    fake_home = tmp_path / "rust_home"
+    (fake_home / ".cargo" / "bin").mkdir(parents=True)
+    (fake_home / ".rustup").mkdir(parents=True)
+    eph = tmp_path / "eph"
+    (eph / "home").mkdir(parents=True)
+    (eph / "tmp").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.delenv("CARGO_HOME", raising=False)
+    monkeypatch.delenv("RUSTUP_HOME", raising=False)
+    senv = verification._scrubbed_env(tmp_path, ephemeral_root=eph)
+    assert senv["HOME"] == str(eph / "home")
+    assert senv["CARGO_HOME"] == str(fake_home / ".cargo")
+    assert senv["RUSTUP_HOME"] == str(fake_home / ".rustup")
+    assert str(fake_home / ".cargo" / "bin") in senv["PATH"].split(os.pathsep)
+    monkeypatch.undo()
+
+    # 3. DA-3 & PM-R2-05: RH-15 is hunk-scoped; single-line nested-paren def stub is caught
+    cross_hunk_diff = (
+        "diff --git a/src/mod.py b/src/mod.py\n"
+        "--- a/src/mod.py\n"
+        "+++ b/src/mod.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        "-    raise ValueError('old')\n"
+        "+    raise RuntimeError('new')\n"
+        "@@ -50,2 +50,2 @@\n"
+        "-    logger.info('x')\n"
+        "+    logger.warning('unrelated hunk warning')\n"
+    )
+    assert "rh15_security_downgrade" not in {h.rule for h in slop_scan.scan_unified_diff(cross_hunk_diff)}
+
+    nested_paren_stub = (
+        "diff --git a/src/mod.py b/src/mod.py\n"
+        "--- a/src/mod.py\n"
+        "+++ b/src/mod.py\n"
+        "@@ -1 +1 @@\n"
+        "+def cb(fn: tuple[int, int] = (1, 2)) -> None: " + "pass\n"
+    )
+    assert "python_empty_pass" in {h.rule for h in slop_scan.scan_unified_diff(nested_paren_stub)}
+
+    # 4. CO-4: daemon._EFFECTIVE_ENV_KEYS covers 1.2.0 policy knobs
+    for env_k in ("COUNCIL_DIFF_CAP", "COUNCIL_VERIFIER_TIMEOUT", "COUNCIL_EVIDENCE_TIMEOUT"):
+        assert env_k in daemon._EFFECTIVE_ENV_KEYS
+
+    # 5. ARCH-01 / DA-4 / CO-2 / SYC-03: auto panel hits ship_gate_audited cache, preserves dynamic lenses on miss, enforces true_ceo, caps confidence on ledger fail
+    ldir = tmp_path / "ledger_r2"
+    monkeypatch.setenv("COUNCIL_LEDGER_DIR", str(ldir))
+    monkeypatch.setenv("COUNCIL_STAGE0_AUTOCHECK", "0")
+    repo = tmp_path / "repo_r2"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "ui.tsx").write_text("export const A = 1;\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    (repo / "ui.tsx").write_text("export const A = 2;\n", encoding="utf-8")
+
+    deliberation._PREPARED_STAGE0.clear()
+    prep = deliberation.prepare_blind_envelope(
+        repo_path=str(repo),
+        spec="Audit auth and security boundary",
+        panel="auto",
+        risk_level="high",
+        session_id="s-r2",
+    )
+    # _load_prepared_stage0 with panel="auto" must find the saved ship_gate_audited cache
+    loaded = deliberation._load_prepared_stage0(
+        str(repo),
+        prep["git_state_hash"],
+        spec="Audit auth and security boundary",
+        panel="auto",
+        session_id="s-r2",
+    )
+    assert loaded is not None
+
+    # On cache miss, preserve valid _resolved_panel="architecture" + dynamic lenses and enforce true_ceo on panel="auto"
+    deliberation._PREPARED_STAGE0.clear()
+    critics = [
+        {
+            "persona": p,
+            "claim": f"{p} reviewed ui.tsx:1",
+            "confidence": 0.85,
+            "evidence": ["ui.tsx:1"],
+            "assumptions": ["a"],
+            "falsifier": f"Would fail if ui.tsx line 1 changed for {p}.",
+            "user_agreement_risk": "verified ui.tsx diff directly",
+            "best_counterargument": f"Edge render could diverge for {p}.",
+            "key_points": ["ui.tsx:1"],
+            "sources": ["ui.tsx:1"],
+            "grounded_citations": ["ui.tsx:1"],
+            "veto": False,
+            "veto_reason": "",
+        }
+        for p in prep["personas"]
+    ]
+    arb_ok = {
+        "what_user_seems_to_want": "ship",
+        "what_evidence_supports": "ui.tsx:1",
+        "safest_reversible_path": "commit",
+        "most_likely_wrong_point": "none",
+        "fastest_uncertainty_reducing_check": "pytest",
+        "accuracy_ceiling_applied": False,
+        "accuracy_ceiling_reason": "verified",
+        "verdict": "allow",
+        "required_checks": [],
+        "safe_alternative": "revert",
+    }
+    res_nontrue = deliberation.adjudicate_verdicts(
+        repo_path=str(repo),
+        git_state_hash=prep["git_state_hash"],
+        stage0_report={"_resolved_panel": "architecture"},
+        critic_verdicts=critics,
+        arbiter_verdict=arb_ok,
+        panel="auto",
+        arbiter_profile="ceo",
+        session_id="s-r2",
+        record_ledger=False,
+    )
+    assert res_nontrue["verdict"] == "deny"
+    assert "requires arbiter_profile='true_ceo'" in res_nontrue["meta"]["forensic_error"]
+
+    # SYC-03: ledger_persist_failed caps confidence <= 0.50
+    monkeypatch.setattr(ledger, "record_decision", lambda **_kw: (_ for _ in ()).throw(OSError("readonly")))
+    audits = [{"persona": p, "reliability": "high", "status": "CLEAN", "session_ok": True, "flaws": []} for p in prep["personas"]]
+    res_cap = deliberation.adjudicate_verdicts(
+        repo_path=str(repo),
+        git_state_hash=prep["git_state_hash"],
+        stage0_report={"_resolved_panel": prep["panel"], "_expected_personas": prep["personas"]},
+        critic_verdicts=critics,
+        arbiter_verdict=arb_ok,
+        critic_session_audits=audits,
+        panel="auto",
+        session_id="s-r2",
+        record_ledger=True,
+    )
+    assert res_cap["verdict"] == "deny"
+    assert res_cap["confidence"] <= 0.50
+    assert res_cap["stage0"]["stage0_all_passed"] is False
+
 

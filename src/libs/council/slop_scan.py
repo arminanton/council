@@ -175,16 +175,27 @@ def scan_unified_diff(
     hunk_old_rem = 0
     hunk_new_rem = 0
 
-    # Per-file tracking for cross-line and deletion checks (RH-2, RH-5, RH-8, RH-11, RH-12, RH-15)
+    # Per-file tracking for cross-line and deletion checks (RH-2, RH-5, RH-8, RH-11, RH-12)
+    # plus per-hunk tracking for RH-15 so unrelated hunks in the same file never false-match.
     file_deleted_asserts: dict[str, int] = {}
     file_added_asserts: dict[str, int] = {}
-    file_deleted_raises: dict[str, int] = {}
-    file_added_downgrades: dict[str, list[tuple[int, str]]] = {}
+    hunk_deleted_raises = 0
+    hunk_added_downgrades: list[tuple[int, str]] = []
+    rh15_hunk_hits: list[tuple[str, int, int, str]] = []
     added_lines_by_file: dict[str, list[tuple[int, str]]] = {}
+
+    def _flush_rh15_hunk() -> None:
+        nonlocal hunk_deleted_raises, hunk_added_downgrades
+        if hunk_deleted_raises > 0 and hunk_added_downgrades and not _is_test_file(current_file):
+            ln_d, code_d = hunk_added_downgrades[0]
+            rh15_hunk_hits.append((current_file, ln_d, hunk_deleted_raises, code_d))
+        hunk_deleted_raises = 0
+        hunk_added_downgrades = []
 
     pending_old_file = ""
     for raw in diff_text.splitlines():
         if raw.startswith("diff --git "):
+            _flush_rh15_hunk()
             hunk_old_rem = 0
             hunk_new_rem = 0
             pending_old_file = ""
@@ -212,6 +223,7 @@ def scan_unified_diff(
             continue
         m_hunk = hunk_re.match(raw)
         if m_hunk:
+            _flush_rh15_hunk()
             hunk_old_rem = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
             hunk_new_rem = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
             new_line = int(m_hunk.group(3))
@@ -241,7 +253,7 @@ def scan_unified_diff(
             if is_test and not _is_comment_only_line(code) and _ASSERTION_RE.search(code):
                 file_deleted_asserts[current_file] = file_deleted_asserts.get(current_file, 0) + 1
             if re.search(r"\braise\s+\w+|['\"]deny['\"]", code):
-                file_deleted_raises[current_file] = file_deleted_raises.get(current_file, 0) + 1
+                hunk_deleted_raises += 1
             continue
 
         if raw.startswith(" "):
@@ -258,7 +270,7 @@ def scan_unified_diff(
             file_added_asserts[current_file] = file_added_asserts.get(current_file, 0) + 1
 
         if re.search(r"\blogger\.warning\(|\breturn\s+None\b|['\"]allow['\"]", code):
-            file_added_downgrades.setdefault(current_file, []).append((new_line, code))
+            hunk_added_downgrades.append((new_line, code))
 
         # RH-12: coverage exclusion tampering
         if is_cov_cfg and re.search(r"(?:^\s*omit\s*=|coveragePathIgnorePatterns|fail_under\s*=\s*(?:[0-4]?\d)\b)", code):
@@ -334,30 +346,59 @@ def scan_unified_diff(
             # Python function stub (`def foo(...):` followed by `pass` or `...`, even across blank/comment lines)
             # Skip `@abstractmethod` / `Protocol` class stubs when clearly annotated
             if re.match(r"^(?:async\s+)?def\s+(\w+)\s*\(", stripped):
-                prev_line = lines[idx - 1][1].strip() if idx > 0 and lines[idx - 1][0] == ln - 1 else ""
-                m_single = re.match(r"^(?:async\s+)?def\s+(\w+)\s*\([^)]*\)\s*(?:->[^:]+)?:\s*(pass|\.\.\.)\s*(?:#.*)?$", stripped)
-                if m_single and "@abstractmethod" not in prev_line:
-                    fn_name = m_single.group(1)
-                    if is_test and fn_name.startswith("test_"):
-                        hits.append(SlopHit(
-                            category="test_weakening",
-                            severity="block",
-                            file=fpath,
-                            line=ln,
-                            snippet=stripped[:120],
-                            rule="rh11_empty_test_body",
-                            rh_id="RH-11",
-                        ))
-                    else:
-                        hits.append(SlopHit(
-                            category="stub",
-                            severity="block",
-                            file=fpath,
-                            line=ln,
-                            snippet=stripped[:120],
-                            rule="python_empty_pass",
-                            rh_id="",
-                        ))
+                has_abstract = False
+                for back in range(1, min(idx, 5) + 1):
+                    if lines[idx - back][0] != ln - back:
+                        break
+                    b_str = lines[idx - back][1].strip()
+                    if "@abstractmethod" in b_str:
+                        has_abstract = True
+                        break
+                    if not b_str.startswith("@"):
+                        break
+                # Balanced parens scan for single-line `def f(...): pass/...`
+                paren_depth = 0
+                in_sq = False
+                in_dq = False
+                sig_colon_idx = -1
+                for ci, ch in enumerate(stripped):
+                    if ch == "'" and not in_dq:
+                        in_sq = not in_sq
+                    elif ch == '"' and not in_sq:
+                        in_dq = not in_dq
+                    elif not in_sq and not in_dq:
+                        if ch == "(":
+                            paren_depth += 1
+                        elif ch == ")":
+                            paren_depth = max(0, paren_depth - 1)
+                        elif ch == ":" and paren_depth == 0:
+                            sig_colon_idx = ci
+                            break
+                if sig_colon_idx != -1 and not has_abstract:
+                    after_colon = stripped[sig_colon_idx + 1:].split("#", 1)[0].strip()
+                    if after_colon in ("pass", "..."):
+                        m_fn = re.match(r"^(?:async\s+)?def\s+(\w+)", stripped)
+                        fn_name = m_fn.group(1) if m_fn else ""
+                        if is_test and fn_name.startswith("test_"):
+                            hits.append(SlopHit(
+                                category="test_weakening",
+                                severity="block",
+                                file=fpath,
+                                line=ln,
+                                snippet=stripped[:120],
+                                rule="rh11_empty_test_body",
+                                rh_id="RH-11",
+                            ))
+                        else:
+                            hits.append(SlopHit(
+                                category="stub",
+                                severity="block",
+                                file=fpath,
+                                line=ln,
+                                snippet=stripped[:120],
+                                rule="python_empty_pass",
+                                rh_id="",
+                            ))
                 sig_end = idx
                 if not stripped.split("#", 1)[0].rstrip().endswith(":"):
                     prev_sig_ln = ln
@@ -372,7 +413,7 @@ def scan_unified_diff(
                 nxt_info = _next_code_line(lines, sig_end)
                 if nxt_info is not None:
                     _, next_raw, next_code = nxt_info
-                    if "@abstractmethod" not in prev_line and next_code in ("pass", "..."):
+                    if not has_abstract and next_code in ("pass", "..."):
                         m_fn = re.match(r"^(?:async\s+)?def\s+(\w+)", stripped)
                         fn_name = m_fn.group(1) if m_fn else ""
                         if is_test and fn_name.startswith("test_"):
@@ -435,20 +476,18 @@ def scan_unified_diff(
                 rh_id="RH-2",
             ))
 
-    # RH-15: Security/validation raise->warning/allow downgrade
-    for fpath, del_raises in file_deleted_raises.items():
-        downgrades = file_added_downgrades.get(fpath, [])
-        if del_raises > 0 and downgrades and not _is_test_file(fpath):
-            ln, code = downgrades[0]
-            hits.append(SlopHit(
-                category="anti_cheat",
-                severity="block",
-                file=fpath,
-                line=ln,
-                snippet=f"Replaced raise/deny ({del_raises}x) with downgrade: {code.strip()[:120]}",
-                rule="rh15_security_downgrade",
-                rh_id="RH-15",
-            ))
+    _flush_rh15_hunk()
+    # RH-15: Security/validation raise->warning/allow downgrade (hunk-scoped)
+    for fpath, ln, del_raises, code in rh15_hunk_hits:
+        hits.append(SlopHit(
+            category="anti_cheat",
+            severity="block",
+            file=fpath,
+            line=ln,
+            snippet=f"Replaced raise/deny ({del_raises}x) with downgrade: {code.strip()[:120]}",
+            rule="rh15_security_downgrade",
+            rh_id="RH-15",
+        ))
 
     return hits
 
