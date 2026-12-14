@@ -247,12 +247,13 @@ _SENSITIVE_ABS_PATHS = (
 )
 _SENSITIVE_DOT_MARKERS = (
     "/.ssh", "/.aws", "/.gnupg", "/.gemini", "/.kube", "/.docker", "/.netrc",
+    "/.cargo/credentials", "/.cargo/credentials.toml",
 )
 _READ_PATH_CONFINED_VERBS = frozenset({
     "cat", "head", "tail", "ls", "find", "stat", "file",
     "grep", "rg", "egrep", "fgrep", "sed", "awk", "jq",
     "wc", "sort", "uniq", "diff", "sha256sum", "md5sum", "cksum",
-    "python", "python3", "node", "make", "pytest", "ruff", "mypy",
+    "python", "python3", "node", "make", "pytest", "ruff", "mypy", "cargo",
 })
 
 
@@ -429,6 +430,33 @@ def _segment_ok(segment: str) -> tuple[bool, str]:
             for a in tokens[1:]
         ):
             return False, "go -exec/-toolexec/-vettool flag not allowed"
+    if verb == "cargo":
+        k = 1
+        if k < len(tokens) and re.fullmatch(r"\+[A-Za-z0-9._-]+", tokens[k]):
+            k += 1
+        while k < len(tokens) and tokens[k].startswith("-"):
+            if tokens[k] in ("--version", "-V") and k == len(tokens) - 1:
+                return _check_segment_path_confinement(verb, tokens)
+            if tokens[k] not in ("-q", "--quiet", "-v", "--verbose", "--offline", "--frozen", "--locked"):
+                return False, f"cargo global flag not allowlisted: {tokens[k]}"
+            k += 1
+        if k >= len(tokens):
+            return False, "cargo subcommand missing"
+        sub = tokens[k]
+        if sub not in _SUBCOMMAND_ALLOW["cargo"]:
+            return False, f"cargo subcommand not allowlisted: {sub}"
+        rest_args = tokens[k + 1 :]
+        cargo_args = rest_args[: rest_args.index("--")] if "--" in rest_args else rest_args
+        for arg in cargo_args:
+            if arg in {
+                "--config", "--target-dir", "--manifest-path", "--out-dir", "--artifact-dir", "-Z", "--emit",
+            } or arg.startswith((
+                "--config=", "--target-dir=", "--manifest-path=", "--out-dir=", "--artifact-dir=", "-Z", "--emit=",
+            )):
+                return False, f"cargo flag not allowlisted: {arg}"
+        if sub == "fmt" and "--check" not in cargo_args:
+            return False, "cargo fmt requires --check"
+        return _check_segment_path_confinement(verb, tokens)
     allowed_subs = _SUBCOMMAND_ALLOW.get(verb)
     if allowed_subs:  # non-empty set => the subcommand is constrained
         sub = ""
@@ -437,11 +465,17 @@ def _segment_ok(segment: str) -> tuple[bool, str]:
             t = tokens[k]
             if verb == "git":
                 if t == "-C":
+                    if k + 1 >= len(tokens):
+                        return False, "git -C requires target"
                     k += 2
                     continue
                 if t.startswith("-C") and len(t) > 2:
                     k += 1
                     continue
+                if t in {"--git-dir", "--work-tree", "--exec-path"} or t.startswith(
+                    ("--git-dir=", "--work-tree=", "--exec-path=")
+                ):
+                    return False, f"git global flag not allowlisted: {t}"
             if not t.startswith("-"):
                 sub = t
                 break
@@ -576,6 +610,18 @@ def _tail(text: str, cap: int) -> str:
     return "…[head truncated]…\n" + text[-cap:]
 
 
+def _resolve_safe_cargo_ro_subdirs(real_home: Path) -> list[Path]:
+    """Return safe read-only Cargo subdirs without exposing credentials.toml or config."""
+    raw_cargo = os.environ.get("CARGO_HOME", "").strip()
+    base = Path(raw_cargo).expanduser() if raw_cargo else (real_home / ".cargo")
+    out: list[Path] = []
+    for sub in ("bin", "registry", "git"):
+        cand = base / sub
+        if cand.is_dir() and _is_safe_ro_toolchain_path(cand, real_home):
+            out.append(cand)
+    return out
+
+
 def _scrubbed_env(
     workdir: str | Path | None = None,
     *,
@@ -620,15 +666,11 @@ def _scrubbed_env(
         ep_cargo.mkdir(parents=True, exist_ok=True)
         env["CARGO_HOME"] = str(ep_cargo)
         env["CARGO_TARGET_DIR"] = str(ep / "cargo-target")
-        for sub in ("registry", "git"):
-            src = real_home_path / ".cargo" / sub
-            dst = ep_cargo / sub
-            if (
-                src.is_dir()
-                and _is_safe_ro_toolchain_path(src, real_home_path)
-                and not dst.exists()
-                and not dst.is_symlink()
-            ):
+        for src in _resolve_safe_cargo_ro_subdirs(real_home_path):
+            if src.name not in ("registry", "git"):
+                continue
+            dst = ep_cargo / src.name
+            if not dst.exists() and not dst.is_symlink():
                 try:
                     os.symlink(src, dst)
                 except OSError:
@@ -656,9 +698,9 @@ def _scrubbed_env(
                 break
     if sys.executable:
         candidates.append(os.path.dirname(os.path.abspath(sys.executable)))
-    cargo_bin = os.path.join(str(Path.home()), ".cargo", "bin")
-    if os.path.isdir(cargo_bin):
-        candidates.append(cargo_bin)
+    for cargo_sub in _resolve_safe_cargo_ro_subdirs(Path.home()):
+        if cargo_sub.name == "bin":
+            candidates.append(str(cargo_sub))
     append: list[str] = []
     seen = set(existing_parts)
     for d in candidates:
@@ -737,8 +779,14 @@ def _is_safe_ro_toolchain_path(p: Path, real_home: Path) -> bool:
         ".local": (".local/bin", ".local/share/uv", ".local/share/mise", ".local/share/pipx", ".local/pipx"),
         ".cache": (".cache/ms-playwright", ".cache/pip", ".cache/uv"),
         ".nvm": (".nvm/versions",),
+        ".cargo": (".cargo/bin", ".cargo/registry", ".cargo/git"),
     }
-    for dotdir_name in (".local", ".cache", ".config", ".nvm"):
+    allowed_home_top = {".rustup", ".pyenv", ".asdf", *safe_dotdir_subpaths.keys()}
+    if rp.is_relative_to(real_home_res):
+        rel_parts = rp.relative_to(real_home_res).parts
+        if not rel_parts or rel_parts[0] not in allowed_home_top:
+            return False
+    for dotdir_name in (".local", ".cache", ".config", ".nvm", ".cargo"):
         parent = real_home_res / dotdir_name
         try:
             parent_res = parent.resolve()
@@ -783,7 +831,7 @@ def _build_landlock_preexec(
     if abi >= 3:
         fs_all |= 1 << 14  # TRUNCATE
     fs_ro_dir = 0x0001 | 0x0004 | 0x0008  # EXECUTE | READ_FILE | READ_DIR
-    fs_ro_file = 0x0004  # READ_FILE
+    fs_ro_file = 0x0001 | 0x0004  # EXECUTE | READ_FILE
     fs_rw_file = 0x0002 | 0x0004 | ((1 << 14) if abi >= 3 else 0)  # WRITE_FILE | READ_FILE | TRUNCATE
 
     rw_entries: list[tuple[str, bool]] = []
@@ -809,35 +857,68 @@ def _build_landlock_preexec(
         )
     ]
     real_home = Path.home()
-    runtime_candidates: list[Path] = [
+    try:
+        real_home_res = real_home.resolve()
+    except OSError:
+        real_home_res = real_home
+    trusted_runtime_roots: list[Path] = [
         Path(sys.prefix),
         Path(sys.base_prefix),
     ]
     if sys.executable:
         exe_p = Path(sys.executable)
-        runtime_candidates.append(exe_p.parent.parent)
+        trusted_runtime_roots.append(exe_p.parent.parent)
         try:
-            runtime_candidates.append(exe_p.resolve().parent.parent)
+            trusted_runtime_roots.append(exe_p.resolve().parent.parent)
         except OSError as exc:
             logger.debug("Landlock sys.executable resolve skipped: %s", exc)
+    runtime_candidates: list[Path] = []
     for anchor in (workdir, venv_root):
         if anchor is None:
             continue
         for vn in (".venv", "venv"):
-            py_cand = anchor / vn / "bin" / "python"
-            if py_cand.exists():
-                runtime_candidates.append(py_cand.parent.parent)
+            venv_dir = anchor / vn
+            bin_dir = venv_dir / "bin"
+            if venv_dir.is_symlink() or bin_dir.is_symlink():
+                continue
+            py_cand = bin_dir / "python"
+            if py_cand.exists() and _venv_binary_confined(py_cand, venv_dir):
+                trusted_runtime_roots.append(venv_dir)
                 try:
                     runtime_candidates.append(py_cand.resolve().parent.parent)
                 except OSError as exc:
                     logger.debug("Landlock venv python resolve skipped (%s): %s", py_cand, exc)
+    for tr in trusted_runtime_roots:
+        try:
+            tr_res = tr.resolve()
+        except OSError:
+            continue
+        if not tr_res.exists() or tr_res in (Path("/"), Path("/home"), Path("/Users"), Path("/tmp"), real_home_res):
+            continue
+        if any(
+            tr_res == sr or tr_res.is_relative_to(sr)
+            for sr in (Path("/etc"), Path("/var"), Path("/proc"), Path("/sys"), Path("/root"))
+        ):
+            continue
+        in_sensitive = False
+        for m in _SENSITIVE_DOT_MARKERS:
+            cred = real_home_res / m.lstrip("/")
+            try:
+                cred_res = cred.resolve()
+            except OSError:
+                cred_res = cred
+            if tr_res == cred_res or tr_res.is_relative_to(cred_res):
+                in_sensitive = True
+                break
+        if not in_sensitive:
+            ro_candidates.append(tr_res)
     for env_k in ("VIRTUAL_ENV", "PLAYWRIGHT_BROWSERS_PATH", "RUSTUP_HOME", "GOPATH", "GOMODCACHE"):
         ev = os.environ.get(env_k, "").strip()
         if ev:
             runtime_candidates.append(Path(ev).expanduser())
+    runtime_candidates.extend(_resolve_safe_cargo_ro_subdirs(real_home))
     for rel_cand in (
-        ".local/bin", ".nvm/versions", ".cargo/bin", ".cargo/registry", ".cargo/git",
-        ".cargo/config.toml", ".cargo/config", ".rustup",
+        ".local/bin", ".nvm/versions", ".rustup",
         ".cache/ms-playwright", ".local/share/uv", ".pyenv", ".asdf", ".local/share/mise",
     ):
         runtime_candidates.append(real_home / rel_cand)
@@ -853,25 +934,44 @@ def _build_landlock_preexec(
                 gr == (rh_res / m.lstrip("/")).resolve() or gr.is_relative_to((rh_res / m.lstrip("/")).resolve())
                 for m in _SENSITIVE_DOT_MARKERS
             )
+            in_home_dotdir = (
+                gr != rh_res
+                and gr.is_relative_to(rh_res)
+                and gr.relative_to(rh_res).parts[0].startswith(".")
+            )
+            in_sys_or_top = gr in (
+                Path("/"), Path("/home"), Path("/Users"), Path("/tmp"),
+            ) or any(
+                gr == sr or gr.is_relative_to(sr)
+                for sr in (Path("/etc"), Path("/var"), Path("/proc"), Path("/sys"), Path("/root"))
+            )
             if (
                 gr != wd_res
                 and wd_res.is_relative_to(gr)
                 and gr != rh_res
                 and not rh_res.is_relative_to(gr)
                 and not in_sensitive_home
+                and not in_home_dotdir
+                and not in_sys_or_top
             ):
                 ro_candidates.append(gr)
     except OSError as exc:
         logger.debug("Landlock git_root resolve skipped: %s", exc)
-    extra_raw = os.environ.get("COUNCIL_STAGE0_EXTRA_RO_PATHS", "").strip()
-    if extra_raw:
-        for part in extra_raw.split(os.pathsep):
-            if part.strip():
-                runtime_candidates.append(Path(part.strip()).expanduser())
-
     for rc in runtime_candidates:
         if _is_safe_ro_toolchain_path(rc, real_home):
             ro_candidates.append(rc)
+
+    extra_raw = os.environ.get("COUNCIL_STAGE0_EXTRA_RO_PATHS", "").strip()
+    if extra_raw:
+        for part in extra_raw.split(os.pathsep):
+            stripped_part = part.strip()
+            if not stripped_part:
+                continue
+            extra_p = Path(stripped_part).expanduser()
+            if _is_safe_ro_toolchain_path(extra_p, real_home):
+                ro_candidates.append(extra_p)
+            else:
+                logger.warning("Landlock skipped unsafe extra RO path %s", stripped_part)
 
     seen_ro: set[str] = set()
     ro_entries: list[tuple[str, bool]] = []
@@ -899,7 +999,7 @@ def _build_landlock_preexec(
             def _add_path(path_str: str, access_mask: int, *, optional: bool = False) -> None:
                 try:
                     fd = os.open(path_str, o_path_cloexec)
-                except (FileNotFoundError, PermissionError):
+                except OSError:
                     if optional:
                         return
                     raise
@@ -1119,7 +1219,7 @@ def format_receipts_block(report: VerificationReport, *, max_chars: int = 4000) 
             head += f" (exit {r.exit_code})"
         head += f": {r.command[:160]}"
         lines.append(head)
-        detail = (r.stderr_tail or r.stdout_tail or "").strip()
+        detail = "\n".join(p for p in (r.stderr_tail.strip(), r.stdout_tail.strip()) if p)
         if detail and r.status in ("fail", "timeout", "error", "refused"):
             snippet = detail[:400].replace("\n", " ")
             lines.append(f"      └─ {snippet}")

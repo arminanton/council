@@ -1624,14 +1624,19 @@ def test_agy_ephemeral_session_autodelete(tmp_path: Path, monkeypatch: pytest.Mo
     import threading
     from council import client
 
+    ws_dir = tmp_path / "ws"
+    audit_dir = ws_dir / "audit"
+
     # 1. ConversationService/DeleteConversation HTTP path
     deleted_ids: list[str] = []
+    audit_logs_at_delete: list[int] = []
 
     class _DelHandler(http.server.BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             ln = int(self.headers.get("Content-Length", "0") or 0)
             body = json.loads(self.rfile.read(ln).decode("utf-8"))
             if self.path.endswith("/DeleteConversation") and self.headers.get("x-antigravity-csrf-token") == "csrf-tok":
+                audit_logs_at_delete.append(len(list(audit_dir.glob("run-*.log"))) if audit_dir.is_dir() else 0)
                 deleted_ids.append(body.get("conversationId", ""))
                 self.send_response(200)
                 self.end_headers()
@@ -1656,6 +1661,7 @@ def test_agy_ephemeral_session_autodelete(tmp_path: Path, monkeypatch: pytest.Mo
         fake_agy.chmod(0o755)
         monkeypatch.setenv("AGY_CLI", str(fake_agy))
         monkeypatch.setenv("COUNCIL_WORKDIR", str(tmp_path))
+        monkeypatch.setenv("COUNCIL_WORKSPACE", str(ws_dir))
         monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", f"127.0.0.1:{srv.server_address[1]}")
         monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "csrf-tok")
         monkeypatch.delenv("COUNCIL_KEEP_AGY_SESSIONS", raising=False)
@@ -1663,6 +1669,7 @@ def test_agy_ephemeral_session_autodelete(tmp_path: Path, monkeypatch: pytest.Mo
         resp = asyncio.run(client.cli_call("sys", "prompt", provider="agy", model="default"))
         assert resp.text == '{"ok": true}'
         assert deleted_ids == ["ephem-123"]
+        assert audit_logs_at_delete and audit_logs_at_delete[0] >= 1
 
         # 2. COUNCIL_KEEP_AGY_SESSIONS=1 retains session and uses text output
         fake_keep = tmp_path / "agy-bin"
@@ -1681,18 +1688,19 @@ def test_agy_ephemeral_session_autodelete(tmp_path: Path, monkeypatch: pytest.Mo
         srv.shutdown()
         srv.server_close()
 
-    # 3. Fallback to `agy-bin conversations clean -y <id>` when ConversationService env is absent
+    # 3. Fallback to `<custom-agy> conversations clean -y -- <id>` when ConversationService env is absent
     cleaned_log = tmp_path / "cleaned.txt"
-    fake_fb = tmp_path / "agy-bin"
+    fake_fb = tmp_path / "custom-agy"
     fake_fb.write_text(
         f"#!/usr/bin/env python3\n"
         f"import json, sys\n"
-        f"if sys.argv[1:4] == ['conversations', 'clean', '-y']:\n"
-        f"    open({str(cleaned_log)!r}, 'a').write(sys.argv[4] + '\\n')\n"
+        f"if sys.argv[1:5] == ['conversations', 'clean', '-y', '--']:\n"
+        f"    open({str(cleaned_log)!r}, 'a').write(sys.argv[5] + '\\n')\n"
         f"    sys.exit(0)\n"
         f"print(json.dumps({{'conversation_id': 'ephem-456', 'response': 'FB_OK'}}))\n"
     )
     fake_fb.chmod(0o755)
+    monkeypatch.setenv("AGY_CLI", str(fake_fb))
     monkeypatch.delenv("COUNCIL_KEEP_AGY_SESSIONS", raising=False)
     monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
     monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
@@ -1701,8 +1709,163 @@ def test_agy_ephemeral_session_autodelete(tmp_path: Path, monkeypatch: pytest.Mo
     assert cleaned_log.read_text().strip() == "ephem-456"
 
 
+def test_agy_json_preamble_empty_response_non_zero_cleanup_and_env_stripping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify preamble/empty-response parsing, rc!=0/timeout cleanup, loopback validation, and env stripping."""
+    import asyncio
+    from council import client, config, daemon_client
+
+    # 1. _extract_agy_json_response handles preambles and explicit empty 'response'
+    preamble_raw = "WARNING: initializing mcp\n{\"conversation_id\": \"cid-1\", \"response\": \"\"}\n"
+    text, cid = client._extract_agy_json_response(preamble_raw)
+    assert text == "" and cid == "cid-1"
+
+    multi_raw = "banner\n{\n  \"session_id\": \"cid-2\",\n  \"response\": \"OK\"\n}\ntrailing"
+    text2, cid2 = client._extract_agy_json_response(multi_raw)
+    assert text2 == "OK" and cid2 == "cid-2"
+
+    # 2. Loopback validation rejects non-loopback, paths, queries, userinfo, and bad ports
+    assert client._is_valid_loopback_ls_address("127.0.0.1:46080") is True
+    assert client._is_valid_loopback_ls_address("[::1]:46080") is True
+    assert client._is_valid_loopback_ls_address("localhost:46080") is True
+    assert client._is_valid_loopback_ls_address("169.254.169.254:80") is False
+    assert client._is_valid_loopback_ls_address("127.0.0.1:46080/evil") is False
+    assert client._is_valid_loopback_ls_address("user@127.0.0.1:46080") is False
+    assert client._is_valid_loopback_ls_address("127.0.0.1:99999") is False
+
+    # 3. Override & daemon spawn env strip lists cover agy session/LS secrets
+    assert "COUNCIL_KEEP_AGY_SESSIONS" in config.PER_INVOCATION_OVERRIDE_ENV
+    for k in ("COUNCIL_KEEP_AGY_SESSIONS", "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN"):
+        assert k in daemon_client._SPAWN_STRIP_ENV
+
+    # 4. Non-zero exit and timeout both still clean up emitted conversation_id; '0' does not retain
+    ws_dir = tmp_path / "ws2"
+    cleaned_log = tmp_path / "cleaned2.txt"
+    fake_err = tmp_path / "agy-err"
+    fake_err.write_text(
+        f"#!/usr/bin/env python3\n"
+        f"import json, sys, time\n"
+        f"if sys.argv[1:5] == ['conversations', 'clean', '-y', '--']:\n"
+        f"    open({str(cleaned_log)!r}, 'a').write(sys.argv[5] + '\\n')\n"
+        f"    sys.exit(0)\n"
+        f"print(json.dumps({{'conversation_id': 'ephem-err1', 'response': ''}}), flush=True)\n"
+        f"if 'SLEEP' in sys.argv[-1]:\n"
+        f"    time.sleep(5)\n"
+        f"sys.exit(2)\n"
+    )
+    fake_err.chmod(0o755)
+    monkeypatch.setenv("AGY_CLI", str(fake_err))
+    monkeypatch.setenv("COUNCIL_WORKDIR", str(tmp_path))
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(ws_dir))
+    monkeypatch.setenv("COUNCIL_KEEP_AGY_SESSIONS", "0")
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(client.cli_call("sys", "FAIL", provider="agy", model="default"))
+    assert cleaned_log.read_text().strip() == "ephem-err1"
+
+    monkeypatch.setenv("COUNCIL_CLI_TIMEOUT", "0.3")
+    with pytest.raises(TimeoutError):
+        asyncio.run(client.cli_call("sys", "SLEEP", provider="agy", model="default"))
+    assert cleaned_log.read_text().splitlines() == ["ephem-err1", "ephem-err1"]
 
 
+def test_cargo_validation_and_landlock_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Cargo command allowlist/flags, .cargo containment, symlink-escape rejection, and real Cargo Landlock."""
+    import shutil
+    from council import verification
 
+    # 1. Cargo command validation & flag confinement
+    for bad_cmd in (
+        "cargo fmt",
+        "cargo -q publish",
+        "cargo -C /tmp test",
+        "cargo test --config /tmp/x.toml",
+        "cargo test --target-dir /tmp/target",
+        "cargo test --manifest-path /tmp/Cargo.toml",
+        "cargo test -- /etc/passwd",
+        "git --git-dir=/tmp/g status",
+    ):
+        ok, _ = verification.validate_command(bad_cmd)
+        assert not ok, f"Expected rejection for {bad_cmd}"
 
+    for good_cmd in (
+        "cargo fmt --check",
+        "cargo +stable test",
+        "cargo -q check --offline",
+        "cargo clippy --all-targets -- -D warnings",
+    ):
+        ok, reason = verification.validate_command(good_cmd)
+        assert ok, f"Expected allow for {good_cmd}: {reason}"
 
+    # 2. _is_safe_ro_toolchain_path containment for .cargo and arbitrary home dotdirs
+    fake_home = tmp_path / "fake_home"
+    for d in (".cargo/bin", ".cargo/registry", ".cargo/git", ".secret_dir"):
+        (fake_home / d).mkdir(parents=True, exist_ok=True)
+    (fake_home / ".cargo/credentials.toml").write_text("token = 'secret'\n", encoding="utf-8")
+    (fake_home / ".cargo/config.toml").write_text("[build]\n", encoding="utf-8")
+
+    assert verification._is_safe_ro_toolchain_path(fake_home / ".cargo", fake_home) is False
+    assert verification._is_safe_ro_toolchain_path(fake_home / ".cargo/credentials.toml", fake_home) is False
+    assert verification._is_safe_ro_toolchain_path(fake_home / ".cargo/config.toml", fake_home) is False
+    assert verification._is_safe_ro_toolchain_path(fake_home / ".secret_dir", fake_home) is False
+    assert verification._is_safe_ro_toolchain_path(fake_home / ".cargo/bin", fake_home) is True
+    assert verification._is_safe_ro_toolchain_path(fake_home / ".cargo/registry", fake_home) is True
+    assert verification._is_safe_ro_toolchain_path(fake_home / ".cargo/git", fake_home) is True
+
+    # 3. Real Landlock ABI >= 1 symlink-escape test & Cargo execution
+    if verification._detect_landlock_abi() >= 1:
+        repo = tmp_path / "esc_repo"
+        (repo / ".venv/bin").mkdir(parents=True)
+        fake_cargo_bin = fake_home / ".cargo/bin/cargo"
+        fake_cargo_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_cargo_bin.chmod(0o755)
+        (repo / ".venv/bin/python").symlink_to(fake_cargo_bin)
+
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("CARGO_HOME", str(fake_home / ".cargo"))
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        ep = tmp_path / "eph_esc"
+        ep.mkdir()
+        preexec, _abi = verification._build_landlock_preexec(repo, ep)
+        cred_path = str(fake_home / ".cargo/credentials.toml")
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                f"import sys\ntry:\n open({cred_path!r}).read()\n sys.exit(99)\nexcept PermissionError:\n print('BLOCKED')\n",
+            ],
+            preexec_fn=preexec,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        assert probe.returncode == 0 and "BLOCKED" in probe.stdout
+
+        # 4. Real Cargo execution inside Landlock when cargo is installed
+        monkeypatch.undo()
+        cargo_exe = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
+        if os.path.isfile(cargo_exe) and os.access(cargo_exe, os.X_OK):
+            crate = tmp_path / "mini_crate"
+            (crate / "src").mkdir(parents=True)
+            (crate / "Cargo.toml").write_text(
+                '[package]\nname = "mini_crate"\nversion = "0.1.0"\nedition = "2021"\n',
+                encoding="utf-8",
+            )
+            (crate / "src/lib.rs").write_text(
+                "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"
+                "#[cfg(test)]\nmod tests {\n    use super::*;\n"
+                "    #[test]\n    fn it_works() { assert_eq!(add(2, 2), 4); }\n}\n",
+                encoding="utf-8",
+            )
+            receipt = verification._run_one(
+                "cargo_test",
+                "cargo test --offline",
+                timeout=60.0,
+                workdir=str(crate),
+                output_cap=4000,
+            )
+            assert receipt.status == "pass", f"Cargo Landlock test failed: {receipt}"
+            assert receipt.sandbox.startswith("landlock_v")
