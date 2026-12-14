@@ -409,7 +409,16 @@ def record_decision(
     dropped_lines: list[str] = []
     for db in (arb.get("dropped_bugs") or []):
         if isinstance(db, dict):
-            dropped_lines.append(f"- {db.get('id', db.get('bug', '?'))}: {db.get('reason', db.get('evidence', ''))}")
+            if db.get("file") or db.get("summary") or db.get("source_critic"):
+                loc = str(db.get("file") or "?")
+                if db.get("lines") not in (None, ""):
+                    loc = f"{loc}:{db['lines']}"
+                src = str(db.get("source_critic") or "").strip()
+                src_tag = f" (`{src}`)" if src else ""
+                summary = str(db.get("summary") or db.get("reason") or db.get("evidence") or "").strip()
+                dropped_lines.append(f"- `{loc}`{src_tag}: {summary}")
+            else:
+                dropped_lines.append(f"- {db.get('id', db.get('bug', '?'))}: {db.get('reason', db.get('evidence', ''))}")
         else:
             dropped_lines.append(f"- {db}")
 

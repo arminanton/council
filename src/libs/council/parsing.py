@@ -272,6 +272,9 @@ def coerce_deliberator(
 
 _RECEIPT_ID_RE = re.compile(r"^R\d+$", re.IGNORECASE)
 _FILE_LINE_RE = re.compile(r"^([^\s:]+)(?::(\d+)(?:-(\d+))?(?:,\s*(\d+)(?:-(\d+))?)*)?$")
+_FILE_LINE_PREFIX_RE = re.compile(
+    r"^([^\s:]+:\d+(?:-\d+)?(?:,\s*\d+(?:-\d+)?)*)(?:\s*:\s+.*|\s+\(.*\)|\s+[—-]\s+.*)?$"
+)
 _LINE_RANGE_RE = re.compile(r"(\d+)(?:-(\d+))?")
 _FILE_LINE_COUNT_LOCK = threading.Lock()
 _FILE_LINE_COUNT_CACHE: dict[tuple[str, int, int], int] = {}
@@ -335,6 +338,12 @@ def validate_grounded_citations(
                 fabricated.append(c)
             continue
         m = _FILE_LINE_RE.match(c)
+        c_norm = c
+        if m is None:
+            m_pref = _FILE_LINE_PREFIX_RE.match(c)
+            if m_pref is not None:
+                c_norm = m_pref.group(1)
+                m = _FILE_LINE_RE.match(c_norm)
         if m and (
             "/" in m.group(1)
             or "." in m.group(1)
@@ -361,14 +370,14 @@ def validate_grounded_citations(
                     cand = Path(raw_fp).expanduser().resolve() if os.path.isabs(raw_fp) else (root_path / fp).resolve()
                     if cand.is_relative_to(root_path) and cand.is_file():
                         resolved_cand = cand
-                        if not dfiles or ":" in c:
+                        if not dfiles or ":" in c_norm:
                             in_repo = True
                 except (OSError, ValueError):
                     in_repo = False
             lines_ok = True
-            if ":" in c and resolved_cand is not None:
+            if ":" in c_norm and resolved_cand is not None:
                 total_lines = _file_line_count(resolved_cand)
-                line_spec = c.split(":", 1)[1]
+                line_spec = c_norm.split(":", 1)[1]
                 for lm in _LINE_RANGE_RE.finditer(line_spec):
                     start = int(lm.group(1))
                     end = int(lm.group(2)) if lm.group(2) is not None else start
@@ -378,7 +387,7 @@ def validate_grounded_citations(
             if not lines_ok:
                 fabricated.append(c)
             elif not has_ground_truth or in_diff or in_repo:
-                valid.append(c)
+                valid.append(c_norm)
             else:
                 fabricated.append(c)
             continue

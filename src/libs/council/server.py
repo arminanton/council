@@ -432,7 +432,7 @@ def apply_caller_env_defaults(tool: str, args: dict[str, Any]) -> dict[str, Any]
             caller_wd = os.environ.get("COUNCIL_TARGET_WORKDIR", "").strip()
             if caller_wd:
                 call_args["workdir"] = caller_wd
-            elif bool(call_args.get("stage0")) and os.environ.get("COUNCIL_IN_DAEMON") != "1":
+            elif (bool(call_args.get("stage0")) or canonical == "preflight") and os.environ.get("COUNCIL_IN_DAEMON") != "1":
                 call_args["workdir"] = os.getcwd()
         for _wd_key in ("workdir", "repo_path"):
             raw_wd = str(call_args.get(_wd_key) or "").strip()
@@ -477,9 +477,9 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if not has_override_env and (env_prov or env_model):
             from . import config as _cfg_mod
 
-            _cfg = _cfg_mod.load_config()
-            if (env_prov and env_prov != str(_cfg.get("provider", "")).strip()) or (
-                env_model and env_model != str(_cfg.get("model", "")).strip()
+            _raw_cfg = _cfg_mod.load_raw_config()
+            if (env_prov and env_prov != str(_raw_cfg.get("provider", "")).strip()) or (
+                env_model and env_model != str(_raw_cfg.get("model", "")).strip()
             ):
                 has_override_env = True
         if has_override_env:

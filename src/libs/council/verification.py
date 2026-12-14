@@ -703,12 +703,14 @@ def _is_safe_ro_toolchain_path(p: Path, real_home: Path) -> bool:
     except OSError:
         real_home_res = real_home
     if rp in {
-        Path("/"), Path("/home"), Path("/Users"), Path("/etc"),
-        Path("/var"), Path("/proc"), Path("/sys"), Path("/root"), Path("/tmp"),
+        Path("/"), Path("/home"), Path("/Users"), Path("/tmp"),
         real_home,
         real_home_res,
     }:
         return False
+    for sys_root in (Path("/etc"), Path("/var"), Path("/proc"), Path("/sys"), Path("/root")):
+        if rp == sys_root or rp.is_relative_to(sys_root):
+            return False
     for m in _SENSITIVE_DOT_MARKERS:
         cred_dir = real_home_res / m.lstrip("/")
         try:
@@ -815,7 +817,7 @@ def _build_landlock_preexec(
                     runtime_candidates.append(py_cand.resolve().parent.parent)
                 except OSError as exc:
                     logger.debug("Landlock venv python resolve skipped (%s): %s", py_cand, exc)
-    for env_k in ("VIRTUAL_ENV", "PLAYWRIGHT_BROWSERS_PATH", "CARGO_HOME", "RUSTUP_HOME", "GOPATH", "GOMODCACHE"):
+    for env_k in ("VIRTUAL_ENV", "PLAYWRIGHT_BROWSERS_PATH", "RUSTUP_HOME", "GOPATH", "GOMODCACHE"):
         ev = os.environ.get(env_k, "").strip()
         if ev:
             runtime_candidates.append(Path(ev).expanduser())

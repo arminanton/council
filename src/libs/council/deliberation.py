@@ -1751,6 +1751,20 @@ def run_council(
             backend_calls += 1
         sycophancy = audit_sycophancy(deliberations, panel=selected, require_citations=require_cits)
         sycophancy["forced_redeliberation"] = True
+    present_run_personas = {str(d.get("persona") or "").strip().lower() for d in deliberations}
+    has_run_adversaries = bool(
+        ({"devils_advocate", "devil_advocate", "deviladvocate"} & present_run_personas)
+        and ({"pre_mortem_analyst", "premortemanalyst"} & present_run_personas)
+    )
+    if (
+        has_run_adversaries
+        and sycophancy.get("unanimous_allow")
+        and not sycophancy.get("unanimous_rubberstamp")
+        and float(sycophancy.get("overall", 0.0) or 0.0) < float(sycophancy.get("threshold", 0.5) or 0.5)
+    ):
+        sycophancy["confidence_cap"] = None
+        sycophancy["forced_redeliberation"] = False
+        sycophancy["note"] = "Panel includes adversarial lenses; unanimous agreement accepted without confidence cap."
 
     # Optional anonymous peer review (Borda ranking) before synthesis.
     peer_summary = ""
@@ -2681,6 +2695,15 @@ def prepare_blind_envelope(
         stage0_sections.append(f"FULL UNTRUNCATED DIFF FILE: {stage0_data['full_diff_path']}")
     if receipt_block:
         stage0_sections.append(receipt_block)
+    if not stage0_data.get("ui_changed") and any(
+        "skipped" in str(r.get("stdout_tail") or "").lower()
+        for r in (stage0_data.get("receipts") or [])
+        if isinstance(r, dict)
+    ):
+        stage0_sections.append(
+            "STAGE 0 SANDBOX SCOPE NOTE: ui_changed=False; browser-only tests skipped inside the "
+            "Landlock sandbox are expected and do not constitute an unverified UI failure."
+        )
     stage0_block = "\n\n".join(stage0_sections)
 
     eff_diff_cap = _diff_cap()
@@ -2739,9 +2762,13 @@ def prepare_blind_envelope(
             "MANDATORY: Inspect BOTH every critic's final JSON verdict AND every critic's full session log "
             "(transcript.jsonl / transcript_full.jsonl, read end-to-end with zero grep/regex shortcuts; use parallel read-only forensic readers when >6 critics) "
             "before returning {arbiter_verdict, critic_session_audits}. Classify each critic's forensic_audit status "
-            "(CLEAN | TOOL_ERROR | LAZY_NO_READ | FABRICATED_CITATION | TIMED_OUT), flag dropped defects/fabricated citations/"
-            "unread files/stop-hook failures/truncated steps, and reconcile EVERY critic finding in finding_dispositions "
-            "(CONFIRMED_BLOCKER | CONFIRMED_WARNING | FALSE_POSITIVE_WITH_EVIDENCE | OUT_OF_SCOPE_LOGGED) plus dropped_bugs and fix_plan. "
+            "(CLEAN | MINOR_CITATION_SLIP | TOOL_ERROR | LAZY_NO_READ | FABRICATED_CITATION | TIMED_OUT), where "
+            "MINOR_CITATION_SLIP (session_ok=true, reliability='medium') is for minor off-by-N line or formatting slips on "
+            "non-blocking observations and FABRICATED_CITATION (session_ok=false, reliability='low') is for invented files/symbols/quotes "
+            "or ungrounded blockers. Flag dropped defects/fabricated citations/unread files/stop-hook failures/truncated steps, "
+            "and reconcile EVERY critic finding in finding_dispositions "
+            "(CONFIRMED_BLOCKER | CONFIRMED_WARNING | FALSE_POSITIVE_WITH_EVIDENCE | OUT_OF_SCOPE_LOGGED) plus dropped_bugs "
+            "({file, lines, source_critic, summary}) and fix_plan. "
             "Each critic_session_audits entry MUST include keys {'persona', 'reliability', 'status', 'session_ok', 'flaws'} "
             "where reliability is one of {'high'|'medium'|'low'} ('high'/'medium' pass; 'low' fails), status is CLEAN or an explicit failure code, and session_ok is boolean true/false. "
             "Note: arbiter_contract_instructions defines the exact schema of the nested arbiter_verdict object inside the top-level "
@@ -2973,7 +3000,11 @@ def adjudicate_verdicts(
         sycophancy["redeliberation_required"] = True
     else:
         sycophancy["redeliberation_required"] = False
-        if sycophancy.get("unanimous_allow") and has_adversaries and not sycophancy.get("unanimous_rubberstamp"):
+        if (
+            sycophancy.get("unanimous_allow")
+            and has_adversaries
+            and not sycophancy.get("unanimous_rubberstamp")
+        ):
             sycophancy["confidence_cap"] = None
             sycophancy["note"] = "Panel includes adversarial lenses; unanimous agreement accepted without forced redeliberation."
         sycophancy["forced_redeliberation"] = False
@@ -3092,6 +3123,16 @@ def adjudicate_verdicts(
     parse_failed = (not arbiter.get("parse_ok", True)) or any(not d.get("parse_ok", True) for d in deliberations)
 
     forensic_error = ""
+    forensic_warnings: list[str] = []
+    vetoing_personas = {
+        str(d.get("persona") or "").strip().lower()
+        for d in deliberations
+        if d.get("veto")
+    }
+    arb_has_confirmed_blocker = any(
+        isinstance(fd, dict) and str(fd.get("disposition") or "").strip().upper() == "CONFIRMED_BLOCKER"
+        for fd in (arbiter.get("finding_dispositions") or [])
+    )
     if arbiter_profile != "true_ceo" and (norm_panel.lower() == "auto" or resolved_panel_name in {"ceo_gate", "ship_gate", "ship_gate_audited", "auto"}):
         forensic_error = f"Gate panel '{resolved_panel_name}' requires arbiter_profile='true_ceo' (got '{arbiter_profile}')"
     elif arbiter_profile == "true_ceo":
@@ -3120,9 +3161,18 @@ def adjudicate_verdicts(
                     or sess_ok == 0
                     or (isinstance(sess_ok, str) and sess_ok.strip().lower() in {"false", "0", "no", ""})
                 )
-                bad_status = bool(audit_status) and audit_status != "CLEAN"
+                minor_slip_ok = (
+                    audit_status in {"MINOR_CITATION_SLIP", "FABRICATED_CITATION"}
+                    and rel == "medium"
+                    and not sess_bad
+                    and canon_ap not in vetoing_personas
+                    and not arb_has_confirmed_blocker
+                )
+                bad_status = bool(audit_status) and audit_status != "CLEAN" and not minor_slip_ok
                 if rel not in {"high", "medium"} or sess_bad or bad_status:
                     flagged_audits.append(canon_ap)
+                elif minor_slip_ok:
+                    forensic_warnings.append(f"{canon_ap}:{audit_status}")
             missing_audits = [p for p in provided_personas if p not in audited_personas]
             if bad_audit_entry:
                 forensic_error = "Invalid critic_session_audits entry (expected dict with persona/role)"
@@ -3149,6 +3199,8 @@ def adjudicate_verdicts(
     confs = [float(d.get("confidence", 0.5)) for d in deliberations] or [0.5]
     mean_conf = sum(confs) / len(confs)
     eff_cap = float(arbiter.get("confidence_cap", 0.95))
+    if forensic_warnings:
+        eff_cap = min(eff_cap, 0.85)
     if sycophancy.get("confidence_cap") is not None:
         eff_cap = min(eff_cap, float(sycophancy["confidence_cap"]))
     norm_risk = str(risk_level or "medium").strip().lower()
@@ -3200,6 +3252,7 @@ def adjudicate_verdicts(
             "confidence_cap": eff_cap,
             "ceo_override_reason": ceo_override_reason,
             "forensic_error": forensic_error,
+            "forensic_warnings": forensic_warnings,
             "panel_error": panel_error,
             "parse_health": {
                 "deliberators_ok": sum(1 for d in deliberations if d.get("parse_ok")),

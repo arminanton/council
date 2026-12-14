@@ -1157,5 +1157,223 @@ def test_round4_critic_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert {"minimal", "read-only", "readonly"}.issubset(risk_enum)
 
 
+def test_round5_gate_and_polish_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Round 5 gate/forensics/parser/ADR fixes and the 5 Round 5 polish items."""
+    from council import config, daemon_client, ledger, parsing, probes, prompts, server, slop_scan, sycophancy, verification
+
+    # 1. parsing.validate_grounded_citations normalizes valid trailing snippet notes ONLY when file & lines exist
+    repo = tmp_path / "repo_r5"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "pyproject.toml").write_text("[tool.pytest.ini_options]\ntestpaths = [\".\"]\n", encoding="utf-8")
+    (repo / "app.py").write_text("line1 = 1\nline2 = 2\nline3 = 3\n", encoding="utf-8")
+    (repo / "test_app.py").write_text("def test_ok():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    valid_cits, fab_cits = parsing.validate_grounded_citations(
+        [
+            "app.py:1-2: line1 = 1",
+            "app.py:2 (middle line)",
+            "app.py:1-99: out of bounds",
+            "missing.py:1: nonexistent",
+        ],
+        repo_root=str(repo),
+    )
+    assert valid_cits == ["app.py:1-2", "app.py:2"]
+    assert fab_cits == ["app.py:1-99: out of bounds", "missing.py:1: nonexistent"]
+    rec_bad = parsing.coerce_deliberator(
+        {"claim": "c", "confidence": 0.9, "evidence": ["e"], "falsifier": "f", "user_agreement_risk": "u", "best_counterargument": "b", "grounded_citations": ["app.py:1-99: bad"], "veto": False, "veto_reason": ""},
+        persona="skeptic",
+        role="Skeptic",
+        lens="l",
+        model="m",
+        raw_text="{}",
+        parse_ok=True,
+        repo_root=str(repo),
+    )
+    assert rec_bad["parse_ok"] is False
+
+    # 2. deliberation.adjudicate_verdicts allows MINOR_CITATION_SLIP (non-blocking medium slip) while denying TOOL_ERROR / veto slip
+    deliberation._PREPARED_STAGE0.clear()
+    (repo / "app.py").write_text("line1 = 1\nline2 = 20\nline3 = 3\n", encoding="utf-8")
+    prep = deliberation.prepare_blind_envelope(repo_path=str(repo), spec="Verify app.py update", panel="ship_gate_audited", session_id="s-r5")
+    critics = [
+        {
+            "persona": p,
+            "role": p.title(),
+            "lens": "l",
+            "claim": f"{p} verified app.py:2",
+            "confidence": 0.85,
+            "evidence": ["app.py:2 updated line2 to 20 cleanly", "test_app.py passed pytest Stage 0 check"],
+            "assumptions": ["a"],
+            "falsifier": f"Would fail if line2 != 20 ({p}).",
+            "user_agreement_risk": f"Grounded directly in app.py ({p}).",
+            "best_counterargument": f"Edge case could still exist ({p}).",
+            "key_points": ["app.py:2"],
+            "sources": ["app.py:2"],
+            "grounded_citations": ["app.py:2"],
+            "veto": False,
+            "veto_reason": "",
+        }
+        for p in prep["personas"]
+    ]
+    ldir = tmp_path / "ledger_r5"
+    arb_r5 = {
+        "what_user_seems_to_want": "ship",
+        "what_evidence_supports": "app.py:2",
+        "safest_reversible_path": "commit",
+        "most_likely_wrong_point": "none",
+        "fastest_uncertainty_reducing_check": "pytest",
+        "accuracy_ceiling_applied": False,
+        "accuracy_ceiling_reason": "verified",
+        "verdict": "allow",
+        "required_checks": [],
+        "safe_alternative": "revert",
+        "finding_dispositions": [
+            {"id": "W1", "persona": prep["personas"][0], "disposition": "CONFIRMED_WARNING", "evidence": "app.py:2"}
+        ],
+        "dropped_bugs": [
+            {"file": "src/app.py", "lines": "10-12", "source_critic": "devils_advocate", "summary": "minor non-blocking note"}
+        ],
+    }
+    minor_audits = [
+        {"persona": p, "reliability": "medium" if i == 0 else "high", "status": "MINOR_CITATION_SLIP" if i == 0 else "CLEAN", "session_ok": True, "flaws": ["off by 1"] if i == 0 else []}
+        for i, p in enumerate(prep["personas"])
+    ]
+    monkeypatch.setenv("COUNCIL_LEDGER_DIR", str(ldir))
+    res_minor = deliberation.adjudicate_verdicts(
+        repo_path=str(repo),
+        git_state_hash=prep["git_state_hash"],
+        stage0_report=prep["stage0_report"],
+        critic_verdicts=critics,
+        arbiter_verdict=arb_r5,
+        critic_session_audits=minor_audits,
+        panel="ship_gate_audited",
+        session_id="s-r5",
+        record_ledger=True,
+    )
+    assert res_minor["verdict"] == "allow"
+    assert res_minor["meta"]["forensic_error"] == ""
+    assert res_minor["meta"]["forensic_warnings"] == [f"{prep['personas'][0]}:MINOR_CITATION_SLIP"]
+    assert res_minor["confidence"] <= 0.85
+
+    # 3. ledger.py renders {file, lines, source_critic, summary} dropped_bugs cleanly (no `- ?: `)
+    adr_md_text = Path(res_minor["meta"]["ledger"]["adr_path"]).read_text(encoding="utf-8")
+    assert "- ?: " not in adr_md_text
+    assert "`src/app.py:10-12` (`devils_advocate`): minor non-blocking note" in adr_md_text
+
+    # 4. MINOR_CITATION_SLIP on a vetoing critic MUST still be denied
+    critics_veto = [dict(c) for c in critics]
+    critics_veto[0]["veto"] = True
+    critics_veto[0]["veto_reason"] = "blocker on app.py:2"
+    res_veto_slip = deliberation.adjudicate_verdicts(
+        repo_path=str(repo),
+        git_state_hash=prep["git_state_hash"],
+        stage0_report=prep["stage0_report"],
+        critic_verdicts=critics_veto,
+        arbiter_verdict=arb_r5,
+        critic_session_audits=minor_audits,
+        panel="ship_gate_audited",
+        session_id="s-r5",
+        record_ledger=False,
+    )
+    assert res_veto_slip["verdict"] == "deny"
+    assert prep["personas"][0] in res_veto_slip["meta"]["forensic_error"]
+
+    # 5. prompts.py explicitly forbids diff-hunk citations and snippet suffixes in grounded_citations
+    assert "NEVER append code snippets" in prompts._DELIBERATOR_CONTRACT
+    assert "diff hunk-header line numbers" in prompts._ANTI_SYCOPHANCY
+    assert "MINOR_CITATION_SLIP" in prompts._ARBITER_CONTRACT
+
+    # 6. probes._BROWSER_JS strips hop-by-hop/content-encoding headers & uses newline-joined set-cookie
+    assert "sanitizeFulfillHeaders" in probes._BROWSER_JS
+    assert "lk === 'set-cookie' ? v.join('\\n') : v.join(', ')" in probes._BROWSER_JS
+    assert "'content-encoding'" in probes._BROWSER_JS
+
+    # 7. server.py populates os.getcwd() for preflight (non-stage0) and detects env overrides against raw YAML config
+    monkeypatch.chdir(repo)
+    monkeypatch.delenv("COUNCIL_TARGET_WORKDIR", raising=False)
+    monkeypatch.delenv("COUNCIL_IN_DAEMON", raising=False)
+    pref_args = server.apply_caller_env_defaults("preflight", {"action": "deploy"})
+    assert pref_args["workdir"] == str(repo)
+    cfg_dir = tmp_path / "cfg_r5"
+    cfg_dir.mkdir()
+    cfg_file = cfg_dir / "config.yaml"
+    cfg_file.write_text("audit_dir: audit\n", encoding="utf-8")
+    monkeypatch.setattr(config, "bootstrap_config", lambda: cfg_file)
+    monkeypatch.setenv("COUNCIL_PROVIDER", "codex")
+    raw_cfg = config.load_raw_config(cfg_file)
+    assert raw_cfg.get("provider", "") == ""
+    monkeypatch.setattr(server, "_call_tool_inprocess", lambda name, a: {"inprocess": True, "name": name, "args": a})
+    monkeypatch.setattr(daemon_client, "call_via_daemon", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should bypass daemon")))
+    bypassed = server.call_tool("query", {"question": "hi"})
+    assert bypassed["inprocess"] is True
+
+    # 8. verification.py blocks /etc, /var, /proc, /sys, /root subpaths and omits CARGO_HOME from host env candidates
+    real_home = tmp_path / "home_r5"
+    real_home.mkdir()
+    for bad_sub in ("/etc/passwd", "/etc", "/var/log", "/proc/self", "/sys/kernel", "/root"):
+        if Path(bad_sub).exists():
+            assert verification._is_safe_ro_toolchain_path(Path(bad_sub), real_home) is False
+    fake_cargo = tmp_path / "fake_cargo_r5"
+    fake_cargo.mkdir()
+    (fake_cargo / "credentials.toml").write_text("token='secret'\n", encoding="utf-8")
+    monkeypatch.setenv("CARGO_HOME", str(fake_cargo))
+    monkeypatch.setenv("HOME", str(real_home))
+    _, _abi = verification._build_landlock_preexec(repo, tmp_path / "eph_r5")
+    # Also verify CARGO_HOME is not present in the Landlock env candidate loop
+    import inspect
+    assert '"CARGO_HOME"' not in inspect.getsource(verification._build_landlock_preexec)
+
+    # 9. slop_scan handles nested PEP 695 generics, Protocol stubs, and '#' inside string literals
+    nested_diff = (
+        "diff --git a/src/mod.py b/src/mod.py\n"
+        "--- a/src/mod.py\n"
+        "+++ b/src/mod.py\n"
+        "@@ -1,10 +1,10 @@\n"
+        "+class MyProto(Protocol):\n"
+        "+    def proto_method(self, x: int) -> int: ...\n"
+        "+def nested_ok[T: list[int]](x: T) -> T: return x\n"
+        "+def hash_default(\n"
+        "+    s: str = \"# not a comment\"\n"
+        "+) -> str:\n"
+        "+    return s\n"
+    )
+    assert "python_empty_pass" not in {h.rule for h in slop_scan.scan_unified_diff(nested_diff)}
+    nested_stub_diff = (
+        "diff --git a/src/mod.py b/src/mod.py\n"
+        "--- a/src/mod.py\n"
+        "+++ b/src/mod.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        "+def nested_stub[T: list[int]](x: T) -> T: pass\n"
+    )
+    assert "python_empty_pass" in {h.rule for h in slop_scan.scan_unified_diff(nested_stub_diff)}
+
+    # 10. sycophancy.audit_sycophancy flags copy_paste_boilerplate + ungrounded/rubberstamp & run_council adversarial parity
+    monkeypatch.delenv("COUNCIL_SYCOPHANCY_AUTOFORCE", raising=False)
+    monkeypatch.setenv("COUNCIL_SYCOPHANCY_THRESHOLD", "0.99")
+    boilerplate_delibs = [
+        {
+            "persona": f"p{i}",
+            "claim": "Looks good, ship it.",
+            "best_counterargument": "Concrete counterargument about module X state synchronization.",
+            "confidence": 0.78,
+            "veto": False,
+            "evidence": ["app.py:1"],
+            "grounded_citations": ["app.py:1"],
+        }
+        for i in range(3)
+    ]
+    syc_bp = sycophancy.audit_sycophancy(boilerplate_delibs, require_citations=True)
+    assert syc_bp["copy_paste_boilerplate"] is True
+    assert syc_bp["unanimous_rubberstamp"] is True
+    assert syc_bp["confidence_cap"] == 0.50
+    monkeypatch.setenv("COUNCIL_PROVIDER", "offline")
+    rc_out = deliberation.run_council("Check adversarial parity", panel="ceo_gate", stage0=False, record_ledger=False)
+    assert rc_out["sycophancy"]["confidence_cap"] is None
+
+
+
 
 

@@ -308,6 +308,25 @@ def scan_unified_diff(
 
         new_line += 1
 
+    def _strip_inline_comment(line: str) -> str:
+        in_sq = False
+        in_dq = False
+        in_esc = False
+        for ci, ch in enumerate(line):
+            if in_esc:
+                in_esc = False
+                continue
+            if (in_sq or in_dq) and ch == "\\":
+                in_esc = True
+                continue
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif ch == "#" and not in_sq and not in_dq:
+                return line[:ci]
+        return line
+
     # Multi-line checks over hunk lines (context headers + newly added body lines) per file
     def _next_code_line(lines: list[tuple[int, str, bool]], idx: int) -> tuple[int, str, str, bool] | None:
         prev_ln = lines[idx][0]
@@ -323,7 +342,7 @@ def scan_unified_diff(
                     after = cand_raw.split(in_doc, 1)[1].strip()
                     in_doc = None
                     if after and not after.startswith("#"):
-                        return cand_ln, after, after.split("#", 1)[0].strip(), cand_added
+                        return cand_ln, after, _strip_inline_comment(after).strip(), cand_added
                 continue
             if not cand_strip or cand_strip.startswith("#"):
                 continue
@@ -334,12 +353,12 @@ def scan_unified_diff(
                     if delim in rest:
                         after = rest.split(delim, 1)[1].strip()
                         if after and not after.startswith("#"):
-                            return cand_ln, after, after.split("#", 1)[0].strip(), cand_added
+                            return cand_ln, after, _strip_inline_comment(after).strip(), cand_added
                     else:
                         in_doc = delim
                     break
             else:
-                cand_code = cand_strip.split("#", 1)[0].strip()
+                cand_code = _strip_inline_comment(cand_strip).strip()
                 return cand_ln, cand_strip, cand_code, cand_added
         return None
 
@@ -349,7 +368,7 @@ def scan_unified_diff(
             stripped = code.strip()
             # Python function stub (`def foo(...):` followed by `pass` or `...`, even across blank/comment lines)
             # Skip `@abstractmethod` / `Protocol` class stubs when clearly annotated
-            if re.match(r"^(?:async\s+)?def\s+\w+(?:\[[^\]]+\])?\s*\(", stripped):
+            if re.match(r"^(?:async\s+)?def\s+\w+\s*(?:\[|\()", stripped):
                 has_abstract = False
                 for back in range(1, min(idx, 5) + 1):
                     if lines[idx - back][0] != ln - back:
@@ -360,8 +379,23 @@ def scan_unified_diff(
                         break
                     if not b_str.startswith("@"):
                         break
-                # Balanced parens scan for single-line `def f(...): pass/...`
+                if not has_abstract:
+                    def_indent = len(code) - len(code.lstrip())
+                    for back in range(1, min(idx, 30) + 1):
+                        if lines[idx - back][0] != ln - back:
+                            break
+                        b_raw = lines[idx - back][1]
+                        b_str = b_raw.strip()
+                        if not b_str or b_str.startswith("#"):
+                            continue
+                        b_indent = len(b_raw) - len(b_raw.lstrip())
+                        if b_indent < def_indent and b_str.startswith("class "):
+                            if re.match(r"^class\s+\w+(?:\[[^\]]*\])?\s*\([^)]*\bProtocol\b[^)]*\)\s*:", b_str):
+                                has_abstract = True
+                            break
+                # Balanced parens + brackets scan for single-line `def f[T: list[int]](...): pass/...`
                 paren_depth = 0
+                bracket_depth = 0
                 in_sq = False
                 in_dq = False
                 in_esc = False
@@ -384,11 +418,15 @@ def scan_unified_diff(
                             paren_depth += 1
                         elif ch == ")":
                             paren_depth = max(0, paren_depth - 1)
-                        elif ch == ":" and paren_depth == 0:
+                        elif ch == "[":
+                            bracket_depth += 1
+                        elif ch == "]":
+                            bracket_depth = max(0, bracket_depth - 1)
+                        elif ch == ":" and paren_depth == 0 and bracket_depth == 0:
                             sig_colon_idx = ci
                             break
                 if sig_colon_idx != -1:
-                    after_colon = stripped[sig_colon_idx + 1:].split("#", 1)[0].strip()
+                    after_colon = _strip_inline_comment(stripped[sig_colon_idx + 1:]).strip()
                     if is_added and not has_abstract and after_colon in ("pass", "..."):
                         m_fn = re.match(r"^(?:async\s+)?def\s+(\w+)", stripped)
                         fn_name = m_fn.group(1) if m_fn else ""
@@ -415,7 +453,7 @@ def scan_unified_diff(
                     if after_colon:
                         continue
                 sig_end = idx
-                if not stripped.split("#", 1)[0].rstrip().endswith(":"):
+                if not _strip_inline_comment(stripped).rstrip().endswith(":"):
                     prev_sig_ln = ln
                     for j in range(idx + 1, min(len(lines), idx + 12)):
                         cand_sig_ln, cand_sig_code, _cand_added = lines[j]
@@ -423,7 +461,7 @@ def scan_unified_diff(
                             break
                         prev_sig_ln = cand_sig_ln
                         sig_end = j
-                        if cand_sig_code.split("#", 1)[0].rstrip().endswith(":"):
+                        if _strip_inline_comment(cand_sig_code).rstrip().endswith(":"):
                             break
                 nxt_info = _next_code_line(lines, sig_end)
                 if nxt_info is not None:

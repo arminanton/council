@@ -62,6 +62,11 @@ EFFECTIVE_ENV_KEYS: tuple[str, ...] = (
 )
 
 
+def load_raw_config(path: str | Path | None = None) -> dict[str, Any]:
+    active = Path(path).expanduser().resolve() if path else bootstrap_config()
+    return parse_yaml_subset(active.read_text(encoding="utf-8"))
+
+
 def load_config(path: str | Path | None = None) -> dict[str, Any]:
     active = Path(path).expanduser().resolve() if path else bootstrap_config()
     data = parse_yaml_subset(active.read_text(encoding="utf-8"))

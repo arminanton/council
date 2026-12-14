@@ -458,7 +458,8 @@ function isLoopbackHost(ip) {
         res.on('end', () => {
           const outHeaders = {};
           for (const [k, v] of Object.entries(res.headers || {})) {
-            if (Array.isArray(v)) outHeaders[k] = v.join(', ');
+            const lk = k.toLowerCase();
+            if (Array.isArray(v)) outHeaders[k] = lk === 'set-cookie' ? v.join('\n') : v.join(', ');
             else if (v !== undefined) outHeaders[k] = String(v);
           }
           resolve({
@@ -473,6 +474,23 @@ function isLoopbackHost(ip) {
       if (bodyBuf && bodyBuf.length > 0) req.write(bodyBuf);
       req.end();
     });
+  }
+  function sanitizeFulfillHeaders(rawHeaders, bodyBuf, isDecoded) {
+    const hopByHop = new Set([
+      'transfer-encoding', 'connection', 'keep-alive',
+      'proxy-authenticate', 'proxy-authorization', 'te', 'trailers', 'upgrade',
+    ]);
+    const clean = {};
+    for (const [k, v] of Object.entries(rawHeaders || {})) {
+      const lk = k.toLowerCase();
+      if (hopByHop.has(lk)) continue;
+      if (isDecoded && (lk === 'content-encoding' || lk === 'content-length')) continue;
+      clean[k] = v;
+    }
+    if (isDecoded && bodyBuf) {
+      clean['content-length'] = String(bodyBuf.length);
+    }
+    return clean;
   }
   await p.route('**/*', async route => {
     const reqUrl = route.request().url();
@@ -524,13 +542,15 @@ function isLoopbackHost(ip) {
           }
           const rfResp = await route.fetch(fetchOpts);
           const st = rfResp.status();
+          const rfBody = (st >= 300 && st < 400) ? Buffer.alloc(0) : await rfResp.body();
           respObj = {
             status: st,
-            headers: rfResp.headers(),
-            body: (st >= 300 && st < 400) ? Buffer.alloc(0) : await rfResp.body(),
+            headers: sanitizeFulfillHeaders(rfResp.headers(), rfBody, true),
+            body: rfBody,
           };
         } else {
           respObj = await pinnedNodeFetch(curUrl, curMethod, curHeaders, curBody, check.pinnedIp, reqTimeoutMs);
+          respObj.headers = sanitizeFulfillHeaders(respObj.headers, respObj.body, false);
         }
         const st = respObj.status;
         if (st >= 300 && st < 400) {
