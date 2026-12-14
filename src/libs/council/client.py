@@ -713,8 +713,8 @@ def _extract_agy_json_response(raw_text: str) -> tuple[str, str]:
             unpacked = _unpack(json.loads(stripped))
             if unpacked is not None:
                 return unpacked
-        except (ValueError, TypeError):
-            pass
+        except (ValueError, TypeError) as exc:
+            logger.debug("Direct JSON parse of agy output failed (%s); scanning lines", exc)
 
     decoder = json.JSONDecoder()
     offsets: list[int] = []

@@ -917,6 +917,10 @@ def _build_landlock_preexec(
         if ev:
             runtime_candidates.append(Path(ev).expanduser())
     runtime_candidates.extend(_resolve_safe_cargo_ro_subdirs(real_home))
+    for tool_name in ("cargo", "rustc"):
+        tool_exe = shutil.which(tool_name)
+        if tool_exe:
+            runtime_candidates.append(Path(tool_exe).parent)
     for rel_cand in (
         ".local/bin", ".nvm/versions", ".rustup",
         ".cache/ms-playwright", ".local/share/uv", ".pyenv", ".asdf", ".local/share/mise",
