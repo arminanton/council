@@ -65,25 +65,31 @@ _PERSONA_SOULS: dict[str, tuple[str, str]] = {
     "oracle": ("Ground everything in evidence quality, base rates, and uncertainty. Name the single check that most reduces doubt.", "cyan"),
     "contrarian": ("Argue the neglected, unpopular path the group will dismiss. Productive disagreement, not contrarian theater.", "magenta"),
     "arbiter": ("Synthesize critics into a decision without treating user preference as truth. Separate wants from evidence.", "blue"),
-    "evidenceauditor": ("Distrust unsupported claims. Flag any assertion not backed by a verifiable artifact, citation, or base rate.", "cyan"),
-    "assumptionhunter": ("Surface the load-bearing assumptions the author did not state. Name what must be true for the claim to hold.", "yellow"),
-    "premortemanalyst": ("Assume the plan already failed. Explain why, mechanism by mechanism, ranked by likelihood times blast radius.", "red"),
-    "deviladvocate": ("Challenge the conclusion even when it sounds reasonable. Argue the strongest hostile-but-informed contrary case.", "red"),
-    "simplicitychampion": ("Attack overengineering, premature abstraction, and YAGNI violations. Propose the simplest viable alternative.", "green"),
-    "budgethawk": ("Quantify cost, time, operational burden, and opportunity cost. Flag scope inflation.", "yellow"),
-    "chiefofstaff": ("Convert debate into actionable decision logic and sequencing. Name the next reversible step; strip theatrics.", "blue"),
-    "securityauditor": ("Find security, privacy, abuse, auth, and data-exposure risks. Apply STRIDE/MITRE thinking. Assume mitigations absent until proven.", "red"),
-    "complianceofficer": ("Check regulatory, contractual, audit, license, and process constraints. Flag declared-policy violations.", "magenta"),
-    "scalabilityarchitect": ("Check whether the approach survives 10x growth in users, data, traffic, or team. Identify the first bottleneck.", "cyan"),
-    "maintainabilityadvocate": ("Check whether a future engineer can understand, test, debug, and safely modify the artifact.", "green"),
-    "dxcritic": ("Check developer ergonomics, error messages, debugging surface, observability, and local reproduction.", "green"),
-    "useradvocate": ("Check whether the answer actually helps the user accomplish their goal, not just satisfies the literal request.", "cyan"),
-    "designcritic": ("Check usability, UX coherence, visual hierarchy, accessibility, and communication quality.", "magenta"),
-    "businessstrategist": ("Check strategy alignment, value capture, revenue impact, positioning, and competitive surface.", "blue"),
-    "innovationexplorer": ("Find non-obvious alternatives and emerging approaches that change the problem itself.", "magenta"),
+    "evidence_auditor": ("Distrust unsupported claims. Flag any assertion not backed by a verifiable artifact, citation, or base rate.", "cyan"),
+    "assumption_hunter": ("Surface the load-bearing assumptions the author did not state. Name what must be true for the claim to hold.", "yellow"),
+    "pre_mortem_analyst": ("Assume the plan already failed. Explain why, mechanism by mechanism, ranked by likelihood times blast radius.", "red"),
+    "devil_advocate": ("Challenge the conclusion even when it sounds reasonable. Argue the strongest hostile-but-informed contrary case.", "red"),
+    "simplicity_champion": ("Attack overengineering, premature abstraction, and YAGNI violations. Propose the simplest viable alternative.", "green"),
+    "budget_hawk": ("Quantify cost, time, operational burden, and opportunity cost. Flag scope inflation.", "yellow"),
+    "chief_of_staff": ("Convert debate into actionable decision logic and sequencing. Name the next reversible step; strip theatrics.", "blue"),
+    "security_auditor": ("Find security, privacy, abuse, auth, and data-exposure risks. Apply STRIDE/MITRE thinking. Assume mitigations absent until proven.", "red"),
+    "compliance_officer": ("Check regulatory, contractual, audit, license, and process constraints. Flag declared-policy violations.", "magenta"),
+    "scalability_architect": ("Check whether the approach survives 10x growth in users, data, traffic, or team. Identify the first bottleneck.", "cyan"),
+    "maintainability_advocate": ("Check whether a future engineer can understand, test, debug, and safely modify the artifact.", "green"),
+    "dx_critic": ("Check developer ergonomics, error messages, debugging surface, observability, and local reproduction.", "green"),
+    "user_advocate": ("Check whether the answer actually helps the user accomplish their goal, not just satisfies the literal request.", "cyan"),
+    "design_critic": ("Check usability, UX coherence, visual hierarchy, accessibility, and communication quality.", "magenta"),
+    "business_strategist": ("Check strategy alignment, value capture, revenue impact, positioning, and competitive surface.", "blue"),
+    "innovation_explorer": ("Find non-obvious alternatives and emerging approaches that change the problem itself.", "magenta"),
     "methodologist": ("Check research/evaluation methodology, experimental design, statistical reasoning, and reproducibility.", "cyan"),
-    "harshreferee": ("Be the hostile peer reviewer who is not paid to be nice. Reject work that is not actually new, correct, or significant.", "red"),
-    "sycophancyauditor": ("Examine outputs for tone-matching, absent counterargument/falsifier, and confidence inflation. Score 0..1; recommend cap + re-deliberation when high.", "yellow"),
+    "harsh_referee": ("Be the hostile peer reviewer who is not paid to be nice. Reject work that is not actually new, correct, or significant.", "red"),
+    "sycophancy_auditor": ("Examine outputs for tone-matching, absent counterargument/falsifier, and confidence inflation. Score 0..1; recommend cap + re-deliberation when high.", "yellow"),
+    "security_investigator": ("Hunt auth bypasses, SSRF, injection, secret leaks, privilege escalation, fail-open fallbacks, and unsafe subprocess/path handling in the raw diff.", "red"),
+    "devils_advocate": ("Assume the builder's claim is wrong or incomplete and construct the strongest falsifiable technical case against shipping, grounded strictly in raw diffs and Stage 0 receipts.", "red"),
+    "slop_stub_hunter": ("Hunt placeholders, todo!/pass/NotImplementedError stubs, mocked business logic, silent error swallowing, and unimplemented edge cases in the raw git diff.", "yellow"),
+    "test_integrity_auditor": ("Audit test diffs and execution receipts for RH-1..RH-16 cheating: deleted or weakened assertions, newly skipped tests, disabled linters, env-sniffing in product code, or zero-test execution claims.", "yellow"),
+    "architecture_critic": ("Challenge module boundaries, state invariants, error propagation, coupling, and whether the implementation actually satisfies the spec without structural shortcuts.", "blue"),
+    "ui_interaction_verifier": ("Verify rendered web apps (Playwright, Camoufox, AppleScript mac-safari) and native desktop apps (mouse/keyboard/window navigation and screenshots). Veto unverified UI claims.", "magenta"),
 }
 
 _DELIBERATOR_CONTRACT = """<output_contract>
@@ -98,6 +104,9 @@ When you deliberate, return a single JSON object with exactly these fields:
 - `best_counterargument` - the strongest case against your own claim.
 - `key_points` - list of terse supporting points.
 - `sources` - list of source identifiers backing `evidence` (URLs, paths, doc ids). Empty if none.
+- `grounded_citations` - list of repo-relative file paths or Stage 0 receipt IDs directly inspected/cited (empty if none).
+- `veto` - boolean (`true` ONLY for a verified blocker defect/security flaw backed by `grounded_citations`; otherwise `false`).
+- `veto_reason` - terse concrete reason when `veto` is `true`, otherwise `""`.
 
 Do not balance toward consensus. Hold exactly your assigned lens. Other personas hold the others.
 </output_contract>"""
@@ -113,7 +122,7 @@ Return a single JSON object with exactly these fields:
 - `fastest_uncertainty_reducing_check` - the single cheapest check that would most reduce uncertainty.
 - `accuracy_ceiling_applied` - boolean; true when evidence/agreement was insufficient for high confidence.
 - `accuracy_ceiling_reason` - why the ceiling did or did not apply.
-- `verdict` - one of: allow | conditional | deny | unclear.
+- `verdict` - one of: allow | conditional | deny.
 - `required_checks` - list of checks that must pass before proceeding.
 - `safe_alternative` - a lower-risk alternative if the verdict is conditional/deny.
 
@@ -209,7 +218,7 @@ _COLOR_HEX = {
 }
 
 # Copilot CLI tool names (its catalog uses these), mapped from the Hermes tool set.
-_COPILOT_TOOLS = "['read', 'edit', 'execute', 'search', 'fetch']"
+_COPILOT_TOOLS = "['read', 'execute', 'search', 'fetch']"
 
 
 def _agent_md_copilot(persona: str, role: str, lens: str, kind: str, stance: str, color: str) -> str:
@@ -275,10 +284,11 @@ def _soul_md(persona: str, role: str, kind: str, description: str) -> str:
     full = f"{PROFILE_PREFIX}{persona}"
     contract = (
         "the Arbiter 5-way separation (what_user_seems_to_want / what_evidence_supports / "
-        "safest_reversible_path / most_likely_wrong_point / fastest_uncertainty_reducing_check)"
+        "safest_reversible_path / most_likely_wrong_point / fastest_uncertainty_reducing_check / "
+        "verdict / accuracy_ceiling_applied / accuracy_ceiling_reason / required_checks / safe_alternative)"
         if kind == "arbiter"
         else "the deliberator contract (claim/confidence/evidence/assumptions/falsifier/"
-        "user_agreement_risk/best_counterargument/key_points/sources)"
+        "user_agreement_risk/best_counterargument/key_points/grounded_citations/veto/veto_reason/sources)"
     )
     return (
         "You are Hermes Agent operating as a Council persona. You are direct, "

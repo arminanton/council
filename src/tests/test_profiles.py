@@ -44,8 +44,8 @@ def test_install_into_copilot_writes_agent_md_format(env, tmp_path):
     agents = list((chome / "agents").glob("*.agent.md"))
     assert len(agents) == res["count"]
     sample = agents[0].read_text(encoding="utf-8")
-    # Copilot frontmatter shape (distinct from the Hermes agent def)
-    assert "tools: ['read', 'edit', 'execute', 'search', 'fetch']" in sample
+    # Copilot frontmatter shape (distinct from the Hermes agent def; read-only tools)
+    assert "tools: ['read', 'execute', 'search', 'fetch']" in sample
     assert "color: #" in sample                 # hex color, not a named color
     assert "metadata:" not in sample            # no metadata.hermes block for copilot
     # de-branded persona identity, in lockstep with the parsing regex

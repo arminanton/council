@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 from typing import Any, Callable
 
@@ -42,6 +43,8 @@ _CANONICAL: tuple[str, ...] = (
     "prepare_blind_envelope", "adjudicate_verdicts",
 )
 _LEGACY_PREFIX = "council_"
+_INPROCESS_STATEFUL_TOOLS = frozenset({"prepare_blind_envelope", "adjudicate_verdicts"})
+logger = logging.getLogger(__name__)
 
 
 def _legacy_enabled() -> bool:
@@ -82,6 +85,7 @@ def _tool_schemas_canonical() -> list[dict[str, Any]]:
                 "blind": bool_prop,
                 "stage0": bool_prop,
                 "workdir": text_prop,
+                "session_id": text_prop,
             },
             ["question"],
         ),
@@ -98,6 +102,7 @@ def _tool_schemas_canonical() -> list[dict[str, Any]]:
                 "stage0": bool_prop,
                 "workdir": text_prop,
                 "record_ledger": bool_prop,
+                "session_id": text_prop,
             },
             ["claim"],
         ),
@@ -112,11 +117,12 @@ def _tool_schemas_canonical() -> list[dict[str, Any]]:
                 "panel": text_prop,
                 "stage0": bool_prop,
                 "workdir": text_prop,
+                "session_id": text_prop,
             },
             ["content"],
         ),
-        _schema("decision", "Compare options and recommend a decision", {"options": {"type": "array", "items": text_prop}, "decision_context": text_prop, "criteria": {"type": "array", "items": text_prop}, "mode": text_prop}, ["options"]),
-        _schema("review_plan", "Review an implementation/execution plan", {"plan": text_prop, "objective": text_prop, "risk_level": text_prop, "mode": text_prop}, ["plan"]),
+        _schema("decision", "Compare options and recommend a decision", {"options": {"type": "array", "items": text_prop}, "decision_context": text_prop, "criteria": {"type": "array", "items": text_prop}, "mode": text_prop, "session_id": text_prop}, ["options"]),
+        _schema("review_plan", "Review an implementation/execution plan", {"plan": text_prop, "objective": text_prop, "risk_level": text_prop, "mode": text_prop, "session_id": text_prop}, ["plan"]),
         _schema(
             "review_diff",
             "Review a code diff with Stage 0 ground truth and blind isolation",
@@ -127,11 +133,15 @@ def _tool_schemas_canonical() -> list[dict[str, Any]]:
                 "risk_level": text_prop,
                 "mode": text_prop,
                 "panel": text_prop,
+                "extra_personas": {"type": "array", "items": text_prop},
+                "arbiter_profile": text_prop,
                 "blind": bool_prop,
                 "stage0": bool_prop,
                 "workdir": text_prop,
                 "allow_synthetic_diff": bool_prop,
                 "record_ledger": bool_prop,
+                "ui_url": text_prop,
+                "session_id": text_prop,
             },
             ["diff"],
         ),
@@ -145,6 +155,8 @@ def _tool_schemas_canonical() -> list[dict[str, Any]]:
                 "verdict_only": bool_prop,
                 "mode": text_prop,
                 "panel": text_prop,
+                "extra_personas": {"type": "array", "items": text_prop},
+                "arbiter_profile": text_prop,
                 "peer_review": bool_prop,
                 "blind": bool_prop,
                 "stage0": bool_prop,
@@ -153,39 +165,69 @@ def _tool_schemas_canonical() -> list[dict[str, Any]]:
                 "files": {"type": "array", "items": text_prop},
                 "allow_synthetic_diff": bool_prop,
                 "record_ledger": bool_prop,
+                "ui_url": text_prop,
+                "session_id": text_prop,
             },
             ["action"],
         ),
-        _schema("preflight", "Structured risky-action preflight", {"action": text_prop, "context": text_prop, "risk_level": text_prop, "checks": {"type": "array", "items": text_prop}}, ["action"]),
+        _schema("preflight", "Structured risky-action preflight", {"action": text_prop, "context": text_prop, "risk_level": text_prop, "checks": {"type": "array", "items": text_prop}, "ui_url": text_prop, "session_id": text_prop, "workdir": text_prop}, ["action"]),
         _schema(
             "prepare_blind_envelope",
             "Run Stage 0 ground truth and emit blind envelopes + persona briefs for parallel subagent reviewers",
             {
                 "repo_path": text_prop,
+                "workdir": text_prop,
                 "spec": text_prop,
-                "panel": text_prop,
+                "action": text_prop,
                 "context": text_prop,
+                "panel": text_prop,
+                "extra_personas": {"type": "array", "items": text_prop},
+                "arbiter_profile": text_prop,
                 "files": {"type": "array", "items": text_prop},
                 "risk_level": text_prop,
                 "blind": bool_prop,
+                "ui_url": text_prop,
+                "session_id": text_prop,
             },
-            ["repo_path", "spec"],
+            [],
         ),
         _schema(
             "adjudicate_verdicts",
             "Validate critic citations, audit sycophancy, enforce True-CEO veto coercion, and record verdict + git_state_hash",
             {
                 "repo_path": text_prop,
+                "workdir": text_prop,
                 "git_state_hash": text_prop,
                 "stage0_report": {"type": "object"},
-                "critic_verdicts": {"type": "array", "items": {"type": "object"}},
+                "critic_verdicts": {"type": "array", "minItems": 1, "items": {"type": "object"}},
                 "arbiter_verdict": {"type": "object"},
+                "critic_session_audits": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["persona", "reliability", "session_ok"],
+                        "properties": {
+                            "persona": text_prop,
+                            "reliability": text_prop,
+                            "flaws": {"type": "array", "items": text_prop},
+                            "session_ok": bool_prop,
+                            "stats": {"type": "object"},
+                        },
+                    },
+                },
                 "spec": text_prop,
+                "action": text_prop,
+                "context": text_prop,
                 "panel": text_prop,
+                "extra_personas": {"type": "array", "items": text_prop},
+                "arbiter_profile": text_prop,
+                "expected_personas": {"type": "array", "items": text_prop},
                 "risk_level": text_prop,
                 "record_ledger": bool_prop,
+                "ui_url": text_prop,
+                "session_id": text_prop,
             },
-            ["repo_path", "git_state_hash", "stage0_report", "critic_verdicts", "arbiter_verdict"],
+            ["git_state_hash", "stage0_report", "critic_verdicts", "arbiter_verdict"],
         ),
     ]
 
@@ -225,12 +267,61 @@ def _call_tool_inprocess(name: str, args: dict[str, Any]) -> dict[str, Any]:
             blind=kw.get("blind", False),
             stage0=kw.get("stage0", False),
             workdir=kw.get("workdir"),
+            session_id=(kw.get("session_id") or "").strip(),
         ),
-        "review_claim": review_claim,
-        "evaluate": evaluate,
-        "decision": decision,
-        "review_plan": review_plan,
-        "review_diff": review_diff,
+        "review_claim": lambda **kw: review_claim(
+            kw.get("claim", ""),
+            context=kw.get("context", ""),
+            evidence_search=kw.get("evidence_search", True),
+            mode=kw.get("mode", "deep"),
+            panel=kw.get("panel"),
+            stage0=kw.get("stage0", True),
+            blind=kw.get("blind", True),
+            workdir=kw.get("workdir"),
+            record_ledger=kw.get("record_ledger", False),
+            session_id=(kw.get("session_id") or "").strip(),
+        ),
+        "evaluate": lambda **kw: evaluate(
+            kw.get("content", ""),
+            question=kw.get("question", ""),
+            criteria=kw.get("criteria"),
+            mode=kw.get("mode", "deep"),
+            panel=kw.get("panel"),
+            stage0=kw.get("stage0", True),
+            workdir=kw.get("workdir"),
+            session_id=(kw.get("session_id") or "").strip(),
+        ),
+        "decision": lambda **kw: decision(
+            kw.get("options", []),
+            decision_context=kw.get("decision_context", ""),
+            criteria=kw.get("criteria"),
+            mode=kw.get("mode", "standard"),
+            session_id=(kw.get("session_id") or "").strip(),
+        ),
+        "review_plan": lambda **kw: review_plan(
+            kw.get("plan", ""),
+            objective=kw.get("objective", ""),
+            risk_level=kw.get("risk_level", "medium"),
+            mode=kw.get("mode", "standard"),
+            session_id=(kw.get("session_id") or "").strip(),
+        ),
+        "review_diff": lambda **kw: review_diff(
+            kw.get("diff", ""),
+            objective=kw.get("objective", ""),
+            files=kw.get("files"),
+            risk_level=kw.get("risk_level", "high"),
+            mode=kw.get("mode", "deep"),
+            panel=kw.get("panel"),
+            extra_personas=kw.get("extra_personas"),
+            arbiter_profile=kw.get("arbiter_profile", "true_ceo"),
+            blind=kw.get("blind", True),
+            stage0=kw.get("stage0", True),
+            workdir=kw.get("workdir"),
+            allow_synthetic_diff=kw.get("allow_synthetic_diff"),
+            record_ledger=kw.get("record_ledger", True),
+            session_id=(kw.get("session_id") or "").strip(),
+            ui_url=(kw.get("ui_url") or "").strip(),
+        ),
         "gate": lambda **kw: gate(
             kw.get("action", ""),
             context=kw.get("context", ""),
@@ -238,6 +329,8 @@ def _call_tool_inprocess(name: str, args: dict[str, Any]) -> dict[str, Any]:
             verdict_only=kw.get("verdict_only", False),
             mode=kw.get("mode"),
             panel=kw.get("panel"),
+            extra_personas=kw.get("extra_personas"),
+            arbiter_profile=kw.get("arbiter_profile", "true_ceo"),
             peer_review=kw.get("peer_review"),
             blind=kw.get("blind", True),
             stage0=kw.get("stage0", True),
@@ -245,36 +338,112 @@ def _call_tool_inprocess(name: str, args: dict[str, Any]) -> dict[str, Any]:
             diff=kw.get("diff", ""),
             files=kw.get("files"),
             allow_synthetic_diff=kw.get("allow_synthetic_diff"),
-            evidence_receipts=kw.get("evidence_receipts"),
             record_ledger=kw.get("record_ledger", True),
+            session_id=(kw.get("session_id") or "").strip(),
+            ui_url=(kw.get("ui_url") or "").strip(),
         ),
-        "preflight": preflight,
+        "preflight": lambda **kw: preflight(
+            kw.get("action", ""),
+            context=kw.get("context", ""),
+            risk_level=kw.get("risk_level", "medium"),
+            checks=kw.get("checks"),
+            workdir=kw.get("workdir"),
+            ui_url=(kw.get("ui_url") or "").strip(),
+            session_id=(kw.get("session_id") or "").strip(),
+        ),
         "prepare_blind_envelope": lambda **kw: prepare_blind_envelope(
-            kw["repo_path"],
-            kw["spec"],
-            panel=kw.get("panel", "ceo_gate"),
+            (kw.get("repo_path") or "").strip(),
+            (kw.get("spec") or "").strip(),
+            action=(kw.get("action") or "").strip(),
+            workdir=(kw.get("workdir") or "").strip(),
+            panel=kw.get("panel", "auto"),
+            extra_personas=kw.get("extra_personas"),
+            arbiter_profile=kw.get("arbiter_profile", "true_ceo"),
             context=kw.get("context", ""),
             files=kw.get("files"),
             risk_level=kw.get("risk_level", "medium"),
             blind=kw.get("blind", True),
-            evidence_receipts=kw.get("evidence_receipts"),
+            session_id=(kw.get("session_id") or "").strip(),
+            ui_url=(kw.get("ui_url") or "").strip(),
         ),
         "adjudicate_verdicts": lambda **kw: adjudicate_verdicts(
-            kw["repo_path"],
-            kw["git_state_hash"],
-            kw["stage0_report"],
-            kw["critic_verdicts"],
-            kw["arbiter_verdict"],
-            spec=kw.get("spec", ""),
-            panel=kw.get("panel", "ceo_gate"),
+            (kw.get("repo_path") or "").strip() or (kw.get("workdir") or "").strip(),
+            kw.get("git_state_hash") or "",
+            kw.get("stage0_report"),
+            kw.get("critic_verdicts"),
+            kw.get("arbiter_verdict"),
+            critic_session_audits=kw.get("critic_session_audits"),
+            workdir=(kw.get("workdir") or "").strip(),
+            spec=(kw.get("spec") or "").strip() or (kw.get("action") or "").strip(),
+            action=(kw.get("action") or "").strip(),
+            context=(kw.get("context") or "").strip(),
+            panel=kw.get("panel", "auto"),
+            extra_personas=kw.get("extra_personas"),
+            arbiter_profile=kw.get("arbiter_profile", "true_ceo"),
+            expected_personas=kw.get("expected_personas"),
             risk_level=kw.get("risk_level", "medium"),
             record_ledger=kw.get("record_ledger", True),
+            session_id=(kw.get("session_id") or "").strip(),
+            ui_url=(kw.get("ui_url") or "").strip(),
         ),
     }
     canonical = _normalize_tool_name(name)
     if canonical not in mapping:
         raise KeyError(f"Unknown Council tool: {name}")
     return mapping[canonical](**args)
+
+
+_WORKDIR_SCOPED_TOOLS = frozenset({
+    "query",
+    "gate",
+    "preflight",
+    "review_diff",
+    "review_claim",
+    "evaluate",
+    "prepare_blind_envelope",
+    "adjudicate_verdicts",
+})
+_UI_URL_SCOPED_TOOLS = frozenset({
+    "gate",
+    "preflight",
+    "review_diff",
+    "prepare_blind_envelope",
+    "adjudicate_verdicts",
+})
+
+
+def apply_caller_env_defaults(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Forward caller-scoped env defaults and resolve relative workdirs against caller cwd."""
+    canonical = _normalize_tool_name(tool)
+    call_args = dict(args or {})
+    if not str(call_args.get("session_id") or "").strip():
+        caller_sid = (os.environ.get("COUNCIL_SESSION_ID", "") or os.environ.get("AGY_CONVERSATION_ID", "")).strip()
+        if not caller_sid:
+            tp = os.environ.get("AGY_TRANSCRIPT_PATH", "").strip()
+            if tp:
+                import re as _re
+                m = _re.search(r"/brain/([0-9a-fA-F-]{8,64})/", tp)
+                if m:
+                    caller_sid = m.group(1)
+        if caller_sid:
+            call_args["session_id"] = caller_sid
+    if canonical in _WORKDIR_SCOPED_TOOLS:
+        if not str(call_args.get("workdir") or "").strip() and not str(call_args.get("repo_path") or "").strip():
+            caller_wd = os.environ.get("COUNCIL_TARGET_WORKDIR", "").strip()
+            if caller_wd:
+                call_args["workdir"] = caller_wd
+        for _wd_key in ("workdir", "repo_path"):
+            raw_wd = str(call_args.get(_wd_key) or "").strip()
+            if raw_wd:
+                exp_wd = os.path.expanduser(raw_wd)
+                if not os.path.isabs(exp_wd):
+                    call_args[_wd_key] = os.path.abspath(exp_wd)
+    if canonical in _UI_URL_SCOPED_TOOLS:
+        if not str(call_args.get("ui_url") or "").strip():
+            caller_ui = os.environ.get("COUNCIL_UI_URL", "").strip()
+            if caller_ui:
+                call_args["ui_url"] = caller_ui
+    return call_args
 
 
 def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -291,16 +460,36 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     (identical job key ⇒ dedup/cache hit).
     """
     name = _normalize_tool_name(name)
+    call_args = apply_caller_env_defaults(name, args)
+    if name in _INPROCESS_STATEFUL_TOOLS:
+        return _call_tool_inprocess(name, call_args)
     if os.environ.get("COUNCIL_IN_DAEMON") != "1":
-        try:
-            from .daemon_client import call_via_daemon
+        from .daemon_client import _PER_INVOCATION_OVERRIDE_ENV, call_via_daemon
 
-            result = call_via_daemon(name, args)
-            if result is not None:
-                return result
-        except Exception:
-            pass  # any delegation failure -> in-process fallback
-    return _call_tool_inprocess(name, args)
+        has_override_env = any(
+            k not in {"COUNCIL_PROVIDER", "COUNCIL_MODEL"} and bool(os.environ.get(k, "").strip())
+            for k in _PER_INVOCATION_OVERRIDE_ENV
+        )
+        env_prov = os.environ.get("COUNCIL_PROVIDER", "").strip()
+        env_model = os.environ.get("COUNCIL_MODEL", "").strip()
+        if not has_override_env and (env_prov or env_model):
+            from . import config as _cfg_mod
+
+            _cfg = _cfg_mod.load_config()
+            if (env_prov and env_prov != str(_cfg.get("provider", "")).strip()) or (
+                env_model and env_model != str(_cfg.get("model", "")).strip()
+            ):
+                has_override_env = True
+        if has_override_env:
+            logger.debug("council: bypassing daemon delegation due to per-invocation env override")
+        else:
+            try:
+                result = call_via_daemon(name, call_args)
+                if result is not None:
+                    return result
+            except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                logger.warning("council: daemon delegation failed (%s), falling back in-process", exc)
+    return _call_tool_inprocess(name, call_args)
 
 
 def run_fastmcp(transport: str = "stdio") -> int:
@@ -310,7 +499,12 @@ def run_fastmcp(transport: str = "stdio") -> int:
         raise SystemExit(f"MCP SDK unavailable. Install mcp or use --list-tools. Detail: {exc}")
     mcp = FastMCP("council")
     if transport in ("streamable-http", "sse"):
-        mcp.settings.host = os.environ.get("COUNCIL_HTTP_HOST", "127.0.0.1")
+        host = os.environ.get("COUNCIL_HTTP_HOST", "127.0.0.1")
+        if host.strip().lower() not in {"127.0.0.1", "localhost", "::1"}:
+            raise SystemExit(
+                f"Refusing to bind unauthenticated FastMCP {transport} server on non-loopback host {host!r}."
+            )
+        mcp.settings.host = host
         try:
             mcp.settings.port = int(os.environ.get("COUNCIL_HTTP_PORT", "8848"))
         except (TypeError, ValueError):
@@ -338,6 +532,7 @@ def _register_tools(mcp) -> None:
         blind: bool = False,
         stage0: bool = False,
         workdir: str | None = None,
+        session_id: str = "",
     ) -> str:
         return json.dumps(call_tool("query", locals()), ensure_ascii=False)
 
@@ -351,6 +546,7 @@ def _register_tools(mcp) -> None:
         blind: bool = True,
         workdir: str | None = None,
         record_ledger: bool = False,
+        session_id: str = "",
     ) -> str:
         return json.dumps(call_tool("review_claim", locals()), ensure_ascii=False)
 
@@ -362,13 +558,14 @@ def _register_tools(mcp) -> None:
         panel: str | None = None,
         stage0: bool = True,
         workdir: str | None = None,
+        session_id: str = "",
     ) -> str:
         return json.dumps(call_tool("evaluate", locals()), ensure_ascii=False)
 
-    def decision(options: list[str], decision_context: str = "", criteria: list[str] | None = None, mode: str = "standard") -> str:
+    def decision(options: list[str], decision_context: str = "", criteria: list[str] | None = None, mode: str = "standard", session_id: str = "") -> str:
         return json.dumps(call_tool("decision", locals()), ensure_ascii=False)
 
-    def review_plan(plan: str, objective: str = "", risk_level: str = "medium", mode: str = "standard") -> str:
+    def review_plan(plan: str, objective: str = "", risk_level: str = "medium", mode: str = "standard", session_id: str = "") -> str:
         return json.dumps(call_tool("review_plan", locals()), ensure_ascii=False)
 
     def review_diff(
@@ -378,11 +575,15 @@ def _register_tools(mcp) -> None:
         risk_level: str = "high",
         mode: str = "deep",
         panel: str | None = None,
+        extra_personas: list[str] | None = None,
+        arbiter_profile: str = "true_ceo",
         blind: bool = True,
         stage0: bool = True,
         workdir: str | None = None,
         allow_synthetic_diff: bool | None = None,
         record_ledger: bool = True,
+        ui_url: str = "",
+        session_id: str = "",
     ) -> str:
         return json.dumps(call_tool("review_diff", locals()), ensure_ascii=False)
 
@@ -393,6 +594,8 @@ def _register_tools(mcp) -> None:
         verdict_only: bool = False,
         mode: str | None = None,
         panel: str | None = None,
+        extra_personas: list[str] | None = None,
+        arbiter_profile: str = "true_ceo",
         peer_review: bool | None = None,
         blind: bool = True,
         stage0: bool = True,
@@ -401,33 +604,50 @@ def _register_tools(mcp) -> None:
         files: list[str] | None = None,
         allow_synthetic_diff: bool | None = None,
         record_ledger: bool = True,
+        ui_url: str = "",
+        session_id: str = "",
     ) -> str:
         return json.dumps(call_tool("gate", locals()), ensure_ascii=False)
 
-    def preflight(action: str, context: str = "", risk_level: str = "medium", checks: list[str] | None = None) -> str:
+    def preflight(action: str, context: str = "", risk_level: str = "medium", checks: list[str] | None = None, ui_url: str = "", session_id: str = "", workdir: str | None = None) -> str:
         return json.dumps(call_tool("preflight", locals()), ensure_ascii=False)
 
     def prepare_blind_envelope_tool(
-        repo_path: str,
-        spec: str,
-        panel: str = "ceo_gate",
+        repo_path: str = "",
+        spec: str = "",
+        action: str = "",
+        workdir: str = "",
+        panel: str = "auto",
+        extra_personas: list[str] | None = None,
+        arbiter_profile: str = "true_ceo",
         context: str = "",
         files: list[str] | None = None,
         risk_level: str = "medium",
         blind: bool = True,
+        ui_url: str = "",
+        session_id: str = "",
     ) -> str:
         return json.dumps(call_tool("prepare_blind_envelope", locals()), ensure_ascii=False)
 
     def adjudicate_verdicts_tool(
-        repo_path: str,
         git_state_hash: str,
         stage0_report: dict[str, Any],
         critic_verdicts: list[dict[str, Any]],
         arbiter_verdict: dict[str, Any],
+        critic_session_audits: list[dict[str, Any]] | None = None,
+        repo_path: str = "",
+        workdir: str = "",
         spec: str = "",
-        panel: str = "ceo_gate",
+        action: str = "",
+        context: str = "",
+        panel: str = "auto",
+        extra_personas: list[str] | None = None,
+        arbiter_profile: str = "true_ceo",
+        expected_personas: list[str] | None = None,
         risk_level: str = "medium",
         record_ledger: bool = True,
+        ui_url: str = "",
+        session_id: str = "",
     ) -> str:
         return json.dumps(call_tool("adjudicate_verdicts", locals()), ensure_ascii=False)
 

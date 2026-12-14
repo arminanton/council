@@ -20,6 +20,8 @@ Security model (SSRF):
 
 from __future__ import annotations
 
+import http.client
+import importlib
 import ipaddress
 import os
 import re
@@ -127,12 +129,16 @@ def _ip_is_public(ip: str) -> bool:
     return True
 
 
-def _validate_url(url: str) -> tuple[str, str]:
-    """Return ``(host, scheme)`` if the URL is safe to fetch; else raise.
+def _resolve_validated_ips(url: str) -> tuple[str, str, list[str]]:
+    """Return ``(host, scheme, sorted_public_ips)`` if the URL is safe to fetch; else raise.
 
     Resolves the host and requires EVERY resolved address to be public.
     """
-    parsed = urllib.parse.urlparse(url)
+    try:
+        parsed = urllib.parse.urlparse(url)
+        port = parsed.port
+    except ValueError as exc:
+        raise BlockedURLError(f"invalid url: {exc}") from exc
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
         raise BlockedURLError(f"scheme not allowed: {scheme or '(none)'}")
@@ -142,15 +148,16 @@ def _validate_url(url: str) -> tuple[str, str]:
     # A bare IP literal: validate directly.
     try:
         ipaddress.ip_address(host)
-        if not _ip_is_public(host):
-            raise BlockedURLError(f"non-public IP: {host}")
-        return host, scheme
     except ValueError:
         pass
+    else:
+        if not _ip_is_public(host):
+            raise BlockedURLError(f"non-public IP: {host}")
+        return host, scheme, [host]
     # Hostname: resolve and require ALL addresses public (block DNS rebinding to
     # a private range tucked behind a public name).
     try:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+        infos = socket.getaddrinfo(host, port or (443 if scheme == "https" else 80), proto=socket.IPPROTO_TCP)
     except socket.gaierror as exc:
         raise BlockedURLError(f"dns resolution failed: {exc}") from exc
     resolved = {info[4][0] for info in infos}
@@ -159,7 +166,58 @@ def _validate_url(url: str) -> tuple[str, str]:
     for ip in resolved:
         if not _ip_is_public(ip):
             raise BlockedURLError(f"resolves to non-public IP: {ip}")
+    return host, scheme, sorted(resolved, key=lambda ip: (ipaddress.ip_address(ip).version, ip))
+
+
+def _validate_url(url: str) -> tuple[str, str]:
+    """Return ``(host, scheme)`` if the URL is safe to fetch; else raise.
+
+    Resolves the host and requires EVERY resolved address to be public.
+    """
+    host, scheme, _ = _resolve_validated_ips(url)
     return host, scheme
+
+
+def _build_pinned_opener(pinned_ip: str, *, ssl_context: Any | None = None) -> urllib.request.OpenerDirector:
+    """Build a urllib opener that connects strictly to ``pinned_ip`` without re-resolving DNS,
+    while preserving the original ``Host`` header and TLS ``server_hostname``."""
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def http_error_302(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any) -> Any:
+            raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+        http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    class _PinnedHTTPConnection(http.client.HTTPConnection):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._create_connection = self._pinned_create_connection
+
+        def _pinned_create_connection(self, address: tuple[str, int], *args: Any, **kwargs: Any) -> socket.socket:
+            return socket.create_connection((pinned_ip, address[1]), *args, **kwargs)
+
+    class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._create_connection = self._pinned_create_connection
+
+        def _pinned_create_connection(self, address: tuple[str, int], *args: Any, **kwargs: Any) -> socket.socket:
+            return socket.create_connection((pinned_ip, address[1]), *args, **kwargs)
+
+    class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+            return self.do_open(_PinnedHTTPConnection, req)
+
+    class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+            return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
+
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirect,
+        _PinnedHTTPHandler,
+        _PinnedHTTPSHandler(context=ssl_context),
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -184,8 +242,24 @@ def _fetch_one(url: str, *, timeout: float, max_bytes: int, max_redirects: int =
     """Fetch a single URL with per-hop SSRF validation. Raises on block/error."""
     current = url
     for _hop in range(max_redirects + 1):
-        _validate_url(current)
-        raw, final_url, status, location = _http_get(current, timeout=timeout, max_bytes=max_bytes)
+        _host, _scheme, ips = _resolve_validated_ips(current)
+        last_exc: Exception | None = None
+        raw = final_url = ""
+        status = 0
+        location: str | None = None
+        for ip in ips:
+            try:
+                raw, final_url, status, location = _http_get(
+                    current, timeout=timeout, max_bytes=max_bytes, pinned_ip=ip
+                )
+                last_exc = None
+                break
+            except urllib.error.HTTPError:
+                raise
+            except (urllib.error.URLError, OSError, TimeoutError) as exc:
+                last_exc = exc
+        if last_exc is not None:
+            raise last_exc
         if status in (301, 302, 303, 307, 308) and location:
             current = urllib.parse.urljoin(current, location)
             continue
@@ -203,28 +277,44 @@ def _fetch_one(url: str, *, timeout: float, max_bytes: int, max_redirects: int =
     raise BlockedURLError("too many redirects")
 
 
-def _http_get(url: str, *, timeout: float, max_bytes: int) -> tuple[str, str, int, str | None]:
-    """Return ``(body, final_url, status, location)``. Prefers httpx; else urllib.
+def _http_get(
+    url: str, *, timeout: float, max_bytes: int, pinned_ip: str | None = None
+) -> tuple[str, str, int, str | None]:
+    """Return ``(body, final_url, status, location)``. Uses pinned urllib when ``pinned_ip`` is given; else prefers httpx.
 
     Redirects are NOT auto-followed (caller re-validates each hop).
     """
-    try:
-        import httpx  # type: ignore
-
-        with httpx.Client(follow_redirects=False, timeout=timeout) as client:
-            resp = client.get(url, headers={"User-Agent": "HermesCouncil/evidence"})
-            body = resp.text[: max_bytes]
-            loc = resp.headers.get("location")
-            return body, str(resp.url), resp.status_code, loc
-    except ImportError:
-        pass
-    req = urllib.request.Request(url, headers={"User-Agent": "HermesCouncil/evidence"})
+    if pinned_ip is None:
+        try:
+            httpx = importlib.import_module("httpx")
+        except ImportError:
+            httpx = None
+        if httpx is not None:
+            with httpx.Client(follow_redirects=False, timeout=timeout, trust_env=False) as client:
+                with client.stream("GET", url, headers={"User-Agent": "TheCouncil/evidence"}) as resp:
+                    buf = bytearray()
+                    for chunk in resp.iter_bytes():
+                        if not chunk:
+                            continue
+                        need = max_bytes - len(buf)
+                        if need <= 0:
+                            break
+                        buf.extend(chunk[:need])
+                        if len(buf) >= max_bytes:
+                            break
+                    enc = resp.encoding or "utf-8"
+                    body = bytes(buf[:max_bytes]).decode(enc, errors="replace")
+                    loc = resp.headers.get("location")
+                    return body, str(resp.url), resp.status_code, loc
+    req = urllib.request.Request(url, headers={"User-Agent": "TheCouncil/evidence"})
 
     class _NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *a, **k):  # noqa: ANN001, ANN002
-            return None
+        def http_error_302(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any) -> Any:
+            raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
 
-    opener = urllib.request.build_opener(_NoRedirect)
+        http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    opener = _build_pinned_opener(pinned_ip) if pinned_ip is not None else urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
     try:
         with opener.open(req, timeout=timeout) as resp:  # nosec - validated above
             data = resp.read(max_bytes)
@@ -467,8 +557,21 @@ def _duckduckgo_search(query: str, *, timeout: float, limit: int = 5) -> list[st
     Each URL is later re-validated by the SSRF guard before fetch.
     """
     endpoint = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(query)
-    _validate_url(endpoint)
-    raw, _final, status, _loc = _http_get(endpoint, timeout=timeout, max_bytes=_max_bytes())
+    _host, _scheme, ips = _resolve_validated_ips(endpoint)
+    raw = ""
+    status = 0
+    last_exc: Exception | None = None
+    for ip in ips:
+        try:
+            raw, _final, status, _loc = _http_get(
+                endpoint, timeout=timeout, max_bytes=_max_bytes(), pinned_ip=ip
+            )
+            last_exc = None
+            break
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            last_exc = exc
+    if last_exc is not None:
+        raise last_exc
     if status >= 400:
         raise BlockedURLError(f"search http {status}")
     out: list[str] = []

@@ -20,6 +20,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
+
 from .git_state import compute_git_state_hash
 
 logger = logging.getLogger(__name__)
@@ -29,10 +34,6 @@ def get_ledger_dir() -> Path:
     override = os.environ.get("COUNCIL_LEDGER_DIR", "").strip()
     if override:
         return Path(override).expanduser().resolve()
-    if os.environ.get("PYTEST_CURRENT_TEST"):
-        import tempfile
-
-        return (Path(tempfile.gettempdir()) / "council-pytest-ledger").resolve()
     return (Path.home() / ".gemini" / "council").resolve()
 
 
@@ -43,6 +44,21 @@ def _project_slug(project_root: str) -> str:
     return f"{slug}-{digest}"
 
 
+def _effective_session_id(session_id: str | None = None) -> str:
+    sid = (
+        (session_id or "").strip()
+        or os.environ.get("COUNCIL_SESSION_ID", "").strip()
+        or os.environ.get("AGY_CONVERSATION_ID", "").strip()
+    )
+    if not sid:
+        tp = os.environ.get("AGY_TRANSCRIPT_PATH", "").strip()
+        if tp:
+            m = re.search(r"/brain/([0-9a-fA-F-]{8,64})/", tp)
+            if m:
+                sid = m.group(1)
+    return sid
+
+
 def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
@@ -50,6 +66,8 @@ def _sha256_text(text: str) -> str:
 def _init_db(db_path: Path) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(str(db_path), timeout=10.0) as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=10000;")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS decisions (
@@ -66,6 +84,7 @@ def _init_db(db_path: Path) -> None:
                 evidence_hash TEXT NOT NULL,
                 diff_hash TEXT NOT NULL,
                 git_state_hash TEXT NOT NULL DEFAULT '',
+                session_id TEXT NOT NULL DEFAULT '',
                 stage0_status TEXT NOT NULL,
                 ceo_override_reason TEXT NOT NULL,
                 rationale TEXT NOT NULL,
@@ -82,6 +101,7 @@ def _init_db(db_path: Path) -> None:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 project_root TEXT NOT NULL,
+                session_id TEXT NOT NULL DEFAULT '',
                 objective TEXT NOT NULL,
                 status TEXT NOT NULL,
                 last_decision_id TEXT NOT NULL,
@@ -93,7 +113,54 @@ def _init_db(db_path: Path) -> None:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(decisions)").fetchall()}
         if "git_state_hash" not in cols:
             conn.execute("ALTER TABLE decisions ADD COLUMN git_state_hash TEXT NOT NULL DEFAULT ''")
+        if "session_id" not in cols:
+            conn.execute("ALTER TABLE decisions ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
+        goal_cols = {row[1] for row in conn.execute("PRAGMA table_info(goals)").fetchall()}
+        if "session_id" not in goal_cols:
+            conn.execute("ALTER TABLE goals ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
         conn.commit()
+
+
+def _append_goal_ledger_row(
+    *,
+    ledger_path: Path,
+    proj: str,
+    ts_iso: str,
+    decision_id: str,
+    tool: str,
+    verdict: str,
+    confidence: float,
+    stage0_status: str,
+    evidence_hash: str,
+    adr_name: str,
+) -> None:
+    row = (
+        f"| `{ts_iso}` | `{decision_id}` | `{tool}` | `{verdict}` | `{confidence:.2f}` "
+        f"| `{stage0_status}` | `{evidence_hash[:12]}` | [{adr_name}](../adr/{adr_name}) |\n"
+    )
+    with ledger_path.open("a+", encoding="utf-8") as fh:
+        if _fcntl is not None:
+            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+        try:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                header = "\n".join([
+                    f"# The Council Goal Ledger — `{proj}`",
+                    "",
+                    "| Timestamp | Decision ID | Tool | Verdict | Confidence | Stage 0 | Evidence Hash | ADR |",
+                    "|---|---|---|---|---|---|---|---|",
+                    "",
+                ])
+                fh.write(header)
+            fh.write(row)
+            fh.flush()
+        finally:
+            if _fcntl is not None:
+                _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+
+
+def _md_cell(val: Any) -> str:
+    return re.sub(r"\s+", " ", str(val if val is not None else "").replace("|", "\\|")).strip()
 
 
 def record_decision(
@@ -106,9 +173,10 @@ def record_decision(
     real_diff: str = "",
     stage0_payload: dict[str, Any] | None = None,
     git_state_hash: str = "",
+    session_id: str = "",
     ledger_dir: Path | None = None,
 ) -> dict[str, str]:
-    """Persist a council decision to SQLite, ADR markdown, and Goal Ledger markdown."""
+    """Persist a council decision to SQLite, lossless JSON+Markdown ADR dossiers, and Goal Ledger."""
     base_dir = ledger_dir or get_ledger_dir()
     adr_dir = base_dir / "adr"
     goal_dir = base_dir / "ledger"
@@ -167,35 +235,215 @@ def record_decision(
     }
     evidence_hash = _sha256_text(json.dumps(evidence_obj, sort_keys=True, default=str))
     diff_hash = _sha256_text(real_diff or "")
-    stage0_status = str(stage0.get("status") or ("skipped" if not stage0 else "checked"))
+    if stage0.get("status"):
+        stage0_status = str(stage0.get("status")).strip().lower()
+    elif not stage0:
+        stage0_status = "skipped"
+    elif stage0.get("stage0_all_passed") is False or bool(stage0.get("stage0_blockers") or stage0.get("hard_blockers")):
+        stage0_status = "failed"
+    else:
+        stage0_status = "checked"
 
-    proj = project_root or os.getcwd()
+    proj = project_root or ("" if os.environ.get("COUNCIL_IN_DAEMON") == "1" else os.getcwd())
     resolved_git_hash = (git_state_hash or "").strip() or compute_git_state_hash(proj)
+    meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
+    eff_sid = _effective_session_id(session_id or str(meta.get("session_id") or "").strip())
     slug = _project_slug(proj)
     adr_path = adr_dir / f"ADR-{ts_slug}-{decision_id}.md"
+    dossier_json_path = adr_dir / f"ADR-{ts_slug}-{decision_id}.json"
     ledger_path = goal_dir / f"{slug}.md"
 
-    # Build ADR markdown
+    # Full lossless JSON dossier (ADR-*.json + SHA-256) + bounded SQLite summary when >50KB
+    full_payload_json = json.dumps(result, ensure_ascii=False, default=str)
+    dossier_sha256 = _sha256_text(full_payload_json)
+    payload_json = full_payload_json
+    if len(payload_json) > 50000:
+        stage0_raw = result.get("stage0") if isinstance(result.get("stage0"), dict) else {}
+        stage0_slim = {k: v for k, v in stage0_raw.items() if k != "real_diff"}
+        delibs_raw = result.get("deliberations") if isinstance(result.get("deliberations"), list) else []
+        delibs_summary = [
+            {
+                "persona": d.get("persona", ""),
+                "verdict": d.get("verdict", ""),
+                "confidence": d.get("confidence", 0.0),
+                "veto": bool(d.get("veto", False)),
+                "has_grounded_citations": bool(d.get("grounded_citations")),
+                "parse_ok": bool(d.get("parse_ok", False)),
+            }
+            for d in delibs_raw
+            if isinstance(d, dict)
+        ]
+        compact_payload = {
+            "truncated": True,
+            "dossier_json_path": str(dossier_json_path),
+            "dossier_sha256": dossier_sha256,
+            "verdict": verdict,
+            "confidence": confidence,
+            "meta": meta,
+            "arbiter": {
+                "verdict": str((result.get("arbiter") or {}).get("verdict") or verdict),
+                "required_checks": list(((result.get("arbiter") or {}).get("required_checks") or []))[:20],
+            },
+            "has_grounded_veto": any(bool(d.get("veto")) and bool(d.get("grounded_citations")) for d in delibs_raw if isinstance(d, dict)),
+            "stage0": stage0_slim,
+            "deliberations_summary": delibs_summary,
+        }
+        payload_json = json.dumps(compact_payload, ensure_ascii=False, default=str)
+        if len(payload_json) > 50000:
+            compact_payload["stage0"] = {
+                "stage0_all_passed": stage0_slim.get("stage0_all_passed", False),
+                "stage0_blockers": list(stage0_slim.get("stage0_blockers") or [])[:20],
+                "receipt_quality": stage0_slim.get("receipt_quality", 0.0),
+                "git_state_hash": stage0_slim.get("git_state_hash", ""),
+            }
+            if isinstance(compact_payload.get("meta"), dict):
+                compact_meta = {
+                    k: meta.get(k)
+                    for k in (
+                        "brand",
+                        "tool",
+                        "panel",
+                        "mode",
+                        "git_state_hash",
+                        "session_id",
+                        "arbiter_profile",
+                        "ceo_override_reason",
+                    )
+                    if k in meta
+                }
+                if isinstance(meta.get("critic_session_audits"), list):
+                    compact_audits = []
+                    for entry in meta["critic_session_audits"][:30]:
+                        if isinstance(entry, dict):
+                            flaws = entry.get("flaws")
+                            if isinstance(flaws, list):
+                                flaws = [str(f)[:240] for f in flaws[:5]]
+                            elif isinstance(flaws, str):
+                                flaws = flaws[:240]
+                            compact_audits.append(
+                                {
+                                    "persona": entry.get("persona", ""),
+                                    "reliability": entry.get("reliability", ""),
+                                    "flaws": flaws,
+                                }
+                            )
+                    compact_meta["critic_session_audits"] = compact_audits
+                compact_payload["meta"] = compact_meta
+            payload_json = json.dumps(compact_payload, ensure_ascii=False, default=str)
+
+    # Build ADR markdown with full structured tables
     veto_lines = []
+    critic_rows: list[str] = []
     for d in (result.get("deliberations") or []):
-        if isinstance(d, dict) and d.get("veto"):
+        if not isinstance(d, dict):
+            continue
+        p_name = _md_cell(d.get("persona") or d.get("role") or "critic")
+        is_veto = bool(d.get("veto"))
+        c_conf = d.get("confidence", 0.0)
+        try:
+            conf_str = f"{float(c_conf):.2f}"
+        except (TypeError, ValueError):
+            conf_str = _md_cell(c_conf)
+        cites = ", ".join(str(c) for c in (d.get("grounded_citations") or [])) or "none"
+        findings_raw = d.get("findings") if isinstance(d.get("findings"), list) else []
+        findings_txt = ""
+        if findings_raw:
+            findings_txt = " | Findings: " + "; ".join(
+                f"[{f.get('id', '?')}:{f.get('severity', '?')}] {f.get('file', '')}:{f.get('line', '')} {f.get('claim', '')}".strip()
+                for f in findings_raw
+                if isinstance(f, dict)
+            )
+        claim_cell = _md_cell(f"{d.get('claim', '')}{findings_txt}")
+        critic_rows.append(
+            f"| `{p_name}` | `{'YES' if is_veto else 'no'}` | `{conf_str}` | `{_md_cell(cites)}` | {claim_cell} |"
+        )
+        if is_veto:
             cites = ", ".join(str(c) for c in (d.get("grounded_citations") or []))
             veto_lines.append(
                 f"- **{d.get('persona', 'critic')}**: {d.get('veto_reason', '')} (citations: {cites or 'none'})"
             )
-    blockers = stage0.get("hard_blockers") or []
+    blockers = stage0.get("stage0_blockers") or stage0.get("hard_blockers") or []
     blocker_lines = [f"- {b}" for b in blockers] if blockers else ["- None"]
 
+    # Note: meta is already resolved above before adr_md construction.
+    arbiter_profile = str(meta.get("arbiter_profile") or "true_ceo")
+    invoked_personas = meta.get("personas")
+    if not isinstance(invoked_personas, list) or not invoked_personas:
+        invoked_personas = [
+            str(d.get("persona") or "")
+            for d in (result.get("deliberations") or [])
+            if isinstance(d, dict) and str(d.get("persona") or "").strip()
+        ]
+    routing_reasons = meta.get("routing_reasons")
+    routing_str = (
+        "; ".join(str(r) for r in routing_reasons if str(r).strip())
+        if isinstance(routing_reasons, list)
+        else ""
+    )
+
+    audit_lines: list[str] = []
+    forensic_rows: list[str] = []
+    if isinstance(meta.get("critic_session_audits"), list):
+        for entry in meta["critic_session_audits"]:
+            if isinstance(entry, dict):
+                p = _md_cell(entry.get("persona") or entry.get("role") or "critic")
+                rel = _md_cell(entry.get("reliability") or entry.get("verdict") or "reviewed")
+                fstatus = _md_cell(entry.get("status") or entry.get("forensic_status") or ("CLEAN" if entry.get("session_ok") else "FLAGGED"))
+                sess_ok = str(bool(entry.get("session_ok"))).lower()
+                flaws_raw = entry.get("flaws") or entry.get("findings") or entry.get("notes") or ""
+                if isinstance(flaws_raw, list):
+                    flaws = "; ".join(_md_cell(x) for x in flaws_raw)
+                else:
+                    flaws = _md_cell(flaws_raw)
+                audit_lines.append(f"- **`{p}`** (`{rel}` / `{fstatus}`): {flaws or 'no flaws noted'}")
+                forensic_rows.append(
+                    f"| `{p}` | `{rel}` | `{fstatus}` | `{sess_ok}` | {flaws or 'none'} |"
+                )
+
+    disposition_lines: list[str] = []
+    for disp in (arb.get("finding_dispositions") or []):
+        if isinstance(disp, dict):
+            disposition_lines.append(
+                f"- **{disp.get('id', '?')}** (`{disp.get('persona', '?')}`): `{disp.get('disposition', '?')}` — {disp.get('evidence', '')}"
+            )
+    dropped_lines: list[str] = []
+    for db in (arb.get("dropped_bugs") or []):
+        if isinstance(db, dict):
+            dropped_lines.append(f"- {db.get('id', db.get('bug', '?'))}: {db.get('reason', db.get('evidence', ''))}")
+        else:
+            dropped_lines.append(f"- {db}")
+
+    req_checks = [str(c) for c in (arb.get("required_checks") or []) if str(c).strip()]
+    fix_plan_val = arb.get("fix_plan") or arb.get("re_plan") or []
+    if isinstance(fix_plan_val, list):
+        fix_plan_str = "; ".join(str(x) for x in fix_plan_val if str(x).strip())
+    else:
+        fix_plan_str = str(fix_plan_val or "").strip()
+
     adr_md = "\n".join([
-        f"# ADR-{ts_slug}-{decision_id}: {verdict.upper()} ({tool})",
+        f"# The Council ADR-{ts_slug}-{decision_id}: {verdict.upper()} ({tool})",
         "",
         f"- **Timestamp:** `{ts_iso}`",
         f"- **Project Root:** `{proj}`",
+        *(
+            [f"- **Session ID:** `{eff_sid}`"]
+            if eff_sid
+            else []
+        ),
         f"- **Tool:** `{tool}` | **Mode:** `{mode}` | **Panel:** `{panel or 'default'}` | **Risk:** `{risk_level}`",
+        f"- **Arbiter Profile:** `{arbiter_profile}`",
+        f"- **Invoked Personas:** `{', '.join(str(p) for p in invoked_personas) or 'none'}`",
+        *(
+            [f"- **Routing Rationale:** {routing_str}"]
+            if routing_str
+            else []
+        ),
         f"- **Verdict:** `{verdict}` | **Confidence:** `{confidence:.2f}`",
         f"- **Evidence Hash:** `{evidence_hash}`",
         f"- **Diff Hash:** `{diff_hash}`",
         f"- **Git State Hash:** `{resolved_git_hash or 'none'}`",
+        f"- **Dossier JSON:** `{dossier_json_path}`",
+        f"- **Dossier SHA-256:** `{dossier_sha256}`",
         f"- **Stage 0 Status:** `{stage0_status}`",
         *(
             [f"- **CEO Override Reason:** {ceo_override_reason}"]
@@ -211,7 +459,31 @@ def record_decision(
         "",
         rationale.strip() or "(no rationale recorded)",
         "",
-        "## Stage 0 Hard Blockers",
+        "## Critics Verdict & Findings Table",
+        "",
+        "| Persona | Veto | Confidence | Citations | Claim / Findings |",
+        "|---|---|---|---|---|",
+        *(critic_rows if critic_rows else ["| `(none)` | `no` | `0.00` | `none` | (no critic rows recorded) |"]),
+        "",
+        "## Forensics & Dropped-Bugs Audit Table",
+        "",
+        "| Persona | Reliability | Forensic Status | Session OK | Flaws |",
+        "|---|---|---|---|---|",
+        *(forensic_rows if forensic_rows else ["| `(none)` | `n/a` | `n/a` | `n/a` | none |"]),
+        "",
+        *(["### Finding Dispositions", "", *disposition_lines, ""] if disposition_lines else []),
+        *(["### Dropped Bugs", "", *dropped_lines, ""] if dropped_lines else []),
+        "## Arbiter Synthesis & Fix Plan",
+        "",
+        f"- **Verdict:** `{verdict}` | **Confidence:** `{confidence:.2f}`",
+        f"- **Most Likely Wrong Point:** {arb.get('most_likely_wrong_point') or '(none)'}",
+        f"- **Safest Reversible Path:** {arb.get('safest_reversible_path') or '(none)'}",
+        f"- **Required Checks:** {', '.join(req_checks) if req_checks else 'None'}",
+        f"- **Fix Plan / Re-plan:** {fix_plan_str or 'None'}",
+        "",
+        "## Stage 0 Ground Truth",
+        "",
+        "### Stage 0 Hard Blockers",
         "",
         *blocker_lines,
         "",
@@ -219,88 +491,139 @@ def record_decision(
         "",
         *(veto_lines if veto_lines else ["- None"]),
         "",
+        "## Critic Session Forensic Audits",
+        "",
+        *(audit_lines if audit_lines else ["- None"]),
+        "",
     ])
-    adr_path.write_text(adr_md, encoding="utf-8")
 
-    # Update project Goal Ledger markdown
-    if not ledger_path.exists():
-        header = "\n".join([
-            f"# Council Goal Ledger — `{proj}`",
-            "",
-            "| Timestamp | Decision ID | Tool | Verdict | Confidence | Stage 0 | Evidence Hash | ADR |",
-            "|---|---|---|---|---|---|---|---|",
-            "",
-        ])
-        ledger_path.write_text(header, encoding="utf-8")
-
-    row = (
-        f"| `{ts_iso}` | `{decision_id}` | `{tool}` | `{verdict}` | `{confidence:.2f}` "
-        f"| `{stage0_status}` | `{evidence_hash[:12]}` | [{adr_path.name}](../adr/{adr_path.name}) |\n"
-    )
-    with ledger_path.open("a", encoding="utf-8") as fh:
-        fh.write(row)
-
-    goal_id = _sha256_text(f"{proj}::{objective.strip()[:400]}")[:16]
+    goal_key = f"{proj}::{eff_sid}::{objective.strip()[:400]}" if eff_sid else f"{proj}::{objective.strip()[:400]}"
+    goal_id = _sha256_text(goal_key)[:16]
     goal_status = "approved" if verdict == "allow" else ("blocked" if verdict == "deny" else "pending_revision")
-    payload_json = json.dumps(result, ensure_ascii=False, default=str)[:50000]
 
-    with sqlite3.connect(str(db_path), timeout=10.0) as conn:
-        conn.execute(
-            """
-            INSERT INTO decisions (
-                id, created_at, tool, project_root, objective, verdict, confidence,
-                risk_level, mode, panel, evidence_hash, diff_hash, git_state_hash, stage0_status,
-                ceo_override_reason, rationale, adr_path, ledger_path, payload_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                decision_id,
-                ts_iso,
-                tool,
-                proj,
-                objective[:2000],
-                verdict,
-                confidence,
-                risk_level,
-                mode,
-                panel,
-                evidence_hash,
-                diff_hash,
-                resolved_git_hash,
-                stage0_status,
-                ceo_override_reason,
-                rationale[:4000],
-                str(adr_path),
-                str(ledger_path),
-                payload_json,
-            ),
-        )
-        conn.execute(
-            """
-            INSERT INTO goals (
-                goal_id, created_at, updated_at, project_root, objective, status,
-                last_decision_id, last_verdict, evidence_hash
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(goal_id) DO UPDATE SET
-                updated_at=excluded.updated_at,
-                status=excluded.status,
-                last_decision_id=excluded.last_decision_id,
-                last_verdict=excluded.last_verdict,
-                evidence_hash=excluded.evidence_hash
-            """,
-            (
-                goal_id,
-                ts_iso,
-                ts_iso,
-                proj,
-                objective[:2000],
-                goal_status,
-                decision_id,
-                verdict,
-                evidence_hash,
-            ),
-        )
-        conn.commit()
+    import tempfile
+
+    fd, tmp_adr = tempfile.mkstemp(prefix=f".{adr_path.name}.", suffix=".tmp", dir=str(adr_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as afh:
+            afh.write(adr_md)
+            afh.flush()
+            os.fsync(afh.fileno())
+        os.replace(tmp_adr, adr_path)
+    except Exception:
+        try:
+            os.unlink(tmp_adr)
+        except OSError as cleanup_exc:
+            logger.debug("Failed to unlink temporary ADR %s: %s", tmp_adr, cleanup_exc)
+        raise
+
+    jfd, tmp_json = tempfile.mkstemp(prefix=f".{dossier_json_path.name}.", suffix=".tmp", dir=str(adr_dir))
+    try:
+        with os.fdopen(jfd, "w", encoding="utf-8") as jfh:
+            jfh.write(full_payload_json)
+            jfh.flush()
+            os.fsync(jfh.fileno())
+        os.replace(tmp_json, dossier_json_path)
+    except Exception:
+        try:
+            os.unlink(tmp_json)
+        except OSError as cleanup_exc:
+            logger.debug("Failed to unlink temporary dossier JSON %s: %s", tmp_json, cleanup_exc)
+        try:
+            adr_path.unlink(missing_ok=True)
+        except OSError as rollback_exc:
+            logger.debug("Failed to roll back ADR %s: %s", adr_path, rollback_exc)
+        raise
+
+    committed = False
+    try:
+        with sqlite3.connect(str(db_path), timeout=10.0) as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=10000;")
+            conn.execute(
+                """
+                INSERT INTO decisions (
+                    id, created_at, tool, project_root, objective, verdict, confidence,
+                    risk_level, mode, panel, evidence_hash, diff_hash, git_state_hash, session_id, stage0_status,
+                    ceo_override_reason, rationale, adr_path, ledger_path, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    decision_id,
+                    ts_iso,
+                    tool,
+                    proj,
+                    objective[:2000],
+                    verdict,
+                    confidence,
+                    risk_level,
+                    mode,
+                    panel,
+                    evidence_hash,
+                    diff_hash,
+                    resolved_git_hash,
+                    eff_sid,
+                    stage0_status,
+                    ceo_override_reason,
+                    rationale[:4000],
+                    str(adr_path),
+                    str(ledger_path),
+                    payload_json,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO goals (
+                    goal_id, created_at, updated_at, project_root, session_id, objective, status,
+                    last_decision_id, last_verdict, evidence_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(goal_id) DO UPDATE SET
+                    updated_at=excluded.updated_at,
+                    status=excluded.status,
+                    last_decision_id=excluded.last_decision_id,
+                    last_verdict=excluded.last_verdict,
+                    evidence_hash=excluded.evidence_hash
+                """,
+                (
+                    goal_id,
+                    ts_iso,
+                    ts_iso,
+                    proj,
+                    eff_sid,
+                    objective[:2000],
+                    goal_status,
+                    decision_id,
+                    verdict,
+                    evidence_hash,
+                ),
+            )
+            conn.commit()
+            committed = True
+            # Update project Goal Ledger markdown while SQLite already committed;
+            # a secondary markdown append error must never fail record_decision.
+            try:
+                _append_goal_ledger_row(
+                    ledger_path=ledger_path,
+                    proj=proj,
+                    ts_iso=ts_iso,
+                    decision_id=decision_id,
+                    tool=tool,
+                    verdict=verdict,
+                    confidence=confidence,
+                    stage0_status=stage0_status,
+                    evidence_hash=evidence_hash,
+                    adr_name=adr_path.name,
+                )
+            except OSError as ledger_exc:
+                logger.warning("ledger: markdown goal ledger append failed (%s); SQLite decision %s remains committed", ledger_exc, decision_id)
+    except Exception:
+        if not committed:
+            try:
+                adr_path.unlink(missing_ok=True)
+                dossier_json_path.unlink(missing_ok=True)
+            except OSError as cleanup_exc:
+                logger.debug("Failed to roll back ADR %s: %s", adr_path, cleanup_exc)
+        raise
 
     return {
         "decision_id": decision_id,
@@ -308,7 +631,10 @@ def record_decision(
         "evidence_hash": evidence_hash,
         "diff_hash": diff_hash,
         "git_state_hash": resolved_git_hash,
+        "session_id": eff_sid,
         "adr_path": str(adr_path),
+        "dossier_json_path": str(dossier_json_path),
+        "dossier_sha256": dossier_sha256,
         "ledger_path": str(ledger_path),
         "db_path": str(db_path),
     }
@@ -318,6 +644,7 @@ def query_ledger(
     *,
     project_root: str | None = None,
     git_state_hash: str | None = None,
+    session_id: str | None = None,
     limit: int = 20,
     ledger_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
@@ -329,8 +656,8 @@ def query_ledger(
     _init_db(db_path)
     sql = (
         "SELECT id, created_at, tool, project_root, objective, verdict, confidence, "
-        "risk_level, mode, panel, evidence_hash, diff_hash, git_state_hash, stage0_status, "
-        "ceo_override_reason, rationale, adr_path, ledger_path FROM decisions"
+        "risk_level, mode, panel, evidence_hash, diff_hash, git_state_hash, session_id, stage0_status, "
+        "ceo_override_reason, rationale, adr_path, ledger_path, payload_json FROM decisions"
     )
     clauses: list[str] = []
     params: list[Any] = []
@@ -340,9 +667,12 @@ def query_ledger(
     if git_state_hash:
         clauses.append("git_state_hash = ?")
         params.append(git_state_hash)
+    if session_id is not None:
+        clauses.append("session_id = ?")
+        params.append(session_id)
     if clauses:
         sql += " WHERE " + " AND ".join(clauses)
-    sql += " ORDER BY created_at DESC LIMIT ?"
+    sql += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
     params.append(max(1, int(limit)))
     with sqlite3.connect(str(db_path), timeout=10.0) as conn:
         conn.row_factory = sqlite3.Row
@@ -350,24 +680,139 @@ def query_ledger(
     return [dict(r) for r in rows]
 
 
+def _conditional_has_unresolved_conditions(row: dict[str, Any]) -> bool:
+    """Return True if a conditional verdict row carries unresolved checks, overrides, or grounded vetoes."""
+    if str(row.get("ceo_override_reason") or "").strip():
+        return True
+    raw_payload = row.get("payload_json")
+    if not raw_payload:
+        return True
+    try:
+        payload = json.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
+    except (TypeError, ValueError) as exc:
+        logger.debug("ledger: invalid payload_json while inspecting conditional row: %s", exc)
+        return True
+    if not isinstance(payload, dict):
+        return True
+    arbiter = payload.get("arbiter")
+    if isinstance(arbiter, dict) and arbiter.get("required_checks"):
+        return True
+    if bool(payload.get("has_grounded_veto")):
+        return True
+    delibs = payload.get("deliberations") or []
+    if isinstance(delibs, list):
+        for d in delibs:
+            if isinstance(d, dict) and bool(d.get("veto")) and bool(d.get("grounded_citations")):
+                return True
+    delibs_summary = payload.get("deliberations_summary") or []
+    if isinstance(delibs_summary, list):
+        for d in delibs_summary:
+            if isinstance(d, dict) and bool(d.get("veto")) and bool(d.get("has_grounded_citations")):
+                return True
+    if bool(payload.get("truncated")) and "has_grounded_veto" not in payload:
+        return True
+    return False
+
+
 def has_fresh_verdict(
     git_state_hash: str,
     *,
     project_root: str | None = None,
+    session_id: str | None = None,
     ledger_dir: Path | None = None,
+    allowed_panels: tuple[str, ...] | None = ("ceo_gate", "ship_gate", "ship_gate_audited", "auto"),
+    require_stage0_pass: bool = False,
+    max_age_seconds: int | None = None,
 ) -> dict[str, Any] | None:
-    """Return the latest decision matching ``git_state_hash`` iff it is allow/conditional."""
+    """Return the latest decision matching ``git_state_hash`` iff it is allow/conditional
+    and satisfies optional panel and Stage 0 pass constraints.
+    """
     if not git_state_hash:
         return None
+    eff_sid = session_id.strip() if session_id is not None else _effective_session_id()
     rows = query_ledger(
         project_root=project_root,
         git_state_hash=git_state_hash,
-        limit=1,
+        session_id=eff_sid,
+        limit=200,
         ledger_dir=ledger_dir,
     )
     if not rows:
         return None
-    latest = rows[0]
-    if str(latest.get("verdict") or "").strip().lower() in ("allow", "conditional"):
-        return latest
-    return None
+    gate_panels = {"ceo_gate", "ship_gate", "ship_gate_audited", "auto"}
+    if allowed_panels is not None:
+        matched: dict[str, Any] | None = None
+        matched_idx = -1
+        for idx, row in enumerate(rows):
+            panel = str(row.get("panel") or "").strip()
+            v_row = str(row.get("verdict") or "").strip().lower()
+            s0_row = str(row.get("stage0_status") or "").strip().lower()
+            override_row = str(row.get("ceo_override_reason") or "").strip()
+            if panel in gate_panels:
+                if v_row == "deny":
+                    return None
+                if require_stage0_pass and (
+                    s0_row not in ("checked", "passed", "ok", "allow")
+                    or (v_row == "conditional" and _conditional_has_unresolved_conditions(row))
+                ):
+                    return None
+            if panel in allowed_panels:
+                matched = row
+                matched_idx = idx
+                break
+        if matched is None:
+            return None
+        if str(matched.get("panel") or "").strip() not in gate_panels:
+            for older in rows[matched_idx + 1:]:
+                opanel = str(older.get("panel") or "").strip()
+                if opanel not in gate_panels:
+                    continue
+                ov = str(older.get("verdict") or "").strip().lower()
+                os0 = str(older.get("stage0_status") or "").strip().lower()
+                if ov == "deny":
+                    return None
+                if require_stage0_pass and (
+                    os0 not in ("checked", "passed", "ok", "allow")
+                    or (ov == "conditional" and _conditional_has_unresolved_conditions(older))
+                ):
+                    return None
+                break
+        latest = matched
+    else:
+        latest = rows[0]
+    verdict = str(latest.get("verdict") or "").strip().lower()
+    if verdict not in ("allow", "conditional"):
+        return None
+    if require_stage0_pass:
+        s0 = str(latest.get("stage0_status") or "").strip().lower()
+        if s0 not in ("checked", "passed", "ok", "allow"):
+            return None
+        if verdict == "conditional":
+            override_reason = str(latest.get("ceo_override_reason") or "").strip()
+            if override_reason:
+                return None
+            if require_stage0_pass and _conditional_has_unresolved_conditions(latest):
+                return None
+    eff_ttl: int | None
+    if max_age_seconds is not None:
+        eff_ttl = int(max_age_seconds)
+    elif require_stage0_pass:
+        try:
+            eff_ttl = int(os.environ.get("COUNCIL_VERDICT_TTL_SECONDS", "86400"))
+        except (TypeError, ValueError):
+            eff_ttl = 86400
+    else:
+        eff_ttl = None
+    if eff_ttl is not None and eff_ttl > 0:
+        created_raw = str(latest.get("created_at") or "").strip()
+        if not created_raw:
+            return None
+        try:
+            created_dt = datetime.fromisoformat(created_raw)
+            if created_dt.tzinfo is None:
+                created_dt = created_dt.replace(tzinfo=timezone.utc)
+            if (datetime.now(timezone.utc) - created_dt).total_seconds() > eff_ttl:
+                return None
+        except ValueError:
+            return None
+    return latest

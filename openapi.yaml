@@ -9,8 +9,14 @@ info:
 
     Run the server with `council-server --api`
     (host/port via `COUNCIL_HTTP_HOST` / `COUNCIL_HTTP_PORT`). Set
-    `COUNCIL_API_TOKEN` to require a bearer token on protected routes. Bind
-    loopback and front with a TLS-terminating reverse proxy for remote exposure.
+    `COUNCIL_API_TOKEN` to require a bearer token on protected routes,
+    `COUNCIL_API_ALLOWED_WORKDIR` to confine `workdir` to approved roots (when set,
+    REST endpoints fail closed if `workdir` is omitted and reject `repo_path`), and
+    `COUNCIL_API_ALLOW_LOOPBACK_UI_URL=1` only if loopback/private `ui_url` targets
+    are explicitly permitted with auth. Bind loopback and front with a TLS-terminating
+    reverse proxy for remote exposure.
+    Subagent-only MCP tools `prepare_blind_envelope` and `adjudicate_verdicts` are
+    exposed over stdio/FastMCP (`api.py` returns 404 for them on REST).
   license:
     name: MIT
     identifier: MIT
@@ -56,6 +62,7 @@ paths:
                   ping: { type: object, nullable: true }
                   status: { type: object, nullable: true }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { description: Forbidden origin or host }
   /v1/runs:
     get:
       summary: Currently active/cached runs in the daemon
@@ -71,13 +78,41 @@ paths:
                     type: array
                     items: { type: object }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { description: Forbidden origin or host }
+  /openapi.yaml:
+    get:
+      summary: OpenAPI 3.1 YAML specification
+      responses:
+        "200":
+          description: YAML specification
+          content:
+            application/yaml:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { description: Forbidden origin or host }
+        "404": { description: OpenAPI specification not found }
+  /openapi.json:
+    get:
+      summary: OpenAPI 3.1 JSON specification
+      responses:
+        "200":
+          description: JSON specification
+          content:
+            application/json:
+              schema: { type: object }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { description: Forbidden origin or host }
+        "404": { description: OpenAPI specification not found }
+        "501": { description: PyYAML is required to render JSON OpenAPI spec }
   /v1/council/{tool}:
     post:
       summary: Run a council tool
       description: |
         `tool` is one of `query`, `gate`, `preflight`, `review_plan`,
-        `review_diff`, `review_claim`, `decision`, `evaluate`. Legacy
-        `council_*` names are also accepted. The request body is the tool's
+        `review_diff`, `review_claim`, `decision`, `evaluate` (these 8 public tools
+        are exposed on REST; subagent orchestration helpers `prepare_blind_envelope`
+        and `adjudicate_verdicts` are MCP-only and intentionally return 404 on REST).
+        Legacy `council_*` names are also accepted. The request body is the tool's
         argument object (see schemas).
       parameters:
         - name: tool
@@ -114,8 +149,11 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/CouncilResult" }
         "400": { description: Bad request body }
+        "403": { description: Forbidden origin or host }
         "404": { description: Unknown tool }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "413": { description: Request body exceeds MAX_BODY_BYTES }
+        "415": { description: Unsupported Content-Type (expected application/json) }
         "500": { description: Tool execution error }
 components:
   securitySchemes:
@@ -137,6 +175,13 @@ components:
       type: string
       enum: [fast, standard, deep, truth]
       default: standard
+    Panel:
+      type: string
+      enum: [truth, anti_sycophancy, architecture, ship_gate, ship_gate_audited, ceo_gate, product_strategy, research_review, fast, deep]
+    ArbiterProfile:
+      type: string
+      enum: [ceo, true_ceo]
+      default: true_ceo
     RiskLevel:
       type: string
       enum: [low, medium, high, critical]
@@ -146,9 +191,7 @@ components:
       properties:
         question: { type: string }
         mode: { $ref: "#/components/schemas/Mode" }
-        panel:
-          type: string
-          enum: [truth, anti_sycophancy, architecture, ship_gate, ship_gate_audited, product_strategy, research_review, fast, deep]
+        panel: { $ref: "#/components/schemas/Panel" }
         preset:
           type: string
           enum: [balanced, security, arch, product, research, adversarial]
@@ -162,6 +205,10 @@ components:
         peer_review: { type: boolean, default: false }
         verdict_only: { type: boolean, default: false }
         max_tokens: { type: integer, default: 2000 }
+        blind: { type: boolean, default: false }
+        stage0: { type: boolean, default: false }
+        workdir: { type: string }
+        session_id: { type: string }
     GateArgs:
       type: object
       required: [action]
@@ -169,7 +216,25 @@ components:
         action: { type: string }
         context: { type: string }
         risk_level: { $ref: "#/components/schemas/RiskLevel" }
+        mode: { $ref: "#/components/schemas/Mode" }
+        panel: { $ref: "#/components/schemas/Panel" }
+        extra_personas:
+          type: array
+          items: { type: string }
+        arbiter_profile: { $ref: "#/components/schemas/ArbiterProfile" }
+        peer_review: { type: boolean, default: false }
         verdict_only: { type: boolean, default: false }
+        blind: { type: boolean, default: true }
+        stage0: { type: boolean, default: true }
+        workdir: { type: string }
+        diff: { type: string }
+        files:
+          type: array
+          items: { type: string }
+        allow_synthetic_diff: { type: boolean }
+        record_ledger: { type: boolean, default: true }
+        ui_url: { type: string, format: uri }
+        session_id: { type: string }
     PreflightArgs:
       type: object
       required: [action]
@@ -180,6 +245,9 @@ components:
         checks:
           type: array
           items: { type: string }
+        workdir: { type: string }
+        ui_url: { type: string, format: uri }
+        session_id: { type: string }
     ReviewPlanArgs:
       type: object
       required: [plan]
@@ -188,6 +256,7 @@ components:
         objective: { type: string }
         risk_level: { $ref: "#/components/schemas/RiskLevel" }
         mode: { $ref: "#/components/schemas/Mode" }
+        session_id: { type: string }
     ReviewDiffArgs:
       type: object
       required: [diff]
@@ -199,6 +268,18 @@ components:
           items: { type: string }
         risk_level: { $ref: "#/components/schemas/RiskLevel" }
         mode: { $ref: "#/components/schemas/Mode" }
+        panel: { $ref: "#/components/schemas/Panel" }
+        extra_personas:
+          type: array
+          items: { type: string }
+        arbiter_profile: { $ref: "#/components/schemas/ArbiterProfile" }
+        blind: { type: boolean, default: true }
+        stage0: { type: boolean, default: true }
+        workdir: { type: string }
+        allow_synthetic_diff: { type: boolean }
+        record_ledger: { type: boolean, default: true }
+        ui_url: { type: string, format: uri }
+        session_id: { type: string }
     ReviewClaimArgs:
       type: object
       required: [claim]
@@ -207,6 +288,12 @@ components:
         context: { type: string }
         evidence_search: { type: boolean, default: true }
         mode: { $ref: "#/components/schemas/Mode" }
+        panel: { $ref: "#/components/schemas/Panel" }
+        blind: { type: boolean, default: false }
+        stage0: { type: boolean, default: false }
+        workdir: { type: string }
+        record_ledger: { type: boolean, default: true }
+        session_id: { type: string }
     DecisionArgs:
       type: object
       required: [options]
@@ -219,6 +306,7 @@ components:
           type: array
           items: { type: string }
         mode: { $ref: "#/components/schemas/Mode" }
+        session_id: { type: string }
     EvaluateArgs:
       type: object
       required: [content]
@@ -229,11 +317,16 @@ components:
           type: array
           items: { type: string }
         mode: { $ref: "#/components/schemas/Mode" }
+        panel: { $ref: "#/components/schemas/Panel" }
+        stage0: { type: boolean, default: false }
+        workdir: { type: string }
+        session_id: { type: string }
     Deliberation:
       type: object
       properties:
         persona: { type: string }
         role: { type: string }
+        lens: { type: string }
         model: { type: string }
         claim: { type: string }
         confidence: { type: number }
@@ -244,6 +337,11 @@ components:
         best_counterargument: { type: string }
         key_points: { type: array, items: { type: string } }
         sources: { type: array, items: { type: string } }
+        grounded_citations: { type: array, items: { type: object } }
+        findings: { type: array, items: { type: object } }
+        dropped_bugs: { type: array, items: { type: object } }
+        veto: { type: boolean }
+        veto_reason: { type: string }
         parse_ok: { type: boolean }
     Arbiter:
       type: object
@@ -256,8 +354,14 @@ components:
         accuracy_ceiling_applied: { type: boolean }
         accuracy_ceiling_reason: { type: string }
         verdict: { type: string, enum: [allow, conditional, deny, unclear] }
+        reasoning: { type: string }
+        veto: { type: boolean }
+        veto_reason: { type: string }
         required_checks: { type: array, items: { type: string } }
         safe_alternative: { type: string }
+        forensic_audit: { type: object }
+        arbiter_fix_plan: { type: array, items: { type: object } }
+        parse_ok: { type: boolean }
         model: { type: string }
     CouncilResult:
       type: object
@@ -271,6 +375,11 @@ components:
         verdict: { type: string, enum: [allow, conditional, deny, unclear] }
         confidence: { type: number }
         gate: { type: string, enum: [allow, conditional, deny] }
+        veto: { type: boolean }
+        veto_reason: { type: string }
+        stage0: { type: object }
+        git_state_hash: { type: string }
+        session_id: { type: string }
         deliberations:
           type: array
           items: { $ref: "#/components/schemas/Deliberation" }
@@ -286,6 +395,8 @@ components:
           items: { type: object }
         sycophancy: { type: object }
         peer_review: { type: object }
+        ui_verification: { type: object }
+        verification: { type: object }
         meta:
           type: object
           properties:

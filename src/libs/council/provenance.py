@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 # Use the SAME sqlite3 driver hermes_state / kanban_db use: pysqlite3 when available,
 # stdlib otherwise. This is REQUIRED, not cosmetic — the live cmx.db / state.db carry
 # FTS5 *trigram* virtual tables, and the host's stdlib sqlite3 (3.26 on Oracle Linux 8,
@@ -57,14 +58,17 @@ _Connection = Any
 # Evidence-bearing roles: only a row in one of these can GROUND a claim. Prose roles
 # (assistant/user) are the claim itself, never its own evidence.
 EVIDENCE_ROLES = ("tool", "tool_result", "function", "observation", "tool_call_result")
+_EVIDENCE_ENTRY_TYPES = frozenset({"TOOL_RESULT", "TOOL_OUTPUT", "COMMAND_OUTPUT", "OBSERVATION", "GENERIC"})
+_NON_EVIDENCE_ENTRY_TYPES = frozenset({"USER_INPUT", "PLANNER_RESPONSE", "SYSTEM_MESSAGE", "ERROR_MESSAGE", "CHECKPOINT"})
 
-# The ladder, best→floor. Each entry: (name, default path). Env overrides allow the
+# The ladder, best→floor. Each entry: (name, default path, env var). Env overrides allow the
 # probe to be pointed at a specific store (e.g. cmx-PG-backed deployments expose a
-# mirror, or a test fixture DB).
+# mirror, a test fixture DB, or the parent Antigravity session transcript).
 _LADDER = (
     ("cmx", "~/.hermes/cmx.db", "CMX_DB_PATH"),
     ("lcm", "~/.hermes/lcm.db", "LCM_DB_PATH"),
     ("state", "~/.hermes/state.db", "HERMES_STATE_DB"),
+    ("agy_transcript", "~/.gemini/antigravity-cli/brain", "AGY_TRANSCRIPT_PATH"),
 )
 
 
@@ -79,6 +83,7 @@ class ProvenanceResult:
     matched_excerpt: str = ""             # short excerpt of the supporting content
     rows_searched: int = 0
     backends_tried: list = field(default_factory=list)
+    truncated: bool = False
 
     @property
     def is_downgrade(self) -> bool:
@@ -159,21 +164,25 @@ def _search_rung(
     except Exception:  # noqa: BLE001 — FTS may be absent/locked; fall back to scan
         candidates = []
 
-    # 2) Fallback bounded scan over evidence-role rows only.
+    # 2) Fallback bounded scan over evidence-role rows only (newest-first).
     if not candidates:
-        try:
-            params = list(evidence_roles)
-            if session_id:
-                params.append(session_id)
-            sql = (
-                f"SELECT role, content FROM messages WHERE role IN ({role_ph})"
-                f"{(' AND session_id = ?' if session_id else '')} LIMIT ?"
-            )
-            params.append(scan_limit)
-            candidates = conn.execute(sql, params).fetchall()
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("provenance: rung scan failed (%s)", exc)
-            return (False, "", "", 0)
+        params = list(evidence_roles)
+        if session_id:
+            params.append(session_id)
+        params.append(scan_limit)
+        for order_clause in (" ORDER BY id DESC", " ORDER BY rowid DESC", ""):
+            try:
+                sql = (
+                    f"SELECT role, content FROM messages WHERE role IN ({role_ph})"
+                    f"{(' AND session_id = ?' if session_id else '')}{order_clause} LIMIT ?"
+                )
+                candidates = conn.execute(sql, params).fetchall()
+                break
+            except sqlite3.OperationalError:
+                candidates = []
+            except (sqlite3.Error, OSError) as exc:
+                logger.debug("provenance: rung scan failed (%s)", exc)
+                return (False, "", "", 0)
 
     for role, content in candidates:
         rows_searched += 1
@@ -184,13 +193,164 @@ def _search_rung(
     return (False, "", "", rows_searched)
 
 
+_SAFE_SESSION_ID_RE = re.compile(r"[A-Za-z0-9._-]+")
+
+
+def _resolve_transcript_path(
+    transcript_path: str = "",
+    *,
+    session_id: str = "",
+) -> Optional[str]:
+    """Resolve the parent session's full Antigravity transcript JSONL read-only."""
+    import pathlib
+
+    sid = (
+        session_id
+        or os.environ.get("COUNCIL_SESSION_ID", "")
+        or os.environ.get("AGY_CONVERSATION_ID", "")
+    ).strip()
+    if sid and (sid in (".", "..") or not _SAFE_SESSION_ID_RE.fullmatch(sid)):
+        return None
+
+    candidates: list[pathlib.Path] = []
+    explicit_param = (transcript_path or "").strip()
+    if explicit_param:
+        candidates.append(pathlib.Path(explicit_param).expanduser())
+    if sid:
+        brain_env = os.environ.get("AGY_BRAIN_DIR", "").strip()
+        brain_root = (
+            pathlib.Path(brain_env).expanduser()
+            if brain_env
+            else pathlib.Path("~/.gemini/antigravity-cli/brain").expanduser()
+        )
+        try:
+            resolved_root = brain_root.resolve()
+        except OSError:
+            resolved_root = None
+        for fname in ("transcript_full.jsonl", "transcript.jsonl"):
+            cand = brain_root / sid / ".system_generated" / "logs" / fname
+            if resolved_root is not None:
+                try:
+                    if not cand.resolve().is_relative_to(resolved_root):
+                        continue
+                except OSError:
+                    continue
+            candidates.append(cand)
+    elif not explicit_param:
+        env_transcript = os.environ.get("AGY_TRANSCRIPT_PATH", "").strip()
+        if env_transcript:
+            candidates.append(pathlib.Path(env_transcript).expanduser())
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _extract_transcript_evidence(entry: dict[str, Any], evidence_roles: tuple) -> Optional[tuple[str, str]]:
+    """Extract (matched_role, content) strictly from tool/subagent evidence entries.
+
+    Never returns user prompts or planner assistant prose alone.
+    """
+    etype = str(entry.get("type") or "").strip().upper()
+    role = str(entry.get("role") or "").strip().lower()
+    source = str(entry.get("source") or "").strip().upper()
+    if etype in _NON_EVIDENCE_ENTRY_TYPES:
+        return None
+    if role in {"user", "planner", "user_explicit"} and etype not in _EVIDENCE_ENTRY_TYPES:
+        return None
+    tool_output_text = (
+        entry.get("tool_result")
+        or entry.get("tool_output")
+        or entry.get("command_output")
+        or entry.get("output")
+    )
+    if etype == "ASSISTANT" or role == "assistant":
+        text = tool_output_text or ""
+    elif etype == "GENERIC":
+        if role in {"user", "planner", "user_explicit", "assistant"} or source in {"USER", "PLANNER", "ASSISTANT"}:
+            text = tool_output_text or ""
+        else:
+            text = tool_output_text or entry.get("content") or entry.get("result") or ""
+    elif etype in _EVIDENCE_ENTRY_TYPES:
+        text = tool_output_text or entry.get("content") or entry.get("result") or ""
+    else:
+        role_set = {r.lower() for r in evidence_roles} | {"tool", "tool_result", "tool_output", "command_output", "observation"}
+        if role in role_set:
+            text = tool_output_text or entry.get("content") or entry.get("result") or ""
+        elif tool_output_text:
+            text = tool_output_text
+        else:
+            return None
+    if isinstance(text, (dict, list)):
+        text = str(text)
+    text_s = str(text or "")
+    if not text_s.strip():
+        return None
+    return (role if role else ("tool" if tool_output_text else etype.lower())), text_s
+
+
+def _search_agy_transcript(
+    path: str,
+    evidence_terms: list,
+    *,
+    evidence_roles: tuple = EVIDENCE_ROLES,
+    session_id: str = "",
+    scan_limit: int = 20000,
+    require_entry_session: bool = False,
+) -> tuple[bool, str, str, int]:
+    """Read-only JSONL search over parent session transcript evidence entries."""
+    import json
+
+    terms = [t.strip().lower() for t in evidence_terms if t and t.strip()]
+    if not terms or not path or not os.path.isfile(path):
+        return (False, "", "", 0)
+    rows_searched = 0
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            all_lines = fh.readlines()
+        for raw_line in reversed(all_lines):
+            if rows_searched >= scan_limit:
+                break
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            if session_id:
+                entry_sid = entry.get("session_id")
+                if entry_sid:
+                    if str(entry_sid) != session_id:
+                        continue
+                elif require_entry_session:
+                    continue
+            extracted = _extract_transcript_evidence(entry, evidence_roles)
+            if extracted is None:
+                continue
+            matched_role, content = extracted
+            rows_searched += 1
+            low = content.lower()
+            if all(term in low for term in terms):
+                excerpt = content.strip().replace("\n", " ")[:200]
+                return (True, matched_role, excerpt, rows_searched)
+    except OSError as exc:
+        logger.debug("provenance: agy_transcript scan failed (%s)", exc)
+        return (False, "", "", rows_searched)
+    return (False, "", "", rows_searched)
+
+
 def supports_claim(
     evidence_terms: list,
     *,
     evidence_roles: tuple = EVIDENCE_ROLES,
     session_id: str = "",
+    transcript_path: str = "",
+    scan_limit: int = 20000,
 ) -> ProvenanceResult:
-    """Walk the cmx→lcm→state ladder; return whether the record supports the claim.
+    """Walk the cmx→lcm→state→agy_transcript ladder; return whether the record supports the claim.
 
     Stops at the FIRST rung that (a) is reachable AND (b) supports the claim. If a rung
     is reachable but does NOT support the claim it still counts as 'reachable' (we have a
@@ -198,11 +358,44 @@ def supports_claim(
     but a 'reachable + unsupported' result is what falsifies the bypass. Only when NO
     rung is reachable do we return ``reachable=False`` → DOWNGRADE.
     """
+    eff_sid = (
+        session_id
+        or os.environ.get("COUNCIL_SESSION_ID", "")
+        or os.environ.get("AGY_CONVERSATION_ID", "")
+    ).strip()
     tried: list = []
     reachable = False
     best_unsupported: Optional[ProvenanceResult] = None
 
     for name, default_path, env_var in _LADDER:
+        if name == "agy_transcript":
+            tpath = _resolve_transcript_path(transcript_path, session_id=eff_sid)
+            if not tpath:
+                continue
+            tried.append(name)
+            reachable = True
+            ok, role, excerpt, n = _search_agy_transcript(
+                tpath,
+                evidence_terms,
+                evidence_roles=evidence_roles,
+                session_id=eff_sid,
+                scan_limit=scan_limit,
+                require_entry_session=bool(transcript_path and eff_sid),
+            )
+            if ok:
+                return ProvenanceResult(
+                    supported=True, reachable=True, backend=name,
+                    matched_role=role, matched_excerpt=excerpt,
+                    rows_searched=n, backends_tried=tried,
+                )
+            if best_unsupported is None:
+                best_unsupported = ProvenanceResult(
+                    supported=False, reachable=True, backend=name,
+                    rows_searched=n, backends_tried=list(tried),
+                    truncated=(n >= scan_limit),
+                )
+            continue
+
         path = _resolve_rung(default_path, env_var)
         if not path:
             continue
@@ -215,7 +408,7 @@ def supports_claim(
             tried.append(name)
             reachable = True
             ok, role, excerpt, n = _search_rung(
-                conn, evidence_terms, evidence_roles=evidence_roles, session_id=session_id
+                conn, evidence_terms, evidence_roles=evidence_roles, session_id=eff_sid, scan_limit=scan_limit
             )
             if ok:
                 return ProvenanceResult(
@@ -228,6 +421,7 @@ def supports_claim(
                 best_unsupported = ProvenanceResult(
                     supported=False, reachable=True, backend=name,
                     rows_searched=n, backends_tried=list(tried),
+                    truncated=(n >= scan_limit),
                 )
         finally:
             conn.close()

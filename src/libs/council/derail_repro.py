@@ -56,11 +56,39 @@ _PW_INDEX_CANDIDATES = [
 ]
 
 
+def _ver_key(p) -> tuple[int, ...]:
+    import re
+
+    return tuple(int(x) for x in re.findall(r"\d+", str(p)))
+
+
 def _node_bin() -> Optional[str]:
+    from pathlib import Path
+
+    pw_idx = _playwright_index()
+    if pw_idx:
+        cand = Path(pw_idx).parent.parent.parent.parent / "bin" / "node"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    nvm_dir = Path.home() / ".nvm" / "versions" / "node"
+    if nvm_dir.is_dir():
+        for p in sorted(nvm_dir.glob("*/bin/node"), key=_ver_key, reverse=True):
+            if p.is_file() and os.access(p, os.X_OK):
+                return str(p)
     return shutil.which("node")
 
 
 def _playwright_index() -> Optional[str]:
+    env_pw = os.environ.get("PLAYWRIGHT_INDEX_PATH", "").strip()
+    if env_pw and os.path.exists(env_pw):
+        return env_pw
+    from pathlib import Path
+
+    nvm_dir = Path.home() / ".nvm" / "versions" / "node"
+    if nvm_dir.is_dir():
+        for p in sorted(nvm_dir.glob("*/lib/node_modules/playwright/index.js"), key=_ver_key, reverse=True):
+            if p.exists():
+                return str(p)
     for p in _PW_INDEX_CANDIDATES:
         if os.path.exists(p):
             return p

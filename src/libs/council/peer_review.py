@@ -17,6 +17,7 @@ from typing import Any
 
 from . import parsing, prompts
 from .client import call_model
+from .config import load_config
 
 
 def _labels(n: int) -> list[str]:
@@ -74,10 +75,14 @@ def run_peer_review(
     nonce = _uuid.uuid4().hex[:8]
     system, user = prompts.peer_review_messages(cards, nonce=nonce)
 
+    raw_mp = os.environ.get("COUNCIL_MAX_PARALLEL", "").strip()
     try:
-        max_parallel = max(1, int(os.environ.get("COUNCIL_MAX_PARALLEL", "3")))
-    except (TypeError, ValueError):
-        max_parallel = 3
+        if raw_mp:
+            max_parallel = max(1, int(raw_mp))
+        else:
+            max_parallel = max(1, int(load_config().get("max_parallel", 6)))
+    except (TypeError, ValueError, OSError):
+        max_parallel = 6
 
     def one_reviewer(_idx: int) -> str:
         # Each critic reviews the anonymized set (their own answer included, but

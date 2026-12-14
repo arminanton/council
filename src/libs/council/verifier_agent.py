@@ -42,14 +42,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
+import shlex
 import shutil
 import sys
 import time
 import uuid
 from pathlib import Path
 from typing import Any
+
+from .runstore import CouncilCancelled, _safe_kill, current_run
+
+logger = logging.getLogger(__name__)
 
 
 # Providers whose agent CLI can actually run tools for verification.
@@ -264,12 +270,23 @@ def _agent_command(provider: str, model: str, prompt: str) -> list[str] | None:
     return None
 
 
-async def _run_agent_async(command: list[str], *, timeout: float, audit_dir: Path) -> tuple[str, int]:
+async def _run_agent_async(
+    command: list[str],
+    *,
+    timeout: float,
+    audit_dir: Path,
+    provider: str | None = None,
+    workdir: str | None = None,
+    run_state=None,
+) -> tuple[str, int]:
     """Run the verifier subprocess with a hard deadline + audit log. Returns (stdout, rc)."""
+    from .client import _scrubbed_cli_env
+
     run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-verifier-{uuid.uuid4().hex[:8]}"
     log_path = audit_dir / f"run-{run_id}.log"
     try:
-        log_fh = open(log_path, "wb", buffering=0)
+        log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        log_fh = os.fdopen(log_fd, "wb", buffering=0)
         log_fh.write(
             (f"# council VERIFIER run {run_id}\n# command: {' '.join(command[:-1])} "
              f"<PROMPT len={len(command[-1])}>\n# timeout: {timeout}s\n"
@@ -278,27 +295,45 @@ async def _run_agent_async(command: list[str], *, timeout: float, audit_dir: Pat
     except Exception:
         log_fh = None
 
-    proc = await asyncio.create_subprocess_exec(
-        *command,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
+    sub_env = _scrubbed_cli_env(provider)
+
     try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        proc.kill()
-        try:
-            await proc.wait()
-        except Exception:
-            pass
+        proc = await asyncio.create_subprocess_exec(
+            *command,
+            cwd=workdir or None,
+            env=sub_env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except Exception:
         if log_fh:
             try:
-                log_fh.write(f"\n# ---- TIMEOUT after {timeout}s ----\n".encode("utf-8"))
                 log_fh.close()
-            except Exception:
-                pass
-        return "", 124
+            except OSError as close_exc:
+                logging.getLogger(__name__).debug("verifier log_fh close failed: %s", close_exc)
+        raise
+    if run_state is not None:
+        run_state.add_child_pid(proc.pid)
+    try:
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            try:
+                await proc.wait()
+            except Exception as wait_exc:
+                logging.getLogger(__name__).debug("verifier proc.wait failed: %s", wait_exc)
+            if log_fh:
+                try:
+                    log_fh.write(f"\n# ---- TIMEOUT after {timeout}s ----\n".encode("utf-8"))
+                    log_fh.close()
+                except Exception as log_exc:
+                    logging.getLogger(__name__).debug("verifier timeout log write failed: %s", log_exc)
+            return "", 124
+    finally:
+        if run_state is not None:
+            run_state.discard_child_pid(proc.pid)
     text = (out or b"").decode("utf-8", "replace")
     if log_fh:
         try:
@@ -306,8 +341,8 @@ async def _run_agent_async(command: list[str], *, timeout: float, audit_dir: Pat
             if err:
                 log_fh.write(b"\n# ---- stderr ----\n" + err)
             log_fh.close()
-        except Exception:
-            pass
+        except OSError as exc:
+            logger.debug("verifier_agent: audit I/O error: %s", exc)
     return text, proc.returncode if proc.returncode is not None else 0
 
 
@@ -361,14 +396,17 @@ def _run_search_verification(question: str, brief: list[str], result: dict[str, 
     pass in real fetched evidence instead of pure text — improving accuracy for the
     text lanes exactly as William asked, with zero host coupling.
     """
+    result["strategy"] = "search"
     try:
         from .evidence import citation_quality_aggregate, fetch_evidence, score_sources
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         result["error"] = f"evidence backend unavailable: {exc}"
+        result["verification_incomplete"] = True
         return result
 
     findings: list[dict[str, Any]] = []
     receipts: list[dict[str, Any]] = []
+    search_errors: list[str] = []
     # Cap the number of searched items so a big brief can't explode latency.
     for item in brief[: min(len(brief), 6)]:
         try:
@@ -390,9 +428,13 @@ def _run_search_verification(question: str, brief: list[str], result: dict[str, 
             else:
                 findings.append({"label": item[:200], "status": "unverified",
                                  "detail": "no corroborating sources found", "command": "web_search"})
-        except Exception:  # noqa: BLE001 — one bad search must not abort verification
-            continue
+        except Exception as exc:
+            logger.debug("verifier_agent: search verification item failed: %s", exc)
+            search_errors.append(str(exc)[:120])
 
+    if not receipts and search_errors:
+        result["error"] = "; ".join(search_errors)[:200]
+        result["verification_incomplete"] = True
     result["findings"] = findings
     result["receipts"] = receipts
     result["ran"] = bool(receipts)  # only 'ran' when we produced usable evidence
@@ -400,6 +442,24 @@ def _run_search_verification(question: str, brief: list[str], result: dict[str, 
 
 
 _LOCAL_FILE_RE = re.compile(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]+)(?::(\d+))?")
+
+
+def _is_sensitive_filename(path_or_name: str) -> bool:
+    raw = str(path_or_name or "").strip().lower()
+    if not raw:
+        return False
+    names = [Path(raw).name]
+    if ":" in raw:
+        names.append(Path(raw.split(":", 1)[1]).name)
+    for name in names:
+        if (
+            name == ".env"
+            or name.startswith(".env.")
+            or name.endswith((".pem", ".key", ".p12", ".pfx"))
+            or any(tok in name for tok in ("secret", "credential", "id_rsa", "id_ed25519"))
+        ):
+            return True
+    return False
 
 
 def _safe_read_within(workdir: Path, rel_or_abs: str, *, max_bytes: int = 4096) -> tuple[bool, str]:
@@ -411,10 +471,185 @@ def _safe_read_within(workdir: Path, rel_or_abs: str, *, max_bytes: int = 4096) 
         target.relative_to(base)
         if not target.is_file():
             return False, f"File not found inside workdir: {rel_or_abs}"
+        if _is_sensitive_filename(rel_or_abs) or _is_sensitive_filename(target.name):
+            return False, f"Refused sensitive file inside workdir: {rel_or_abs}"
         text = target.read_text(encoding="utf-8", errors="replace")[:max_bytes]
         return True, text
-    except Exception as exc:  # noqa: BLE001
+    except (OSError, ValueError) as exc:
         return False, f"Refused or unreadable path {rel_or_abs}: {exc}"
+
+
+def _brief_command_confined(cmd: str, wd: Path) -> bool:
+    """Return True iff a backticked brief command stays strictly inside ``wd``."""
+    if any(ch in cmd for ch in ("&&", "||", "|", ";", "&", ">", "<", "\n", "\r", "\x00", "`", "$")):
+        return False
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    base = wd.resolve()
+    for tok in tokens:
+        if (
+            tok.startswith(("/", "~", "@"))
+            or ".." in tok
+            or any(pat in tok for pat in ("=/", "=~", "=@", ":/", ":~", ":@"))
+        ):
+            return False
+    exe = tokens[0]
+    if exe not in {"pytest", "ruff", "mypy", "git"}:
+        return False
+
+    if exe == "pytest":
+        noarg = {
+            "-q", "--quiet", "-v", "--verbose", "-vv", "-x", "--exitfirst", "-s",
+            "--no-header", "--collect-only", "--co", "--lf", "--last-failed", "--ff", "--failed-first",
+        }
+        i = 1
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok.startswith("-"):
+                flag, has_eq, eq_val = tok.partition("=")
+                if flag in noarg and not has_eq:
+                    i += 1
+                    continue
+                if flag in {"--tb", "--maxfail", "--durations", "-k", "-m"}:
+                    if has_eq:
+                        val = eq_val
+                        i += 1
+                    else:
+                        if i + 1 >= len(tokens):
+                            return False
+                        val = tokens[i + 1]
+                        i += 2
+                    if flag == "--tb" and val in {"auto", "long", "short", "line", "native", "no"}:
+                        continue
+                    if flag in {"--maxfail", "--durations"} and val.isdigit():
+                        continue
+                    if flag in {"-k", "-m"} and re.fullmatch(r"[A-Za-z0-9_ .-]+", val):
+                        continue
+                    return False
+                return False
+            path_part = tok.split("::", 1)[0]
+            if _is_sensitive_filename(tok) or _is_sensitive_filename(path_part):
+                return False
+            if path_part:
+                try:
+                    if not (base / path_part).resolve().is_relative_to(base):
+                        return False
+                except (OSError, ValueError):
+                    return False
+            i += 1
+        return True
+
+    if exe == "ruff":
+        if len(tokens) < 2 or tokens[1] != "check":
+            return False
+        noarg = {"-q", "--quiet", "-v", "--verbose", "--statistics", "--no-fix"}
+        i = 2
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok.startswith("-"):
+                flag, has_eq, eq_val = tok.partition("=")
+                if flag in noarg and not has_eq:
+                    i += 1
+                    continue
+                if flag in {"--select", "--ignore"}:
+                    if has_eq:
+                        val = eq_val
+                        i += 1
+                    else:
+                        if i + 1 >= len(tokens):
+                            return False
+                        val = tokens[i + 1]
+                        i += 2
+                    if re.fullmatch(r"[A-Za-z0-9_,]+", val):
+                        continue
+                    return False
+                return False
+            path_part = tok.split("::", 1)[0]
+            if _is_sensitive_filename(tok) or _is_sensitive_filename(path_part):
+                return False
+            if path_part:
+                try:
+                    if not (base / path_part).resolve().is_relative_to(base):
+                        return False
+                except (OSError, ValueError):
+                    return False
+            i += 1
+        return True
+
+    if exe == "mypy":
+        noarg = {
+            "--no-error-summary", "--show-error-codes", "--strict",
+            "--ignore-missing-imports", "--no-incremental", "-v", "--verbose",
+        }
+        i = 1
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok.startswith("-"):
+                if tok in noarg:
+                    i += 1
+                    continue
+                return False
+            path_part = tok.split("::", 1)[0]
+            if _is_sensitive_filename(tok) or _is_sensitive_filename(path_part):
+                return False
+            if path_part:
+                try:
+                    if not (base / path_part).resolve().is_relative_to(base):
+                        return False
+                except (OSError, ValueError):
+                    return False
+            i += 1
+        return True
+
+    # exe == "git"
+    if len(tokens) < 2 or tokens[1] not in {"status", "diff", "log", "show"}:
+        return False
+    noarg = {
+        "--short", "-s", "--porcelain", "--stat", "--name-only", "--name-status",
+        "--oneline", "--no-patch", "--cached", "--staged", "--no-ext-diff",
+    }
+    i = 2
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.startswith("-"):
+            flag, has_eq, eq_val = tok.partition("=")
+            if flag in noarg and not has_eq:
+                i += 1
+                continue
+            if not has_eq and tok.startswith("-n") and len(tok) > 2 and tok[2:].isdigit():
+                i += 1
+                continue
+            if flag in {"-n", "--max-count"}:
+                if has_eq:
+                    val = eq_val
+                    i += 1
+                else:
+                    if i + 1 >= len(tokens):
+                        return False
+                    val = tokens[i + 1]
+                    i += 2
+                if val.isdigit():
+                    continue
+                return False
+            return False
+        path_part = tok.split("::", 1)[0]
+        if _is_sensitive_filename(tok) or _is_sensitive_filename(path_part):
+            return False
+        git_path = path_part.split(":", 1)[1] if ":" in path_part else path_part
+        if git_path:
+            if _is_sensitive_filename(git_path):
+                return False
+            try:
+                if not (base / git_path).resolve().is_relative_to(base):
+                    return False
+            except (OSError, ValueError):
+                return False
+        i += 1
+    return True
 
 
 def _run_local_readonly_verification(
@@ -431,9 +666,12 @@ def _run_local_readonly_verification(
     """
     import re as _re
     from .autocheck import detect_project_checks
-    from .verification import _run_one, validate_command
+    from .verification import _run_one, resolve_confined_venv_command, validate_command
 
-    wd = Path(workdir or os.environ.get("COUNCIL_TARGET_WORKDIR") or os.getcwd()).resolve()
+    raw_wd = (workdir or os.environ.get("COUNCIL_TARGET_WORKDIR") or "").strip()
+    if not raw_wd:
+        return _run_search_verification(question, brief, result)
+    wd = Path(raw_wd).resolve()
     findings: list[dict[str, Any]] = []
     receipts: list[dict[str, Any]] = []
     incomplete = False
@@ -473,7 +711,20 @@ def _run_local_readonly_verification(
         ok_cmd, _ = validate_command(cmd)
         if not ok_cmd:
             continue
-        rec = _run_one(f"local_{kind}", cmd, timeout=45.0, workdir=str(wd), output_cap=8000)
+        exec_cmd, venv_found, venv_owner = resolve_confined_venv_command(cmd, wd)
+        try:
+            _check_timeout = max(1.0, float(os.environ.get("COUNCIL_VERIFIER_CHECK_TIMEOUT", "300")))
+        except (TypeError, ValueError):
+            _check_timeout = 300.0
+        rec = _run_one(
+            f"local_{kind}",
+            exec_cmd,
+            timeout=_check_timeout,
+            workdir=str(wd),
+            output_cap=8000,
+            include_workdir_venv=venv_found,
+            venv_root=str(venv_owner) if venv_owner is not None else None,
+        )
         receipts.append(rec.to_dict())
         st = "pass" if rec.status == "pass" else "fail"
         if rec.status in {"timeout", "error", "refused"}:
@@ -481,7 +732,7 @@ def _run_local_readonly_verification(
         findings.append({
             "label": f"project {kind} check ({cmd})",
             "status": st,
-            "detail": (rec.stdout_tail if st == "pass" else (rec.stderr_tail or rec.stdout_tail))[:400],
+            "detail": (rec.stdout_tail if st == "pass" else (rec.stderr_tail or rec.stdout_tail)),
             "command": cmd,
         })
         # Run at most test + lint to keep latency bounded
@@ -514,22 +765,37 @@ def _run_local_readonly_verification(
             })
 
     # 4. Also allow any explicitly cited safe read-only commands in brief items
-    cmd_re = _re.compile(r"`((?:pytest|ruff|mypy|git\s+(?:status|diff|log|show)|ls|cat|head)\b[^`]{1,100})`")
+    cmd_re = _re.compile(r"`((?:pytest|ruff|mypy|git\s+(?:status|diff|log|show))\b[^`]{1,100})`")
     for item in brief[:4]:
         for cm in cmd_re.finditer(item):
             cand = cm.group(1).strip()
             ok_cmd, _ = validate_command(cand)
-            if ok_cmd:
-                rec = _run_one(item[:60], cand, timeout=20.0, workdir=str(wd), output_cap=8000)
+            if ok_cmd and _brief_command_confined(cand, wd):
+                exec_cand, cand_venv, cand_owner = resolve_confined_venv_command(cand, wd)
+                try:
+                    _brief_timeout = max(1.0, float(os.environ.get("COUNCIL_VERIFIER_CHECK_TIMEOUT", "300")))
+                except (TypeError, ValueError):
+                    _brief_timeout = 300.0
+                rec = _run_one(
+                    item[:60],
+                    exec_cand,
+                    timeout=_brief_timeout,
+                    workdir=str(wd),
+                    output_cap=8000,
+                    include_workdir_venv=cand_venv,
+                    venv_root=str(cand_owner) if cand_owner is not None else None,
+                )
                 receipts.append(rec.to_dict())
-                if rec.status in {"timeout", "error"}:
+                if rec.status in {"timeout", "error", "refused"}:
                     incomplete = True
                 findings.append({
                     "label": item[:200],
                     "status": "pass" if rec.status == "pass" else "fail",
-                    "detail": (rec.stdout_tail or rec.stderr_tail)[:400],
+                    "detail": (rec.stdout_tail or rec.stderr_tail),
                     "command": cand,
                 })
+            else:
+                logger.debug("verifier_agent: skipped disallowed brief command %r", cand)
 
     # 5. If no local checks or files yielded receipts, degrade safely to web search
     if not receipts:
@@ -554,6 +820,7 @@ def run_verification(
     audit_dir: Path | None = None,
     mode: str = "standard",
     workdir: str | None = None,
+    cancel_check=None,
 ) -> dict[str, Any]:
     """Run ONE bounded, tool-using verifier over the personas' open items.
 
@@ -612,15 +879,28 @@ def run_verification(
     try:
         audit_dir.mkdir(parents=True, exist_ok=True)
         (audit_dir / "_running").mkdir(parents=True, exist_ok=True)
-    except Exception:
-        pass
+    except OSError as exc:
+        logger.debug("verifier_agent: audit I/O error: %s", exc)
 
     timeout = _verifier_timeout()
+    active_run = current_run()
     try:
         # Isolate the async subprocess call in its own loop (FastMCP may already
         # be running one), mirroring client.call_model's thread pattern.
-        text, rc = _run_in_thread(lambda: asyncio.run(
-            _run_agent_async(command, timeout=timeout, audit_dir=audit_dir)))
+        def _fn() -> tuple[str, int]:
+            return asyncio.run(
+                _run_agent_async(
+                    command,
+                    timeout=timeout,
+                    audit_dir=audit_dir,
+                    provider=provider,
+                    workdir=workdir,
+                    run_state=active_run,
+                )
+            )
+        text, rc = _run_in_thread(_fn, cancel_check=cancel_check) if cancel_check is not None else _run_in_thread(_fn)
+    except CouncilCancelled:
+        raise
     except Exception as exc:  # noqa: BLE001
         result["error"] = f"verifier run failed: {exc}"
         result["verification_incomplete"] = True
@@ -645,6 +925,17 @@ def run_verification(
         }]
         return result
     findings = _parse_findings(text)
+    if rc != 0 and not findings:
+        result["error"] = f"verifier exited with code {rc}"
+        result["verification_incomplete"] = True
+        result["receipts"] = [{
+            "criterion_id": "verifier_agent",
+            "command": " ".join(command[:3]),
+            "status": "error",
+            "exit_code": rc,
+            "stderr_tail": (text or result["error"])[-500:],
+        }]
+        return result
     result["findings"] = findings
     result["ran"] = bool(findings)
     # Shape findings as engine receipts so deliberation._format_receipts renders
@@ -704,7 +995,7 @@ def findings_for_persona(result: dict[str, Any], persona_id: str) -> list[dict[s
     return mine + shared
 
 
-def _run_in_thread(fn):
+def _run_in_thread(fn, *, cancel_check=None):
     """Run ``fn`` to completion in a dedicated thread with its own event loop.
 
     call_model uses this pattern because FastMCP executes sync tool functions
@@ -720,14 +1011,30 @@ def _run_in_thread(fn):
         except BaseException as exc:  # noqa: BLE001 — re-raised in caller
             box["e"] = exc
 
+    has_loop = False
     try:
         asyncio.get_running_loop()
-        th = threading.Thread(target=_runner, name="council-verifier", daemon=True)
-        th.start()
-        th.join()
-        if "e" in box:
-            raise box["e"]
-        return box["r"]
+        has_loop = True
     except RuntimeError:
-        # No running loop — safe to run directly.
+        has_loop = False
+
+    if not has_loop and cancel_check is None:
+        # No running loop and no cancel polling needed — safe to run directly.
         return fn()
+
+    th = threading.Thread(target=_runner, name="council-verifier", daemon=True)
+    th.start()
+    active_run = current_run()
+    try:
+        while th.is_alive():
+            th.join(timeout=0.5)
+            if th.is_alive() and cancel_check is not None:
+                cancel_check()
+    except CouncilCancelled:
+        if active_run is not None:
+            for pid in active_run.snapshot_child_pids():
+                _safe_kill(pid)
+        raise
+    if "e" in box:
+        raise box["e"]
+    return box["r"]

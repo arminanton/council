@@ -6,39 +6,45 @@
 # Users may override/extend in COUNCIL_WORKSPACE/panels/panels.yaml.
 
 panels:
-  # --- Core bounded panels -------------------------------------------------
-  truth:
-    deliberators: [skeptic, oracle, advocate]
-    arbiter: arbiter
+  # --- Core bounded panels (every built-in panel >= 6 critics) --------------
   fast:
-    deliberators: [skeptic]
+    deliberators: [skeptic, oracle, devils_advocate, evidence_auditor, assumption_hunter, pre_mortem_analyst]
+    arbiter: arbiter
+    second_pass: false
+  truth:
+    deliberators: [skeptic, oracle, advocate, contrarian, evidence_auditor, assumption_hunter, pre_mortem_analyst]
     arbiter: arbiter
   deep:
-    deliberators: [skeptic, oracle, advocate, contrarian]
+    deliberators: [skeptic, oracle, advocate, contrarian, devil_advocate, evidence_auditor, pre_mortem_analyst]
     arbiter: arbiter
     second_pass: true
 
   # --- Named lenses panels (COUNCIL.md Phase 3) ----------------------------
   anti_sycophancy:
-    deliberators: [skeptic, deviladvocate, assumptionhunter, evidenceauditor, premortemanalyst, sycophancyauditor]
+    deliberators: [skeptic, devil_advocate, assumption_hunter, evidence_auditor, pre_mortem_analyst, sycophancy_auditor]
     arbiter: arbiter
     second_pass: true
   architecture:
-    deliberators: [securityauditor, simplicitychampion, scalabilityarchitect, maintainabilityadvocate, dxcritic]
+    deliberators: [security_auditor, simplicity_champion, scalability_architect, maintainability_advocate, dx_critic, architecture_critic]
     arbiter: arbiter
+    second_pass: true
   ship_gate:
-    deliberators: [securityauditor, complianceofficer, premortemanalyst, oracle, sycophancyauditor]
+    deliberators: [security_auditor, compliance_officer, pre_mortem_analyst, oracle, sycophancy_auditor, devils_advocate]
+    arbiter: arbiter
+    second_pass: true
+  ship_gate_audited:
+    deliberators: [security_investigator, slop_stub_hunter, test_integrity_auditor, devils_advocate, architecture_critic, pre_mortem_analyst, compliance_officer, sycophancy_auditor]
     arbiter: arbiter
     second_pass: true
   ceo_gate:
-    deliberators: [security_investigator, slop_stub_hunter, test_integrity_auditor, devils_advocate, architecture_critic, premortemanalyst]
+    deliberators: [security_investigator, slop_stub_hunter, test_integrity_auditor, devils_advocate, architecture_critic, pre_mortem_analyst]
     arbiter: arbiter
     second_pass: true
   product_strategy:
-    deliberators: [businessstrategist, useradvocate, designcritic, innovationexplorer, budgethawk]
+    deliberators: [business_strategist, user_advocate, design_critic, innovation_explorer, budget_hawk, chief_of_staff]
     arbiter: arbiter
   research_review:
-    deliberators: [methodologist, harshreferee, evidenceauditor, assumptionhunter, oracle]
+    deliberators: [methodologist, harsh_referee, evidence_auditor, assumption_hunter, oracle, contrarian]
     arbiter: arbiter
     second_pass: true
 
@@ -51,6 +57,7 @@ modes:
 presets:
   balanced: truth
   security: ship_gate
+  audited: ship_gate_audited
   ceo: ceo_gate
   arch: architecture
   product: product_strategy

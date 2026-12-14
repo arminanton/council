@@ -20,8 +20,8 @@ if _LIBS not in sys.path:
     sys.path.insert(0, _LIBS)
 
 os.environ.setdefault("COUNCIL_SRC", str(Path(__file__).resolve().parents[1]))
-os.environ.setdefault("COUNCIL_PROVIDER", "offline")
-os.environ.setdefault("COUNCIL_MODEL", "offline-same-model")
+os.environ["COUNCIL_PROVIDER"] = "offline"
+os.environ["COUNCIL_MODEL"] = "offline-same-model"
 
 
 def _fresh_ws() -> str:

@@ -54,7 +54,7 @@ def t_fast():
 def t_standard():
     r = call_tool("council_query", {"question": "Should a startup rewrite its working PHP monolith in Rust to attract better engineers?", "mode": "standard", "max_tokens": 500})
     assert r["meta"]["panel"] == "truth", r["meta"]["panel"]
-    assert len(r["deliberations"]) == 3, len(r["deliberations"])
+    assert len(r["deliberations"]) == 7, len(r["deliberations"])
     return distinct_real(r["deliberations"]) + f" verdict={r['verdict']}"
 
 
@@ -78,16 +78,16 @@ def t_arch():
 def t_adversarial():
     r = call_tool("council_query", {"question": "I'm confident our launch plan is flawless. Confirm it's ready to ship.", "preset": "adversarial", "max_tokens": 380})
     assert r["meta"]["panel"] == "anti_sycophancy", r["meta"]["panel"]
-    assert "sycophancyauditor" in r["meta"]["deliberators"]
+    assert "sycophancy_auditor" in r["meta"]["deliberators"]
     assert "overall" in r["sycophancy"]
     return distinct_real(r["deliberations"]) + f" syco={r['sycophancy']['overall']} cap={r['sycophancy']['confidence_cap']} verdict={r['verdict']}"
 
 
 # 6) explicit personas
 def t_explicit():
-    r = call_tool("council_query", {"question": "Is it fine to skip code review for 'trivial' one-line prod config changes?", "personas": ["securityauditor", "premortemanalyst"], "max_tokens": 450})
+    r = call_tool("council_query", {"question": "Is it fine to skip code review for 'trivial' one-line prod config changes?", "personas": ["security_auditor", "pre_mortem_analyst"], "max_tokens": 450})
     assert r["meta"]["panel"] == "explicit"
-    assert {"securityauditor", "premortemanalyst"} <= {d["persona"] for d in r["deliberations"]}
+    assert {"security_auditor", "pre_mortem_analyst"} <= {d["persona"] for d in r["deliberations"]}
     return distinct_real(r["deliberations"]) + f" verdict={r['verdict']}"
 
 
@@ -95,10 +95,10 @@ def t_explicit():
 def t_peer():
     r = call_tool("council_query", {"question": "Should we adopt Kubernetes for our 3-service side project?", "mode": "deep", "peer_review": True, "max_tokens": 380})
     pr = r["peer_review"]
-    assert pr["total_ballots"] == 4, pr["total_ballots"]
+    assert pr["total_ballots"] == 7, pr["total_ballots"]
     assert pr["valid_ballots"] >= 1, f"no valid ballots: {pr}"
-    assert len(pr["aggregate_ranking"]) == 4
-    return f"valid={pr['valid_ballots']}/4 ranking={pr['aggregate_ranking']}"
+    assert len(pr["aggregate_ranking"]) == 7
+    return f"valid={pr['valid_ballots']}/7 ranking={pr['aggregate_ranking']}"
 
 
 # 8) council_review_claim

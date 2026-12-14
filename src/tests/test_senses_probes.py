@@ -13,7 +13,8 @@ _browser_only = pytest.mark.skipif(not _HAS_BROWSER, reason="node/playwright not
 
 
 @pytest.fixture()
-def wd():
+def wd(monkeypatch):
+    monkeypatch.delenv("AUTOPILOT_VERIFICATION", raising=False)
     d = tempfile.mkdtemp(prefix="probe-test-")
     yield d
     import shutil
@@ -216,6 +217,8 @@ def _isolate_ladder(monkeypatch, wd):
     monkeypatch.setenv("CMX_DB_PATH", os.path.join(wd, "cmx.db"))
     monkeypatch.setenv("LCM_DB_PATH", os.path.join(wd, "lcm.db"))
     monkeypatch.setenv("HERMES_STATE_DB", os.path.join(wd, "state.db"))
+    monkeypatch.setenv("AGY_TRANSCRIPT_PATH", os.path.join(wd, "missing_transcript.jsonl"))
+    monkeypatch.setenv("AGY_BRAIN_DIR", os.path.join(wd, "empty_brain"))
     return wd
 
 
@@ -230,7 +233,7 @@ def test_unknown_modality_downgrades_not_crash():
 
 def test_known_kinds_registry_complete():
     for k in (P.PROCESS, P.BROWSER, P.HTTP, P.ARTIFACT, P.CMX_PROVENANCE,
-              P.IMAGE, P.AUDIO, P.VIDEO, P.DOCUMENT, P.UNOBSERVABLE):
+              P.IMAGE, P.AUDIO, P.VIDEO, P.DOCUMENT, P.DESKTOP_APP, P.UNOBSERVABLE):
         assert k in P.KNOWN_KINDS
 
 
@@ -305,7 +308,7 @@ def test_image_uses_registered_vision_backend(monkeypatch, wd):
     monkeypatch.setattr(P, "_VISION_BACKEND",
                         lambda path, q: "The chart shows a rising bar from 1 to 3.")
     r = P.run_probe(P.ProbeSpec(kind=P.IMAGE, media_path=img,
-                                expect_visual="rising bar", criterion_id="C1"))
+                                expect_visual="rising bar", criterion_id="C1"), workdir=wd)
     assert r.status == P.PASS
     assert r.observed["source"] == "vision"
 
@@ -319,7 +322,7 @@ def test_image_ocr_structural_miss_downgrades(monkeypatch, wd):
     monkeypatch.setattr(P, "_hermes_vision", lambda p, q: None)     # no native vision
     monkeypatch.setattr(P, "_ocr_text", lambda p, timeout=30: "some unrelated glyphs")
     r = P.run_probe(P.ProbeSpec(kind=P.IMAGE, media_path=img,
-                                expect_visual="rising bar chart", criterion_id="C1"))
+                                expect_visual="rising bar chart", criterion_id="C1"), workdir=wd)
     assert r.status == P.UNOBSERVABLE_STATUS
     assert r.is_downgrade is True
 
@@ -330,7 +333,7 @@ def test_image_no_backend_unavailable(monkeypatch, wd):
     monkeypatch.setattr(P, "_VISION_BACKEND", None)
     monkeypatch.setattr(P, "_hermes_vision", lambda p, q: None)     # no native vision
     monkeypatch.setattr(P, "_ocr_text", lambda p, timeout=30: None)  # no OCR either
-    r = P.run_probe(P.ProbeSpec(kind=P.IMAGE, media_path=img, expect_visual="x", criterion_id="C1"))
+    r = P.run_probe(P.ProbeSpec(kind=P.IMAGE, media_path=img, expect_visual="x", criterion_id="C1"), workdir=wd)
     assert r.status == P.UNAVAILABLE
 
 
@@ -340,10 +343,10 @@ def test_audio_transcript_assert(monkeypatch, wd):
     open(aud, "wb").close()
     monkeypatch.setattr(P, "_TRANSCRIBE_BACKEND", lambda p: "the secret word is rosebud")
     ok = P.run_probe(P.ProbeSpec(kind=P.AUDIO, media_path=aud,
-                                 transcript_contains="rosebud", criterion_id="C1"))
+                                 transcript_contains="rosebud", criterion_id="C1"), workdir=wd)
     assert ok.status == P.PASS
     no = P.run_probe(P.ProbeSpec(kind=P.AUDIO, media_path=aud,
-                                 transcript_contains="citizen kane", criterion_id="C1"))
+                                 transcript_contains="citizen kane", criterion_id="C1"), workdir=wd)
     assert no.status == P.FAIL
 
 
@@ -353,7 +356,7 @@ def test_audio_no_transcriber_unavailable(monkeypatch, wd):
     monkeypatch.setattr(P, "_TRANSCRIBE_BACKEND", None)
     monkeypatch.setattr(P, "_hermes_transcribe", lambda p: None)   # no native STT
     r = P.run_probe(P.ProbeSpec(kind=P.AUDIO, media_path=aud,
-                                transcript_contains="x", criterion_id="C1"))
+                                transcript_contains="x", criterion_id="C1"), workdir=wd)
     assert r.status == P.UNAVAILABLE
 
 
@@ -366,7 +369,7 @@ def test_audio_uses_hermes_native_stt(monkeypatch, wd):
     monkeypatch.setattr(P, "_hermes_transcribe",
                         lambda p: ("the deploy is healthy", "hermes:local"))
     r = P.run_probe(P.ProbeSpec(kind=P.AUDIO, media_path=aud,
-                                transcript_contains="healthy", criterion_id="C1"))
+                                transcript_contains="healthy", criterion_id="C1"), workdir=wd)
     assert r.status == P.PASS
     assert r.observed["source"] == "hermes:local"
 
@@ -377,7 +380,7 @@ def test_document_unknown_format_downgrades(wd):
     doc = os.path.join(wd, "paper.docx")
     open(doc, "wb").close()
     r = P.run_probe(P.ProbeSpec(kind=P.DOCUMENT, media_path=doc,
-                                must_contain="Abstract", criterion_id="C1"))
+                                must_contain="Abstract", criterion_id="C1"), workdir=wd)
     assert r.status == P.UNOBSERVABLE_STATUS
     assert r.is_downgrade is True
 
@@ -441,3 +444,118 @@ def test_degradation_floor_observes_a_receipt_not_prose(_isolate_ladder):
     assert r.status == P.FAIL
     block = P.format_probe_block([r])
     assert "ENGINE PROBE" in block and "cmx_provenance" in block.lower()
+
+
+def test_provenance_agy_transcript_tool_passes_and_prose_fails(_isolate_ladder, monkeypatch):
+    import json
+    tx = os.path.join(_isolate_ladder, "transcript_full.jsonl")
+    rows = [
+        {"type": "USER_INPUT", "content": "Verify dashboard"},
+        {"type": "PLANNER_RESPONSE", "content": "dashboard rendered confirmed counter=99"},
+        {"type": "GENERIC", "source": "MODEL", "content": "playwright screenshot confirmed dashboard counter=7"},
+    ]
+    with open(tx, "w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row) + "\n")
+    monkeypatch.setenv("AGY_TRANSCRIPT_PATH", tx)
+
+    # Planner prose alone ("counter=99") MUST NOT ground provenance claim -> FAIL
+    bad = P.run_probe(P.ProbeSpec(kind=P.CMX_PROVENANCE,
+                                  evidence_terms=["dashboard", "confirmed", "counter=99"],
+                                  criterion_id="C1"))
+    assert bad.status == P.FAIL
+    assert bad.observed["backend"] == "agy_transcript"
+
+    # Real GENERIC tool output ("counter=7") -> PASS
+    good = P.run_probe(P.ProbeSpec(kind=P.CMX_PROVENANCE,
+                                   evidence_terms=["playwright", "confirmed", "counter=7"],
+                                   criterion_id="C2"))
+    assert good.status == P.PASS
+    assert good.observed["backend"] == "agy_transcript"
+
+
+def test_mac_safari_probe_background_first_mocked(monkeypatch, wd):
+    import subprocess
+    from council import browser_backends as BB
+
+    called = {"activated": False}
+
+    def fake_run(cmd, **kwargs):
+        txt = " ".join(str(x) for x in cmd)
+        assert cmd[0] == "osascript"
+        if "processes" in txt:
+            return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+        if "activate" in txt.lower():
+            called["activated"] = True
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="Rendered Safari Title body\n__SEL__\nRendered Safari Title",
+            stderr="",
+        )
+
+    monkeypatch.setattr(BB, "_mac_safari_available", lambda **kw: (True, "Safari running"))
+    monkeypatch.setattr(P, "browser_backend", lambda prefer="": BB.BrowserBackend(BB.MAC_SAFARI, mac_safari_driver="osascript"))
+    monkeypatch.setattr(P.subprocess, "run", fake_run)
+
+    r = P.run_probe(P.ProbeSpec(kind=P.BROWSER, target="http://localhost:8775/",
+                                assert_text="Rendered Safari", browser_backend_prefer="mac_safari",
+                                screenshot=False, criterion_id="C1"), workdir=wd)
+    assert r.status == P.PASS
+    assert r.observed["backend"] == "mac_safari"
+    assert called["activated"] is False
+
+    # Safari closed -> downgrades to UNAVAILABLE without launching Safari
+    def fake_closed(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout="false\n", stderr="")
+
+    monkeypatch.setattr(P.subprocess, "run", fake_closed)
+    r2 = P._run_browser_mac_safari(P.ProbeSpec(kind=P.BROWSER, target="http://localhost:8775/",
+                                               assert_text="x", criterion_id="C2"),
+                                   "osascript", timeout=5, workdir=wd)
+    assert r2.status == P.UNAVAILABLE
+
+
+def test_desktop_app_computer_use_xvfb_and_action_safety(wd):
+    import shutil
+    info = P.detect_desktop_backends()
+    assert "platform" in info
+
+    # Unsafe action or >25 actions must fail closed
+    bad_action = P.run_probe(P.ProbeSpec(
+        kind=P.DESKTOP_APP,
+        target="x",
+        desktop_actions=[{"action": "shell_exec", "cmd": "whoami"}],
+        criterion_id="D_BAD",
+    ), workdir=wd)
+    assert bad_action.status == P.ERROR
+    assert "unsupported desktop action" in bad_action.summary.lower()
+
+    too_many = P.run_probe(P.ProbeSpec(
+        kind=P.DESKTOP_APP,
+        target="x",
+        desktop_actions=[{"action": "wait", "ms": 10} for _ in range(26)],
+        criterion_id="D_CAP",
+    ), workdir=wd)
+    assert too_many.status == P.ERROR
+    assert "exceeded max 25" in too_many.summary.lower()
+
+    assert shutil.which("xvfb-run") and shutil.which("xdotool") and shutil.which("import")
+
+    before_files = set(os.listdir(wd))
+    r = P.run_probe(P.ProbeSpec(
+        kind=P.DESKTOP_APP,
+        target="",
+        desktop_actions=[{"action": "mousemove", "x": 100, "y": 100}, {"action": "wait", "ms": 100}],
+        screenshot=True,
+        criterion_id="D_LIVE",
+    ), timeout=15, workdir=wd)
+    if P._system_tmp_writable():
+        assert r.status == P.PASS
+        assert r.screenshot_path and os.path.exists(r.screenshot_path)
+        # Scratch files MUST be in OS temp dir, NEVER inside workdir
+        assert not os.path.abspath(r.screenshot_path).startswith(os.path.abspath(wd) + os.sep)
+        assert set(os.listdir(wd)) == before_files
+    else:
+        assert r.status == P.UNAVAILABLE
+        assert "sandbox" in r.summary.lower()

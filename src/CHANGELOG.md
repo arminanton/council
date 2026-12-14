@@ -2,6 +2,20 @@
 
 All notable changes to Council. Newest first.
 
+## 🛡️ 1.2.0: True-CEO Hardening, Kernel Sandbox Isolation & Lossless Forensic Dossiers
+
+### Security & Sandbox Hardening
+- **Daemon & Runstore (`daemon.py`, `daemon_client.py`, `server.py`, `runstore.py`):** Added `effective_env` drift detection (excluding spawn-stripped vars), narrow explicit exception logging, and expanded `job_key` isolation across arbiter/verifier/builder/model/sandbox/non-git env overrides.
+- **REST API & SSRF-Pinned Fetch (`api.py`, `evidence.py`, `openapi.yaml`):** Enforced `COUNCIL_API_ALLOWED_WORKDIR` across `workdir` and `repo_path`, validated `ui_url` against private/loopback bypasses, and synced OpenAPI 3.1 schema with `api.py` routes & panels (`ceo_gate`, `ship_gate_audited`, `workdir`, `ui_url`, `stage0`, `blind`, `session_id`, `veto`, `git_state_hash`).
+- **Browser Probes (`probes.py`, `browser_backends.py`, `derail_repro.py`):** Replaced hardcoded NVM Node v22 paths with semver-sorted dynamic discovery, added `isLocalhost` + `isTargetOrigin && isTargetLoopback` same-origin loopback allowance while blocking cross-origin loopback/private subrequests, and confined `file://` probes strictly to non-hidden files inside `workdir`.
+- **Kernel Stage 0 Sandbox (`verification.py`):** Implemented Landlock ABI 1..N + ephemeral `$HOME` + scrubbed env isolation inside `_build_landlock_preexec`, stripping `USER`/`LOGNAME`/`USERNAME`/`SSH_AUTH_SOCK` and blocking real `$HOME`, `/etc/passwd`, `~/.gemini/council/ledger.db`, and hidden dotfiles with kernel `EACCES`.
+- **Non-Git Hashing & Timeouts (`git_state.py`, `verifier_agent.py`, `cli.py`, `provenance.py`, `deliberation.py`):** Changed non-git hashing to unlimited by default with explicit env-overridable caps and diagnostics, raised verifier/Stage 0 default timeouts to 300s and `COUNCIL_DIFF_CAP` to 512KiB with full untracked diff pointer, added `--no-evidence-search` (`evidence_search=True` default on `review-claim`), and preserved `GENERIC`/`assistant` tool entries in provenance transcripts.
+
+### True-CEO Forensic Engine & Dossiers
+- **Contracts & Schemas (`prompts.py`, `schemas.py`, `parsing.py`, `deliberation.py`):** Added structured `findings` arrays on deliberator outputs, explicit `forensic_audit` status classification (`CLEAN | TOOL_ERROR | LAZY_NO_READ | FABRICATED_CITATION | TIMED_OUT`), `finding_dispositions`, `dropped_bugs`, and `fix_plan` on True-CEO Arbiter outputs, and file manifests in `build_blind_envelope`.
+- **Personas, Panels & Sycophancy (`persona-roster.yaml`, `sycophancy.py`):** Fixed `persona-roster.yaml` YAML syntax for standard `yaml.safe_load` compatibility across all 30 personas / 10 panels / 8 presets, and added generic rubber-stamp + cross-critic copy-paste boilerplate detection.
+- **Lossless ADR Dossiers (`ledger.py`):** Removed 50KB silent payload truncation; now writes full lossless JSON (`ADR-*.json` + SHA-256) and complete Markdown tables (Critics Verdict & Findings, Forensics & Dropped-Bugs Audit, Arbiter Synthesis & Fix Plan, Stage 0 Ground Truth).
+
 ## 🚀 1.1.1 — Harness-agnostic decoupling + tool-using verification
 
 Council is decoupled from any single host. It runs on its **own venv** (bundles

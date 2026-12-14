@@ -45,9 +45,9 @@ def test_standard_mode_stays_bounded_with_large_roster(env):
     from council.deliberation import run_council
 
     result = run_council("Should we proceed?", mode="standard", evidence_search=False)
-    # 24-persona roster, but standard must run the 3-person truth panel.
+    # 30-persona roster, and standard must run the 7-person truth panel (>=6 floor).
     assert result["meta"]["panel"] == "truth"
-    assert len(result["deliberations"]) == 3
+    assert len(result["deliberations"]) == 7
 
 
 def test_personas_produce_distinct_parsed_output_not_canned(env):
@@ -75,8 +75,8 @@ def test_deep_mode_runs_second_arbiter_pass(env):
 
     result = run_council("Deep check", mode="deep", evidence_search=False)
     assert result["meta"]["second_pass"] is True
-    # 4 deliberators + 2 arbiter passes == 6 backend calls (no peer review).
-    assert result["meta"]["backend_calls"] == 6
+    # 7 deliberators + 2 arbiter passes == 9 backend calls (no peer review).
+    assert result["meta"]["backend_calls"] == 9
     assert "first_pass_verdict" in result["arbiter"]
 
 
@@ -85,9 +85,9 @@ def test_peer_review_produces_valid_borda_ballots(env):
 
     result = run_council("Rank the critics", mode="deep", peer_review=True, evidence_search=False)
     peer = result["peer_review"]
-    assert peer["total_ballots"] == 4
-    assert peer["valid_ballots"] == 4  # offline ranking is well-formed
-    assert len(peer["aggregate_ranking"]) == 4
+    assert peer["total_ballots"] == 7
+    assert peer["valid_ballots"] == 7  # offline ranking is well-formed
+    assert len(peer["aggregate_ranking"]) == 7
     assert result["meta"]["peer_review"] is True
 
 
@@ -136,7 +136,7 @@ def test_preset_selects_named_panel(env):
     panels = load_effective_panels()
     selection = select_panel(preset="adversarial", roster=roster, panels=panels)
     assert selection.name == "anti_sycophancy"
-    assert "deviladvocate" in selection.deliberators
+    assert "devil_advocate" in selection.deliberators
     # A panel name also works as a preset (forgiving resolution).
     assert select_panel(preset="architecture", roster=roster, panels=panels).name == "architecture"
     with pytest.raises(ValueError, match="Unknown Council preset"):

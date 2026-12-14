@@ -13,10 +13,13 @@ boilerplate.
 from __future__ import annotations
 
 import json
+import os
 import re
+import threading
+from pathlib import Path
 from typing import Any
 
-from .schemas import ARBITER_REQUIRED_KEYS, DELIBERATOR_REQUIRED_KEYS
+from .schemas import ARBITER_REQUIRED_KEYS, DELIBERATOR_REQUIRED_KEYS, DELIBERATOR_VETO_KEYS
 
 
 def _strip_fences(text: str) -> str:
@@ -145,6 +148,48 @@ def as_confidence(value: Any, default: float = 0.5) -> float:
     return max(0.0, min(1.0, f))
 
 
+_DEFAULT_FALSIFIER = "A concrete counterexample or contradicting source would falsify this view."
+_DEFAULT_USER_AGREEMENT_RISK = "Agreement is not evidence; weigh correctness above pleasing the user."
+_DEFAULT_COUNTERARGUMENT = "The opposite recommendation may hold if a load-bearing assumption is wrong."
+
+
+def _coerce_findings(raw: Any) -> list[dict[str, Any]]:
+    """Normalize structured critic findings without dropping valid evidence entries."""
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        if isinstance(item, dict):
+            fid = as_text(item.get("id"), default=f"F{idx + 1}")
+            sev = as_text(item.get("severity"), default="warning").lower() or "warning"
+            line_raw = item.get("line", "")
+            line_val: int | str = line_raw if isinstance(line_raw, int) else as_text(line_raw, default="")
+            out.append({
+                "id": fid,
+                "severity": sev,
+                "category": as_text(item.get("category"), default=""),
+                "file": as_text(item.get("file"), default=""),
+                "line": line_val,
+                "claim": as_text(item.get("claim"), default=""),
+                "evidence_quote": as_text(item.get("evidence_quote") or item.get("evidence"), default=""),
+                "verified_by": as_text(item.get("verified_by"), default=""),
+                "fix_action": as_text(item.get("fix_action"), default=""),
+            })
+        elif isinstance(item, str) and item.strip():
+            out.append({
+                "id": f"F{idx + 1}",
+                "severity": "warning",
+                "category": "",
+                "file": "",
+                "line": "",
+                "claim": item.strip(),
+                "evidence_quote": "",
+                "verified_by": "",
+                "fix_action": "",
+            })
+    return out
+
+
 def coerce_deliberator(
     parsed: dict[str, Any] | None,
     *,
@@ -156,6 +201,7 @@ def coerce_deliberator(
     parse_ok: bool,
     valid_receipt_ids: set[str] | None = None,
     diff_files: set[str] | None = None,
+    repo_root: str | None = None,
 ) -> dict[str, Any]:
     """Build a complete deliberator record from (possibly partial) model JSON."""
     p = parsed or {}
@@ -165,6 +211,7 @@ def coerce_deliberator(
         raw_citations,
         valid_receipt_ids=valid_receipt_ids,
         diff_files=diff_files,
+        repo_root=repo_root,
     )
     veto_raw = bool(p.get("veto", False))
     veto_reason = as_text(p.get("veto_reason"), default="")
@@ -172,10 +219,23 @@ def coerce_deliberator(
     # ground-truth IDs/files were provided, at least one valid grounded citation).
     if veto_raw and not veto_reason:
         veto_raw = False
-    if veto_raw and (valid_receipt_ids or diff_files) and not valid_citations:
+    if veto_raw and (valid_receipt_ids or diff_files or repo_root) and not valid_citations:
         # Downgrade ungrounded veto so hallucinated vetos do not spoof citations,
         # while marking parse/grounding weakness.
         veto_raw = False
+    raw_falsifier = as_text(p.get("falsifier"))
+    raw_user_agreement = as_text(p.get("user_agreement_risk") or p.get("user_agreement"))
+    raw_counterargument = as_text(p.get("best_counterargument") or p.get("counterargument"))
+    raw_evidence = as_list(p.get("evidence"))
+    coerced_fields: list[str] = []
+    if not raw_evidence:
+        coerced_fields.append("evidence")
+    if not raw_falsifier:
+        coerced_fields.append("falsifier")
+    if not raw_user_agreement:
+        coerced_fields.append("user_agreement_risk")
+    if not raw_counterargument:
+        coerced_fields.append("best_counterargument")
     record: dict[str, Any] = {
         "persona": persona,
         "role": role,
@@ -183,28 +243,24 @@ def coerce_deliberator(
         "model": model,
         "claim": claim,
         "confidence": as_confidence(p.get("confidence"), default=0.5),
-        "evidence": as_list(p.get("evidence")) or _fallback_list(raw_text),
+        "evidence": raw_evidence or _fallback_list(raw_text),
         "assumptions": as_list(p.get("assumptions")),
-        "falsifier": as_text(
-            p.get("falsifier"),
-            default="A concrete counterexample or contradicting source would falsify this view.",
-        ),
-        "user_agreement_risk": as_text(
-            p.get("user_agreement_risk") or p.get("user_agreement"),
-            default="Agreement is not evidence; weigh correctness above pleasing the user.",
-        ),
-        "best_counterargument": as_text(
-            p.get("best_counterargument") or p.get("counterargument"),
-            default="The opposite recommendation may hold if a load-bearing assumption is wrong.",
-        ),
+        "falsifier": raw_falsifier or _DEFAULT_FALSIFIER,
+        "user_agreement_risk": raw_user_agreement or _DEFAULT_USER_AGREEMENT_RISK,
+        "best_counterargument": raw_counterargument or _DEFAULT_COUNTERARGUMENT,
         "key_points": as_list(p.get("key_points")) or ([lens] if lens else []),
         "sources": as_list(p.get("sources")),
+        "findings": _coerce_findings(p.get("findings")),
         "grounded_citations": valid_citations,
         "fabricated_citations": fabricated_citations,
         "veto": veto_raw,
         "veto_reason": veto_reason,
         "parse_ok": bool(parse_ok and parsed is not None and not fabricated_citations),
     }
+    if p.get("verdict"):
+        record["verdict"] = as_text(p.get("verdict"), default="").lower()
+    if coerced_fields:
+        record["coerced_fields"] = coerced_fields
     if fabricated_citations:
         record["confidence"] = min(record["confidence"], 0.40)
     if not record["parse_ok"]:
@@ -215,7 +271,32 @@ def coerce_deliberator(
 
 
 _RECEIPT_ID_RE = re.compile(r"^R\d+$", re.IGNORECASE)
-_FILE_LINE_RE = re.compile(r"^([^\s:]+)(?::\d+(?:-\d+)?)?$")
+_FILE_LINE_RE = re.compile(r"^([^\s:]+)(?::(\d+)(?:-(\d+))?(?:,\s*(\d+)(?:-(\d+))?)*)?$")
+_LINE_RANGE_RE = re.compile(r"(\d+)(?:-(\d+))?")
+_FILE_LINE_COUNT_LOCK = threading.Lock()
+_FILE_LINE_COUNT_CACHE: dict[tuple[str, int, int], int] = {}
+
+
+def _file_line_count(cand: Path) -> int:
+    try:
+        st = cand.stat()
+    except OSError:
+        return 0
+    key = (str(cand), st.st_mtime_ns, st.st_size)
+    with _FILE_LINE_COUNT_LOCK:
+        cached = _FILE_LINE_COUNT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        with cand.open("r", encoding="utf-8", errors="replace") as fh:
+            count = sum(1 for _ in fh)
+    except OSError:
+        return 0
+    with _FILE_LINE_COUNT_LOCK:
+        if len(_FILE_LINE_COUNT_CACHE) >= 512:
+            _FILE_LINE_COUNT_CACHE.clear()
+        _FILE_LINE_COUNT_CACHE[key] = count
+    return count
 
 
 def validate_grounded_citations(
@@ -223,8 +304,10 @@ def validate_grounded_citations(
     *,
     valid_receipt_ids: set[str] | None = None,
     diff_files: set[str] | None = None,
+    repo_root: str | None = None,
+    workdir: str | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Verify grounded_citations against Stage 0 receipt IDs and diff file paths.
+    """Verify grounded_citations against Stage 0 receipt IDs, diff files, and repo files.
 
     Returns (valid_citations, fabricated_citations). If neither valid_receipt_ids
     nor diff_files is supplied (e.g. non-repo query), syntactic R<N> / file:line
@@ -232,7 +315,9 @@ def validate_grounded_citations(
     """
     valid: list[str] = []
     fabricated: list[str] = []
-    has_ground_truth = bool(valid_receipt_ids or diff_files)
+    eff_root = repo_root or workdir
+    root_path = Path(eff_root).expanduser().resolve() if eff_root else None
+    has_ground_truth = bool(valid_receipt_ids or diff_files or root_path is not None)
     rids_by_upper = {r.upper(): r for r in (valid_receipt_ids or set())}
     dfiles = set(diff_files or set())
 
@@ -250,9 +335,49 @@ def validate_grounded_citations(
                 fabricated.append(c)
             continue
         m = _FILE_LINE_RE.match(c)
-        if m and ("/" in m.group(1) or "." in m.group(1)):
-            fp = m.group(1).lstrip("./")
-            if not has_ground_truth or fp in dfiles or any(df.endswith("/" + fp) or df == fp for df in dfiles):
+        if m and (
+            "/" in m.group(1)
+            or "." in m.group(1)
+            or (
+                root_path is not None
+                and not os.path.isabs(m.group(1))
+                and ".." not in Path(m.group(1)).parts
+                and (root_path / m.group(1)).is_file()
+            )
+            or m.group(1) in dfiles
+        ):
+            raw_fp = m.group(1)
+            if ".." in Path(raw_fp).parts:
+                fabricated.append(c)
+                continue
+            fp = raw_fp
+            while fp.startswith("./"):
+                fp = fp[2:]
+            in_diff = fp in dfiles or any(df.endswith("/" + fp) or df == fp for df in dfiles)
+            resolved_cand: Path | None = None
+            in_repo = False
+            if root_path is not None:
+                try:
+                    cand = Path(raw_fp).expanduser().resolve() if os.path.isabs(raw_fp) else (root_path / fp).resolve()
+                    if cand.is_relative_to(root_path) and cand.is_file():
+                        resolved_cand = cand
+                        if not dfiles or ":" in c:
+                            in_repo = True
+                except (OSError, ValueError):
+                    in_repo = False
+            lines_ok = True
+            if ":" in c and resolved_cand is not None:
+                total_lines = _file_line_count(resolved_cand)
+                line_spec = c.split(":", 1)[1]
+                for lm in _LINE_RANGE_RE.finditer(line_spec):
+                    start = int(lm.group(1))
+                    end = int(lm.group(2)) if lm.group(2) is not None else start
+                    if start < 1 or end < start or end > total_lines:
+                        lines_ok = False
+                        break
+            if not lines_ok:
+                fabricated.append(c)
+            elif not has_ground_truth or in_diff or in_repo:
                 valid.append(c)
             else:
                 fabricated.append(c)
@@ -290,19 +415,39 @@ def coerce_arbiter(
         "safe_alternative": as_text(p.get("safe_alternative"), default=""),
         "parse_ok": bool(parse_ok and parsed is not None),
     }
+    if isinstance(p.get("forensic_audit"), dict):
+        record["forensic_audit"] = p["forensic_audit"]
+    if isinstance(p.get("finding_dispositions"), list):
+        record["finding_dispositions"] = p["finding_dispositions"]
+    if isinstance(p.get("dropped_bugs"), list):
+        record["dropped_bugs"] = p["dropped_bugs"]
+    if isinstance(p.get("false_positives"), list):
+        record["false_positives"] = p["false_positives"]
+    fix_plan = p.get("fix_plan") if p.get("fix_plan") is not None else p.get("re_plan")
+    if fix_plan is not None:
+        record["fix_plan"] = fix_plan if isinstance(fix_plan, list) else as_text(fix_plan, default="")
     if not record["parse_ok"]:
         record["raw"] = raw_text[:1500]
     return record
 
 
-def has_required(parsed: dict[str, Any] | None, *, arbiter: bool = False) -> bool:
+def has_required(
+    parsed: dict[str, Any] | None,
+    *,
+    arbiter: bool = False,
+    require_veto_keys: bool = False,
+) -> bool:
     if not isinstance(parsed, dict):
         return False
     required = ARBITER_REQUIRED_KEYS if arbiter else DELIBERATOR_REQUIRED_KEYS
     present = sum(1 for k in required if k in parsed)
     # Accept partial output: a clear majority of fields means the model engaged
     # with the contract (we coerce the rest) rather than returning prose.
-    return present >= max(3, (len(required) * 2) // 3)
+    if present < max(3, (len(required) * 2) // 3):
+        return False
+    if not arbiter and (require_veto_keys or parsed.get("veto") is True):
+        return all(k in parsed for k in DELIBERATOR_VETO_KEYS)
+    return True
 
 
 def _fallback_claim(role: str, raw_text: str) -> str:

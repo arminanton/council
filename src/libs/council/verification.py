@@ -40,13 +40,19 @@ Safety posture (default-OFF; opt-in only):
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
+import re
 import shlex
+import shutil
 import subprocess
+import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -77,6 +83,7 @@ _ALLOWED_VERBS = frozenset({
 # For a few verbs the FIRST argument (subcommand) decides read-only-ness. We only
 # allow the read-only subcommands; anything else under these verbs is refused.
 _SUBCOMMAND_ALLOW = {
+    "ruff": {"check", "rule", "linter", "version"},
     "go": {"test", "vet", "build", "list", "version"},
     "cargo": {"test", "check", "clippy", "build", "fmt"},
     "npm": {"test", "run", "ci", "ls", "audit"},
@@ -117,13 +124,14 @@ class Receipt:
     stderr_tail: str
     duration_s: float
     ran_at: str
+    sandbox: str = ""
 
     @property
     def passed(self) -> bool:
         return self.status == "pass"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d = {
             "criterion_id": self.criterion_id,
             "command": self.command,
             "status": self.status,
@@ -133,6 +141,9 @@ class Receipt:
             "duration_s": round(self.duration_s, 3),
             "ran_at": self.ran_at,
         }
+        if self.sandbox:
+            d["sandbox"] = self.sandbox
+        return d
 
 
 @dataclass
@@ -220,6 +231,51 @@ def _cfg(agent: Any, attr: str, env: str, default: Any) -> Any:
 # --------------------------------------------------------------------------- #
 # allowlist validation                                                         #
 # --------------------------------------------------------------------------- #
+_PYTHON_ALLOWED_MODULES = frozenset({
+    "pytest", "unittest", "mypy", "ruff", "flake8", "pylint", "py_compile", "compileall",
+})
+_NODE_ALLOWED_FLAGS = frozenset({"--test", "--check", "--version", "-v"})
+_MAKE_ALLOWED_FLAGS_NOARG = frozenset({"-n", "-s", "-k", "-B"})
+_MAKE_ALLOWED_FLAGS_ARG: frozenset[str] = frozenset()
+_MAKE_ALLOWED_TARGETS = frozenset({"test", "check", "lint", "vet", "build", "typecheck", "fmt-check", "verify"})
+_LOCAL_VENV_BIN_RE = re.compile(r"(?:\./|(?:\.\./){1,2})?(?:\.venv|venv)/bin/[A-Za-z0-9._-]+")
+_ALLOWED_ABS_BIN_DIRS = frozenset({"/usr/bin", "/usr/local/bin", "/bin"})
+
+
+_SENSITIVE_ABS_PATHS = (
+    "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow", "/etc/sudoers", "/etc/master.passwd",
+)
+_SENSITIVE_DOT_MARKERS = (
+    "/.ssh", "/.aws", "/.gnupg", "/.gemini", "/.kube", "/.docker", "/.netrc",
+)
+_READ_PATH_CONFINED_VERBS = frozenset({
+    "cat", "head", "tail", "ls", "find", "stat", "file",
+    "grep", "rg", "egrep", "fgrep", "sed", "awk", "jq",
+    "wc", "sort", "uniq", "diff", "sha256sum", "md5sum", "cksum",
+})
+
+
+def _check_segment_path_confinement(verb: str, tokens: list[str]) -> tuple[bool, str]:
+    """Block sensitive system/user paths, home dotdirs, and parent-dir traversal in command args."""
+    for tok in tokens[1:]:
+        low_tok = tok.lower()
+        for sensitive in _SENSITIVE_ABS_PATHS:
+            if sensitive in low_tok:
+                return False, f"sensitive system path not allowlisted: {tok!r}"
+        for dot_marker in _SENSITIVE_DOT_MARKERS:
+            if dot_marker in low_tok:
+                return False, f"sensitive dotdir path not allowlisted: {tok!r}"
+        if tok.startswith("~") or tok == "/root" or tok.startswith("/root/"):
+            return False, f"home/root path reference not allowlisted: {tok!r}"
+        if tok == ".." or tok.startswith("../") or "/../" in tok or tok.endswith("/..") or tok == "\\..":
+            return False, f"parent path traversal not allowlisted: {tok!r}"
+        if re.search(r"/(?:home|users)/[^/]+/\.[^/]", tok, re.I):
+            return False, f"user hidden dotfile path not allowlisted: {tok!r}"
+        if verb in _READ_PATH_CONFINED_VERBS and tok.startswith(("/home/", "/Users/", "/etc/", "/var/", "/proc/", "/sys/")):
+            return False, f"outside-workdir absolute path not allowlisted for {verb}: {tok!r}"
+    return True, ""
+
+
 def _segment_ok(segment: str) -> tuple[bool, str]:
     """Validate ONE pipeline segment. Returns (ok, reason_if_not)."""
     try:
@@ -228,15 +284,252 @@ def _segment_ok(segment: str) -> tuple[bool, str]:
         return False, f"unparsable segment ({exc})"
     if not tokens:
         return False, "empty segment"
-    verb = os.path.basename(tokens[0])
+    cmd0 = tokens[0]
+    if "\\" in cmd0:
+        return False, f"backslash not allowed in command: {cmd0}"
+    if "/" in cmd0 and not _LOCAL_VENV_BIN_RE.fullmatch(cmd0) and os.path.dirname(cmd0) not in _ALLOWED_ABS_BIN_DIRS:
+        return False, f"path-qualified command not allowed: {cmd0}"
+    verb = os.path.basename(cmd0)
     if verb not in _ALLOWED_VERBS:
         return False, f"verb not allowlisted: {verb}"
+    if verb in {"python", "python3"}:
+        args = tokens[1:]
+        if any(
+            a in {"--init-hook", "-c", "--rcfile", "--load-plugins"}
+            or a.startswith(("--init-hook=", "--rcfile=", "--load-plugins="))
+            for a in args
+        ):
+            return False, f"{verb} inline/hook/plugin flags not allowed"
+        if args in (["--version"], ["-V"]):
+            return True, ""
+        if len(args) >= 2 and args[0] == "-m" and args[1] in _PYTHON_ALLOWED_MODULES:
+            return True, ""
+        return False, f"{verb} requires --version/-V or -m <allowlisted_module>"
+    if verb == "pylint":
+        if any(
+            a in {"--init-hook", "--rcfile", "--load-plugins"}
+            or a.startswith(("--init-hook=", "--rcfile=", "--load-plugins="))
+            for a in tokens[1:]
+        ):
+            return False, "pylint --init-hook/--rcfile/--load-plugins flag not allowed"
+    if verb == "rg":
+        if any(a in {"--pre", "--pre-glob"} or a.startswith(("--pre=", "--pre-glob=")) for a in tokens[1:]):
+            return False, "rg --pre/--pre-glob flag not allowed"
+    if verb == "node":
+        args = tokens[1:]
+        if not args or args[0] not in _NODE_ALLOWED_FLAGS:
+            return False, "node requires --test, --check, --version, or -v"
+        if any(
+            a in {"-e", "--eval", "-p", "--print", "-r", "--require", "--import", "--loader", "--experimental-loader", "--env-file"}
+            or a.startswith(("--eval=", "--require=", "--import=", "--loader=", "--experimental-loader=", "--env-file="))
+            for a in args[1:]
+        ):
+            return False, "node eval/require/loader/env-file flags not allowed"
+        return True, ""
+    if verb == "make":
+        args = tokens[1:]
+        targets: list[str] = []
+        i = 0
+        while i < len(args):
+            t = args[i]
+            if t in _MAKE_ALLOWED_FLAGS_NOARG:
+                i += 1
+            elif t in _MAKE_ALLOWED_FLAGS_ARG:
+                if i + 1 >= len(args):
+                    return False, f"make flag {t} missing argument"
+                i += 2
+            elif t.startswith("-"):
+                return False, f"make flag not allowlisted: {t}"
+            elif "=" in t:
+                return False, f"make variable override not allowlisted: {t}"
+            elif t in _MAKE_ALLOWED_TARGETS:
+                targets.append(t)
+                i += 1
+            else:
+                return False, f"make target not allowlisted: {t}"
+        if not targets:
+            return False, "make requires at least one allowlisted target"
+        return True, ""
+    if verb == "git":
+        if any(
+            a in {"-c", "--config-env", "--git-dir", "--work-tree", "--output", "--exec-path", "--upload-pack", "--receive-pack"}
+            or a.startswith(("-c", "--config-env=", "--git-dir=", "--work-tree=", "--output=", "--exec-path=", "--upload-pack=", "--receive-pack="))
+            for a in tokens[1:]
+        ):
+            return False, "git execution/config flags not allowed"
+    if verb == "find":
+        if any(a in {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"} for a in tokens[1:]):
+            return False, "find exec/delete/output flags not allowed"
+    if verb == "sed":
+        _SED_SAFE_NOARG_FLAGS = frozenset({
+            "-n", "--quiet", "--silent",
+            "-E", "-r", "--regexp-extended",
+            "-u", "--unbuffered",
+            "-z", "--null-data",
+            "--posix", "-s", "--separate",
+        })
+        script_tok = ""
+        i = 1
+        while i < len(tokens):
+            a = tokens[i]
+            if a in _SED_SAFE_NOARG_FLAGS:
+                i += 1
+                continue
+            if a in {"-l", "--line-length"}:
+                if i + 1 >= len(tokens) or not tokens[i + 1].isdigit():
+                    return False, "sed -l/--line-length requires numeric argument"
+                i += 2
+                continue
+            if a.startswith("--line-length=") and a.split("=", 1)[1].isdigit():
+                i += 1
+                continue
+            if a.startswith("-l") and len(a) > 2 and a[2:].isdigit():
+                i += 1
+                continue
+            if a.startswith("-"):
+                return False, f"sed flag not allowed: {a}"
+            if not script_tok:
+                script_tok = a
+            i += 1
+        if not script_tok:
+            return False, "sed script missing"
+        _sed_addr_re = re.compile(
+            r"^(?:\d+|\$|/(?:\\.|[^/\\])*/)(?:\s*,\s*(?:\d+|\$|\+\d+|~\d+|/(?:\\.|[^/\\])*/))?\s*!?\s*"
+        )
+        _sed_s_re = re.compile(r"s([^\w\s])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1([gipI0-9]*)")
+        _sed_y_re = re.compile(r"y([^\w\s])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1")
+        _sed_ro_re = re.compile(r"(?:p|n|d|l|P|N|D|h|H|g|G|x|=|q\s*(?:\d+)?)")
+        for raw_piece in re.split(r"[;\n{}]+", script_tok):
+            piece = raw_piece.strip()
+            if not piece:
+                continue
+            cmd = _sed_addr_re.sub("", piece, count=1).strip()
+            if not cmd:
+                continue
+            if not (_sed_s_re.fullmatch(cmd) or _sed_y_re.fullmatch(cmd) or _sed_ro_re.fullmatch(cmd)):
+                return False, "sed e/w/unsafe command not allowed"
+    if verb == "awk":
+        for a in tokens[1:]:
+            if a in {"-f", "--file", "-E", "--exec"} or a.startswith(("-f", "--file=", "-E", "--exec=")):
+                return False, "awk script/exec file flag not allowed"
+        joined_awk = " ".join(tokens[1:])
+        if re.search(r"\bsystem\s*\(", joined_awk) or "getline" in joined_awk or "|" in joined_awk or ">" in joined_awk:
+            return False, "awk system/getline/pipe/redirect not allowed"
+    if verb == "go":
+        if any(
+            a in {"-exec", "--exec", "-toolexec", "--toolexec", "-vettool", "--vettool"}
+            or a.startswith(("-exec=", "--exec=", "-toolexec=", "--toolexec=", "-vettool=", "--vettool="))
+            for a in tokens[1:]
+        ):
+            return False, "go -exec/-toolexec/-vettool flag not allowed"
     allowed_subs = _SUBCOMMAND_ALLOW.get(verb)
     if allowed_subs:  # non-empty set => the subcommand is constrained
-        sub = next((t for t in tokens[1:] if not t.startswith("-")), "")
+        sub = ""
+        k = 1
+        while k < len(tokens):
+            t = tokens[k]
+            if verb == "git":
+                if t == "-C":
+                    k += 2
+                    continue
+                if t.startswith("-C") and len(t) > 2:
+                    k += 1
+                    continue
+            if not t.startswith("-"):
+                sub = t
+                break
+            k += 1
         if sub and sub not in allowed_subs:
             return False, f"{verb} subcommand not allowlisted: {sub}"
-    return True, ""
+        if verb == "git" and sub == "branch":
+            branch_args = tokens[k + 1 :]
+            if any(
+                a in {
+                    "-f", "--force", "-d", "-D", "--delete", "-m", "-M", "--move",
+                    "-c", "-C", "--copy", "--set-upstream-to", "--unset-upstream",
+                    "--edit-description",
+                }
+                or a.startswith((
+                    "--force=", "--delete=", "--move=", "--copy=",
+                    "--set-upstream-to=", "--edit-description=",
+                ))
+                for a in branch_args
+            ):
+                return False, "git branch mutating flags not allowed"
+            has_query_flag = any(
+                a in {"--list", "-l", "--contains", "--no-contains", "--points-at", "--merged", "--no-merged"}
+                or a.startswith(("--list=", "--contains=", "--no-contains=", "--points-at=", "--merged=", "--no-merged="))
+                for a in branch_args
+            )
+            if not has_query_flag and any(not a.startswith("-") for a in branch_args):
+                return False, "git branch positional creation/rename not allowed"
+    return _check_segment_path_confinement(verb, tokens)
+
+
+def _split_shell_segments(command: str) -> list[str] | None:
+    """Split shell command on &&, ||, |, ; only outside single/double quotes."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            buf.append(ch)
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == '"':
+                in_double = False
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+        if command.startswith("&&", i) or command.startswith("||", i):
+            segments.append("".join(buf))
+            buf.clear()
+            i += 2
+            continue
+        if ch in ("|", ";"):
+            segments.append("".join(buf))
+            buf.clear()
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if escaped or in_single or in_double:
+        return None
+    segments.append("".join(buf))
+    return segments
 
 
 def validate_command(command: str) -> tuple[bool, str]:
@@ -245,14 +538,18 @@ def validate_command(command: str) -> tuple[bool, str]:
     """
     if not command or not command.strip():
         return False, "empty command"
+    if "\n" in command or "\r" in command:
+        return False, "newline/CR not allowed in verify command"
+    if re.search(r"(?<![>&])&(?![>&])", command):
+        return False, "background operator '&' not allowed"
     low = command.lower()
     for bad in _FORBIDDEN_SUBSTRINGS:
         if bad in low:
             return False, f"forbidden token: {bad.strip()!r}"
-    # split into pipeline segments and validate each leading verb
-    segments = [command]
-    for op in _SHELL_SPLIT:
-        segments = [s for seg in segments for s in seg.split(op)]
+    # split into pipeline segments (quote-aware) and validate each leading verb
+    segments = _split_shell_segments(command)
+    if segments is None:
+        return False, "unclosed quote or trailing escape in command"
     for seg in segments:
         if not seg.strip():
             continue
@@ -272,29 +569,380 @@ def _tail(text: str, cap: int) -> str:
     return "…[head truncated]…\n" + text[-cap:]
 
 
-def _scrubbed_env() -> dict[str, str]:
+def _scrubbed_env(
+    workdir: str | Path | None = None,
+    *,
+    include_workdir_venv: bool = False,
+    venv_root: str | Path | None = None,
+    ephemeral_root: str | Path | None = None,
+) -> dict[str, str]:
     """A minimal environment for the check: PATH + a handful of safe locale vars.
-    Strips credentials/tokens so a verify command can't read them out."""
-    keep = ("PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR", "PYTHONPATH",
-            "VIRTUAL_ENV", "GOPATH", "GOCACHE", "GOMODCACHE", "NODE_PATH")
+    Strips credentials/tokens/user identity so a verify command can't read them out."""
+    keep = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR",
+            "PYTHONPATH",
+            "VIRTUAL_ENV", "GOPATH", "GOCACHE", "GOMODCACHE")
+    if ephemeral_root is None:
+        keep = keep + ("HOME",)
     env = {k: os.environ[k] for k in keep if k in os.environ}
+    for strip_var in (
+        "USER", "LOGNAME", "USERNAME", "MAIL", "SUDO_USER", "SUDO_UID", "SUDO_GID", "LNAME",
+        "NODE_PATH", "PYTHONSTARTUP",
+        "PYTHONUSERBASE", "BASH_ENV", "ENV", "ZDOTDIR", "LD_PRELOAD", "LD_LIBRARY_PATH",
+        "SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_CLIENT", "SSH_CONNECTION",
+        "GH_TOKEN", "GITHUB_TOKEN", "GITLAB_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY", "GOOGLE_API_KEY", "COUNCIL_LEDGER_DIR", "COUNCIL_API_TOKEN",
+    ):
+        env.pop(strip_var, None)
+    for k in list(env):
+        if k.startswith(("AWS_", "COUNCIL_")):
+            env.pop(k, None)
+    if ephemeral_root is not None:
+        ep = Path(ephemeral_root)
+        ep_home = str(ep / "home")
+        ep_tmp = str(ep / "tmp")
+        env["HOME"] = ep_home
+        env["TMPDIR"] = ep_tmp
+        env["TEMP"] = ep_tmp
+        env["TMP"] = ep_tmp
+        env["XDG_CONFIG_HOME"] = str(ep / "home" / ".config")
+        env["XDG_CACHE_HOME"] = str(ep / "home" / ".cache")
+        env["XDG_DATA_HOME"] = str(ep / "home" / ".local" / "share")
+        env["XDG_STATE_HOME"] = str(ep / "home" / ".local" / "state")
     env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    existing_parts = [p for p in env["PATH"].split(os.pathsep) if p]
+    candidates: list[str] = []
+    venv_anchor = venv_root if venv_root is not None and str(venv_root).strip() else workdir
+    if include_workdir_venv and venv_anchor is not None and str(venv_anchor).strip():
+        wd = Path(venv_anchor).expanduser()
+        for venv_name in (".venv", "venv"):
+            venv_dir = wd / venv_name
+            bin_dir = venv_dir / "bin"
+            if (
+                venv_dir.is_dir()
+                and not venv_dir.is_symlink()
+                and bin_dir.is_dir()
+                and not bin_dir.is_symlink()
+            ):
+                env["VIRTUAL_ENV"] = str(venv_dir)
+                env.pop("PYTHONHOME", None)
+                candidates.append(str(bin_dir))
+                break
+    if sys.executable:
+        candidates.append(os.path.dirname(os.path.abspath(sys.executable)))
+    if ephemeral_root is None:
+        candidates.append(os.path.join(os.path.expanduser("~"), ".cargo", "bin"))
+    append: list[str] = []
+    seen = set(existing_parts)
+    for d in candidates:
+        if d and d not in seen and os.path.isdir(d):
+            append.append(d)
+            seen.add(d)
+    if append:
+        env["PATH"] = os.pathsep.join(existing_parts + append)
     env["AUTOPILOT_VERIFICATION"] = "1"  # let checks know they run under the harness
+    env["PYTHONDONTWRITEBYTECODE"] = "1"  # avoid polluting untracked repo state with __pycache__
     return env
 
 
-def _run_one(criterion_id: str, command: str, *, timeout: float, workdir: str, output_cap: int) -> Receipt:
+# --------------------------------------------------------------------------- #
+# Layer 2 kernel sandbox: Linux Landlock LSM + ephemeral HOME/tmp              #
+# --------------------------------------------------------------------------- #
+_LANDLOCK_CREATE_RULESET = 444
+_LANDLOCK_ADD_RULE = 445
+_LANDLOCK_RESTRICT_SELF = 446
+_LANDLOCK_RULE_PATH_BENEATH = 1
+_LANDLOCK_CREATE_RULESET_VERSION = 1 << 0
+_PR_SET_NO_NEW_PRIVS = 38
+
+
+class _LandlockRulesetAttr(ctypes.Structure):
+    _fields_ = [("handled_access_fs", ctypes.c_uint64)]
+
+
+class _LandlockPathBeneathAttr(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
+
+
+def _detect_landlock_abi() -> int:
+    """Return supported Linux Landlock ABI version (1..N), or 0 if unavailable."""
+    if not sys.platform.startswith("linux"):
+        return 0
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        abi = int(libc.syscall(_LANDLOCK_CREATE_RULESET, None, 0, _LANDLOCK_CREATE_RULESET_VERSION))
+        return abi if abi > 0 else 0
+    except Exception:
+        return 0
+
+
+def _is_safe_ro_toolchain_path(p: Path, real_home: Path) -> bool:
+    """Ensure extra toolchain/runtime prefixes never expose real $HOME root or sensitive dotdirs."""
+    try:
+        rp = p.resolve()
+    except OSError:
+        return False
+    if not rp.exists():
+        return False
+    if rp == Path("/") or rp == Path("/home") or rp == Path("/Users") or rp == real_home:
+        return False
+    s = str(rp).lower()
+    if any(m in s for m in _SENSITIVE_DOT_MARKERS):
+        return False
+    for parent in (real_home / ".local", real_home / ".cache", real_home / ".config", real_home / ".nvm"):
+        if rp == parent:
+            return False
+    return True
+
+
+def _build_landlock_preexec(
+    workdir: Path,
+    ephemeral_root: Path,
+    *,
+    venv_root: Path | None = None,
+) -> tuple[Any, int]:
+    """Return ``(preexec_fn, abi)`` enforcing Landlock filesystem isolation, or ``(None, 0)``."""
+    raw_flag = os.environ.get("COUNCIL_STAGE0_SANDBOX", "").strip().lower()
+    if raw_flag in ("0", "false", "no", "off"):
+        return None, 0
+    abi = _detect_landlock_abi()
+    if abi < 1:
+        return None, 0
+
+    fs_all = (1 << 13) - 1
+    if abi >= 2:
+        fs_all |= 1 << 13  # REFER
+    if abi >= 3:
+        fs_all |= 1 << 14  # TRUNCATE
+    fs_ro_dir = 0x0001 | 0x0004 | 0x0008  # EXECUTE | READ_FILE | READ_DIR
+    fs_ro_file = 0x0004  # READ_FILE
+    fs_rw_file = 0x0002 | 0x0004 | ((1 << 14) if abi >= 3 else 0)  # WRITE_FILE | READ_FILE | TRUNCATE
+
+    rw_entries: list[tuple[str, bool]] = []
+    for rw_dir in (workdir, ephemeral_root, Path("/dev/shm"), Path("/dev/pts")):
+        try:
+            r = rw_dir.resolve()
+            if r.is_dir():
+                rw_entries.append((str(r), True))
+        except OSError as exc:
+            logger.debug("Landlock rw_dir skipped (%s): %s", rw_dir, exc)
+    for dev_node in ("/dev/null", "/dev/zero", "/dev/urandom", "/dev/random", "/dev/tty"):
+        if os.path.exists(dev_node):
+            rw_entries.append((dev_node, False))
+
+    ro_candidates: list[Path] = [
+        Path(p)
+        for p in (
+            "/usr", "/lib", "/lib64", "/bin", "/sbin", "/opt", "/proc", "/sys",
+            "/etc/alternatives", "/etc/ssl", "/etc/ca-certificates", "/etc/ld.so.cache",
+            "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/hosts", "/etc/resolv.conf",
+            "/etc/nsswitch.conf", "/etc/localtime", "/etc/timezone", "/etc/mime.types",
+            "/etc/protocols", "/etc/services", "/etc/gitconfig", "/etc/ssl/certs",
+        )
+    ]
+    real_home = Path.home()
+    runtime_candidates: list[Path] = [
+        Path(sys.prefix),
+        Path(sys.base_prefix),
+    ]
+    if sys.executable:
+        exe_p = Path(sys.executable)
+        runtime_candidates.append(exe_p.parent.parent)
+        try:
+            runtime_candidates.append(exe_p.resolve().parent.parent)
+        except OSError as exc:
+            logger.debug("Landlock sys.executable resolve skipped: %s", exc)
+    for anchor in (workdir, venv_root):
+        if anchor is None:
+            continue
+        for vn in (".venv", "venv"):
+            py_cand = anchor / vn / "bin" / "python"
+            if py_cand.exists():
+                try:
+                    runtime_candidates.append(py_cand.resolve().parent.parent)
+                except OSError as exc:
+                    logger.debug("Landlock venv python resolve skipped (%s): %s", py_cand, exc)
+    for env_k in ("VIRTUAL_ENV", "PLAYWRIGHT_BROWSERS_PATH", "CARGO_HOME", "RUSTUP_HOME", "GOPATH", "GOMODCACHE"):
+        ev = os.environ.get(env_k, "").strip()
+        if ev:
+            runtime_candidates.append(Path(ev).expanduser())
+    for rel_cand in (".local/bin", ".nvm/versions", ".cargo/bin", ".cache/ms-playwright"):
+        runtime_candidates.append(real_home / rel_cand)
+    try:
+        from . import git_state as _git_state
+
+        git_root = _git_state.resolve_git_root(workdir)
+        if git_root is not None:
+            gr = Path(git_root).resolve()
+            wd_res = workdir.resolve()
+            rh_res = real_home.resolve()
+            if (
+                gr != wd_res
+                and wd_res.is_relative_to(gr)
+                and gr != rh_res
+                and not rh_res.is_relative_to(gr)
+                and not any(m in str(gr) for m in _SENSITIVE_DOT_MARKERS)
+            ):
+                ro_candidates.append(gr)
+    except OSError as exc:
+        logger.debug("Landlock git_root resolve skipped: %s", exc)
+    extra_raw = os.environ.get("COUNCIL_STAGE0_EXTRA_RO_PATHS", "").strip()
+    if extra_raw:
+        for part in extra_raw.split(os.pathsep):
+            if part.strip():
+                runtime_candidates.append(Path(part.strip()).expanduser())
+
+    for rc in runtime_candidates:
+        if _is_safe_ro_toolchain_path(rc, real_home):
+            ro_candidates.append(rc)
+
+    seen_ro: set[str] = set()
+    ro_entries: list[tuple[str, bool]] = []
+    for p in ro_candidates:
+        try:
+            rp = p.resolve()
+        except OSError:
+            continue
+        sp = str(rp)
+        if sp in seen_ro or not rp.exists():
+            continue
+        seen_ro.add(sp)
+        ro_entries.append((sp, rp.is_dir()))
+
+    def _preexec() -> None:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), "prctl(PR_SET_NO_NEW_PRIVS) failed")
+        ruleset = _LandlockRulesetAttr(fs_all)
+        rs_fd = libc.syscall(_LANDLOCK_CREATE_RULESET, ctypes.byref(ruleset), ctypes.sizeof(ruleset), 0)
+        if rs_fd < 0:
+            raise OSError(ctypes.get_errno(), "landlock_create_ruleset failed")
+        o_path_cloexec = os.O_PATH | os.O_CLOEXEC
+        try:
+            def _add_path(path_str: str, access_mask: int) -> None:
+                fd = os.open(path_str, o_path_cloexec)
+                try:
+                    pb = _LandlockPathBeneathAttr(access_mask, fd)
+                    if libc.syscall(_LANDLOCK_ADD_RULE, rs_fd, _LANDLOCK_RULE_PATH_BENEATH, ctypes.byref(pb), 0) != 0:
+                        raise OSError(ctypes.get_errno(), f"landlock_add_rule failed for {path_str}")
+                finally:
+                    os.close(fd)
+
+            for path_str, is_dir in rw_entries:
+                _add_path(path_str, fs_all if is_dir else fs_rw_file)
+            for path_str, is_dir in ro_entries:
+                _add_path(path_str, fs_ro_dir if is_dir else fs_ro_file)
+            if libc.syscall(_LANDLOCK_RESTRICT_SELF, rs_fd, 0) != 0:
+                raise OSError(ctypes.get_errno(), "landlock_restrict_self failed")
+        finally:
+            os.close(rs_fd)
+
+    return _preexec, abi
+
+
+_PYTHON_VENV_BINS = frozenset({
+    "pytest", "test", "ruff", "mypy", "flake8", "pylint", "pyright",
+    "black", "isort", "python", "python3", "tox", "unittest",
+})
+
+
+def _venv_binary_confined(cand: Path, venv_base: Path) -> bool:
+    """Ensure a .venv/bin/<tool> entrypoint stays confined to the venv or matching system binary."""
+    if not (cand.is_file() and os.access(cand, os.X_OK)):
+        return False
+    if not cand.is_symlink():
+        return cand.parent.resolve().is_relative_to(venv_base.resolve())
+    try:
+        resolved_cand = cand.resolve()
+    except OSError:
+        return False
+    return resolved_cand.is_relative_to(venv_base.resolve()) or (
+        resolved_cand.parent in _ALLOWED_ABS_BIN_DIRS
+        and (resolved_cand.name == cand.name or resolved_cand.name.startswith("python"))
+    )
+
+
+def resolve_confined_venv_command(
+    cmd: str,
+    sub_wd: str | Path,
+    *,
+    repo_wd: str | Path | None = None,
+    include_venv: bool | None = None,
+) -> tuple[str, bool, Path | None]:
+    """Rewrite a Python tool command to a confined .venv/bin/<tool> when safely present."""
+    bin_name = (cmd.strip().split() or [""])[0]
+    use_venv = (bin_name in _PYTHON_VENV_BINS) if include_venv is None else bool(include_venv)
+    if not (use_venv and bin_name and re.fullmatch(r"[A-Za-z0-9._-]+", bin_name)):
+        return cmd, False, None
+    sub_wd_path = Path(sub_wd).expanduser()
+    for venv_dir in (".venv", "venv"):
+        venv_base = sub_wd_path / venv_dir
+        if venv_base.is_symlink() or (venv_base / "bin").is_symlink():
+            continue
+        cand = venv_base / "bin" / bin_name
+        if _venv_binary_confined(cand, venv_base):
+            exec_cmd = re.sub(
+                r"^" + re.escape(bin_name) + r"(?=\s|$)",
+                f"./{venv_dir}/bin/{bin_name}",
+                cmd.lstrip(),
+                count=1,
+            )
+            return exec_cmd, True, sub_wd_path
+    root_path = Path(repo_wd).expanduser() if repo_wd is not None else None
+    if root_path is not None and sub_wd_path.resolve() != root_path.resolve():
+        for venv_dir in (".venv", "venv"):
+            venv_base = root_path / venv_dir
+            if venv_base.is_symlink() or (venv_base / "bin").is_symlink():
+                continue
+            cand = venv_base / "bin" / bin_name
+            if _venv_binary_confined(cand, venv_base):
+                rel_exec = os.path.relpath(cand, sub_wd_path).replace("\\", "/")
+                if re.fullmatch(r"(?:\.\./){1,2}(?:\.venv|venv)/bin/[A-Za-z0-9._-]+", rel_exec):
+                    exec_cmd = re.sub(
+                        r"^" + re.escape(bin_name) + r"(?=\s|$)",
+                        rel_exec,
+                        cmd.lstrip(),
+                        count=1,
+                    )
+                    return exec_cmd, True, root_path
+    return cmd, False, None
+
+
+def _run_one(
+    criterion_id: str,
+    command: str,
+    *,
+    timeout: float,
+    workdir: str,
+    output_cap: int,
+    include_workdir_venv: bool = False,
+    venv_root: str | Path | None = None,
+) -> Receipt:
     started = time.monotonic()
     ran_at = datetime.now(timezone.utc).isoformat()
     ok, reason = validate_command(command)
     if not ok:
         return Receipt(criterion_id, command, "refused", None, "", reason, 0.0, ran_at)
+    ephemeral_root = Path(tempfile.mkdtemp(prefix="council-stage0-"))
+    sandbox_label = "env_only"
     try:
+        for sub in ("home/.config", "home/.cache", "home/.local/share", "home/.local/state", "tmp"):
+            (ephemeral_root / sub).mkdir(parents=True, exist_ok=True)
+        env = _scrubbed_env(
+            workdir,
+            include_workdir_venv=include_workdir_venv,
+            venv_root=venv_root,
+            ephemeral_root=ephemeral_root,
+        )
+        vr_path = Path(venv_root) if venv_root is not None and str(venv_root).strip() else None
+        preexec_fn, ll_abi = _build_landlock_preexec(Path(workdir), ephemeral_root, venv_root=vr_path)
+        sandbox_label = f"landlock_v{ll_abi}" if preexec_fn is not None else "env_only"
         proc = subprocess.run(  # nosec B602 — shell=True is needed for pipelines;
             command,            # every segment is allowlist-validated above and the
             shell=True,         # forbidden-substring scan blocks redirection/subshells.
             cwd=workdir,
-            env=_scrubbed_env(),
+            env=env,
+            preexec_fn=preexec_fn,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -305,13 +953,16 @@ def _run_one(criterion_id: str, command: str, *, timeout: float, workdir: str, o
         return Receipt(
             criterion_id, command, status, proc.returncode,
             _tail(proc.stdout, output_cap), _tail(proc.stderr, output_cap), dur, ran_at,
+            sandbox=sandbox_label,
         )
     except subprocess.TimeoutExpired:
         return Receipt(criterion_id, command, "timeout", None, "", f"timed out after {timeout}s",
-                       time.monotonic() - started, ran_at)
+                       time.monotonic() - started, ran_at, sandbox=sandbox_label)
     except Exception as exc:  # noqa: BLE001 — a broken check must never crash the gate
         return Receipt(criterion_id, command, "error", None, "", str(exc)[:300],
-                       time.monotonic() - started, ran_at)
+                       time.monotonic() - started, ran_at, sandbox=sandbox_label)
+    finally:
+        shutil.rmtree(ephemeral_root, ignore_errors=True)
 
 
 def run_verifications(agent: Any, contract: Any) -> VerificationReport:

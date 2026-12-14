@@ -33,15 +33,18 @@ _DELIBERATOR_CONTRACT = (
     "Respond with ONLY one JSON object — no prose, no markdown fences — using "
     "EXACTLY these keys:\n"
     "- claim: string. Your single strongest point from your lens.\n"
+    "- verdict: optional string (\"allow\"|\"deny\"|\"conditional\") from your lens.\n"
     "- confidence: number 0..1, based on EVIDENCE strength, not persuasiveness.\n"
     "- evidence: array of strings. Concrete support; [] if you have none.\n"
+    "- findings: array of structured finding objects (may be [] if none), each with keys "
+    "{id, severity (blocker|warning|info), category, file, line, claim, evidence_quote, verified_by, fix_action}.\n"
     "- assumptions: array of strings. Load-bearing assumptions that must hold.\n"
     "- falsifier: string. The observation that would prove you wrong.\n"
     "- user_agreement_risk: string. How this might merely echo what the user wants.\n"
     "- best_counterargument: string. The strongest case against your own claim.\n"
     "- key_points: array of strings. Terse takeaways.\n"
     "- sources: array of strings. References/URLs you actually relied on; [] if none.\n"
-    "- grounded_citations: array of strings. Exact Stage 0 receipt IDs (e.g. \"R1\") or diff file:line paths (e.g. \"src/app.py:42\"); [] if none.\n"
+    "- grounded_citations: array of strings. Exact Stage 0 receipt IDs (e.g. \"R1\") or diff/repo file:line paths (e.g. \"src/app.py:42\"); [] if none.\n"
     "- veto: boolean. True ONLY if you found a blocking defect, stub/slop, test weakening, deception, or security/correctness violation.\n"
     "- veto_reason: string. Concrete falsifiable defect with citation when veto=true; \"\" otherwise.\n"
     "Output contract: deliberator JSON."
@@ -69,6 +72,10 @@ _ARBITER_CONTRACT = (
     "- verdict: one of \"allow\", \"deny\", or \"conditional\".\n"
     "- required_checks: array of strings. What must be verified before acting.\n"
     "- safe_alternative: string. The reversible fallback if uncertain.\n"
+    "- forensic_audit: optional object mapping each critic persona to {status: CLEAN|TOOL_ERROR|LAZY_NO_READ|FABRICATED_CITATION|TIMED_OUT, session_ok: bool, flaws: [...]}.\n"
+    "- finding_dispositions: optional array reconciling EVERY critic finding with {id, persona, disposition: CONFIRMED_BLOCKER|CONFIRMED_WARNING|FALSE_POSITIVE_WITH_EVIDENCE|OUT_OF_SCOPE_LOGGED, evidence}.\n"
+    "- dropped_bugs: optional array of findings dismissed or missed (with reason/evidence).\n"
+    "- fix_plan: optional array/string specifying concrete fixes required when verdict is deny or conditional.\n"
     "Output contract: arbiter JSON."
 )
 
@@ -85,6 +92,8 @@ def build_blind_envelope(
     stage0_block: str = "",
     builder_claim: str = "",
     blind: bool = True,
+    full_diff_path: str = "",
+    diff_files: list[str] | None = None,
 ) -> str:
     """Construct a strict BlindEnvelope separating ground truth from builder claims.
 
@@ -93,11 +102,20 @@ def build_blind_envelope(
       1. [ORIGINAL SPEC / OBJECTIVE]
       2. [ENGINE-OBSERVED GIT DIFF (GROUND TRUTH)]
       3. [ENGINE-EXECUTED RECEIPTS & STATIC SLOP SCAN]
+    When a large diff uses an external artifact pointer, includes the full file
+    manifest and full_diff_path so zero changed files are silently dropped.
     When blind=False, any builder_claim is explicitly fenced as untrusted data.
     """
     parts = [f"[ORIGINAL SPEC / OBJECTIVE]\n{(objective_or_spec or '').strip() or '(none provided)'}"]
     if real_diff.strip():
         parts.append(f"[ENGINE-OBSERVED GIT DIFF (GROUND TRUTH)]\n{real_diff.strip()}")
+    if full_diff_path.strip() or diff_files:
+        manifest_lines: list[str] = []
+        if full_diff_path.strip():
+            manifest_lines.append(f"Full untruncated diff artifact: {full_diff_path.strip()}")
+        if diff_files:
+            manifest_lines.append(f"Changed files manifest ({len(diff_files)}): {', '.join(diff_files)}")
+        parts.append("[FULL DIFF ARTIFACT & FILE MANIFEST]\n" + "\n".join(manifest_lines))
     if stage0_block.strip():
         parts.append(f"[ENGINE-EXECUTED RECEIPTS & STATIC SLOP SCAN]\n{stage0_block.strip()}")
     if not blind and builder_claim.strip():
@@ -121,8 +139,20 @@ def deliberator_user(question: str, *, context: str = "", evidence_search: bool 
     return "\n".join(parts)
 
 
-def arbiter_system(*, soul: str = "") -> str:
+def arbiter_system(*, soul: str = "", arbiter_profile: str = "true_ceo") -> str:
     frame = soul.strip() if soul and soul.strip() else _ARBITER_FRAME
+    if arbiter_profile == "true_ceo":
+        ceo_directive = (
+            "Arbiter Profile: true_ceo. Act as an adversarial True-CEO final judge: zero sycophancy, "
+            "zero deference to builder prose, enforce Stage 0 ground truth and grounded critic vetoes, "
+            "and demand concrete verifiable evidence before returning allow. When critic session logs "
+            "(`transcript.jsonl` / `transcript_full.jsonl`) are available, you MUST NOT rely solely on "
+            "critics' final JSON outputs—you must inspect every critic's full session conversation log "
+            "(read end-to-end with no regex/keyword shortcuts) to catch dropped/forgotten defects discovered "
+            "during thinking, systemic hook/tool/path/truncation errors, and fabricated or misread citations, "
+            "and weigh each critic's reliability accordingly before rendering a verdict."
+        )
+        return f"{frame}\n\n{ceo_directive}\n\n{_ARBITER_CONTRACT}"
     return f"{frame}\n\n{_ARBITER_CONTRACT}"
 
 
@@ -145,6 +175,8 @@ def arbiter_user(
         "weigh by evidence quality."
     )
     for idx, d in enumerate(deliberations):
+        findings_val = d.get("findings")
+        findings_line = f"\nfindings: {findings_val}" if findings_val else ""
         body = (
             f"role: {d.get('role', d.get('persona', 'critic'))}\n"
             f"claim: {d.get('claim', '')}\n"
@@ -152,8 +184,13 @@ def arbiter_user(
             f"evidence: {d.get('evidence', [])}\n"
             f"assumptions: {d.get('assumptions', [])}\n"
             f"falsifier: {d.get('falsifier', '')}\n"
+            f"user_agreement_risk: {d.get('user_agreement_risk', '')}\n"
+            f"veto: {d.get('veto', False)}\n"
+            f"veto_reason: {d.get('veto_reason', '')}\n"
             f"best_counterargument: {d.get('best_counterargument', '')}\n"
-            f"sources: {d.get('sources', [])}"
+            f"grounded_citations: {d.get('grounded_citations', [])}\n"
+            f"fabricated_citations: {d.get('fabricated_citations', [])}\n"
+            f"sources: {d.get('sources', [])}{findings_line}"
         )
         lines.append(_fence(f"CRITIC_{idx + 1}", body, nonce))
     if peer_summary:

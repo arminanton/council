@@ -40,6 +40,8 @@ def _clean_env(tmp_path, monkeypatch):
     monkeypatch.delenv("COUNCIL_GATE_PANEL", raising=False)
     monkeypatch.delenv("COUNCIL_GATE_PEER_REVIEW", raising=False)
     monkeypatch.delenv("COUNCIL_STAGE0_AUTOCHECK", raising=False)
+    monkeypatch.delenv("COUNCIL_VERIFIER_STRATEGY", raising=False)
+    monkeypatch.delenv("COUNCIL_TARGET_WORKDIR", raising=False)
 
 
 # ---------------------------------------------------------------------------
@@ -324,7 +326,7 @@ def test_sycophancy_unanimous_allow_forces_redeliberation_even_with_adversary(tm
     )
     assert res["sycophancy"]["unanimous_allow"] is True
     assert res["sycophancy"]["forced_redeliberation"] is True
-    # Initial 6 ceo_gate critics + 2 second-pass unprimed challengers (devils_advocate + premortemanalyst)
+    # Initial 6 ceo_gate critics + 2 second-pass unprimed challengers (devils_advocate + pre_mortem_analyst)
     assert len(res["deliberations"]) == 8
 
 

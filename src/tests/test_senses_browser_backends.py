@@ -29,6 +29,7 @@ def _stub_all_absent(monkeypatch):
     monkeypatch.setattr(BB, "_camoufox_lib_available", lambda: False)
     monkeypatch.setattr(BB, "_playwright_index", lambda: None)
     monkeypatch.setattr(BB, "_selenium_webdriver", lambda: None)
+    monkeypatch.setattr(BB, "_mac_safari_available", lambda **kw: (False, ""))
 
 
 def test_camofox_shim_is_preferred(monkeypatch):
@@ -90,7 +91,7 @@ def test_describe_backends_shape(monkeypatch):
     snap = BB.describe_backends()
     assert snap[BB.PLAYWRIGHT] is True
     assert snap[BB.SELENIUM] is False
-    assert set(snap) == {BB.CAMOFOX_SHIM, BB.CAMOUFOX_LIB, BB.PLAYWRIGHT, BB.SELENIUM}
+    assert set(snap) == {BB.CAMOFOX_SHIM, BB.CAMOUFOX_LIB, BB.PLAYWRIGHT, BB.SELENIUM, BB.MAC_SAFARI}
 
 
 # --------------------------------------------------------------------------- #
@@ -153,7 +154,7 @@ def wd(tmp_path):
 
 def test_camofox_driver_observes_good_page(camofox_server, wd):
     _CamofoxMock.snapshot_text = "counter value: 3 — OK"
-    spec = P.ProbeSpec(kind=P.BROWSER, target="http://example.test/page",
+    spec = P.ProbeSpec(kind=P.BROWSER, target="http://127.0.0.1/page",
                        assert_text="counter value: 3", screenshot=True, criterion_id="C1")
     r = P._run_browser_camofox(spec, camofox_server, timeout=10, workdir=wd)
     assert r.status == P.PASS
@@ -165,7 +166,7 @@ def test_camofox_driver_observes_good_page(camofox_server, wd):
 def test_camofox_driver_observes_broken_page(camofox_server, wd):
     # the rendered page does NOT contain the expected text → FAIL (source-vs-render catch)
     _CamofoxMock.snapshot_text = "counter value: 0 — handler threw"
-    spec = P.ProbeSpec(kind=P.BROWSER, target="http://example.test/page",
+    spec = P.ProbeSpec(kind=P.BROWSER, target="http://127.0.0.1/page",
                        assert_text="counter value: 3", screenshot=False, criterion_id="C1")
     r = P._run_browser_camofox(spec, camofox_server, timeout=10, workdir=wd)
     assert r.status == P.FAIL
@@ -174,7 +175,7 @@ def test_camofox_driver_observes_broken_page(camofox_server, wd):
 
 def test_camofox_driver_downgrades_on_dead_shim(wd):
     # shim URL points nowhere → the driver returns UNAVAILABLE (downgrade), never crashes
-    spec = P.ProbeSpec(kind=P.BROWSER, target="http://example.test/page",
+    spec = P.ProbeSpec(kind=P.BROWSER, target="http://127.0.0.1/page",
                        assert_text="x", criterion_id="C1")
     r = P._run_browser_camofox(spec, "http://127.0.0.1:1", timeout=2, workdir=wd)
     assert r.status == P.UNAVAILABLE
@@ -184,11 +185,34 @@ def test_camofox_driver_downgrades_on_dead_shim(wd):
 def test_run_browser_routes_to_camofox_when_detected(camofox_server, wd, monkeypatch):
     # end-to-end: when detection picks the camoufox shim, _run_browser routes to it.
     monkeypatch.setattr(P, "browser_backend",
-                        lambda: BB.BrowserBackend(BB.CAMOFOX_SHIM, detail=camofox_server,
-                                                  camofox_url=camofox_server))
+                        lambda prefer="": BB.BrowserBackend(BB.CAMOFOX_SHIM, detail=camofox_server,
+                                                            camofox_url=camofox_server))
     _CamofoxMock.snapshot_text = "hello rendered world"
-    spec = P.ProbeSpec(kind=P.BROWSER, target="http://example.test/x",
+    spec = P.ProbeSpec(kind=P.BROWSER, target="http://127.0.0.1/x",
                        assert_text="rendered", screenshot=False, criterion_id="C1")
     r = P.run_probe(spec, workdir=wd)
     assert r.status == P.PASS
     assert "[camoufox]" in r.summary
+
+
+def test_mac_safari_explicit_prefer_and_fallback(monkeypatch):
+    _stub_all_absent(monkeypatch)
+    monkeypatch.setattr(BB, "_playwright_index", lambda: "/x/playwright/index.js")
+    monkeypatch.setattr(BB, "_mac_safari_available", lambda **kw: (True, "Safari running with 1 window(s)"))
+    # Default order prefers Playwright over mac_safari so cross-platform runs stay deterministic.
+    assert BB.detect_browser_backend().kind == BB.PLAYWRIGHT
+    # Explicit prefer="mac_safari" selects mac_safari when running.
+    chosen = BB.detect_browser_backend(prefer="mac_safari")
+    assert chosen.kind == BB.MAC_SAFARI
+    assert chosen.mac_safari_driver == "Safari running with 1 window(s)"
+    assert BB.describe_backends()[BB.MAC_SAFARI] is True
+
+
+def test_mac_safari_unavailable_when_not_running(monkeypatch):
+    _stub_all_absent(monkeypatch)
+    monkeypatch.setattr(BB, "_playwright_index", lambda: "/x/playwright/index.js")
+    # If Safari is not running, explicit prefer falls through cleanly to Playwright (or NONE).
+    chosen = BB.detect_browser_backend(prefer="mac_safari")
+    assert chosen.kind == BB.PLAYWRIGHT
+    monkeypatch.setattr(BB, "_playwright_index", lambda: None)
+    assert BB.detect_browser_backend(prefer="mac_safari").kind == BB.NONE

@@ -85,6 +85,25 @@ def _read(root: str, name: str, limit: int = 20000) -> str:
         return ""
 
 
+def _has_python_tests(root: str) -> bool:
+    for dname in ("tests", "test"):
+        tdir = os.path.join(root, dname)
+        if not os.path.isdir(tdir):
+            continue
+        try:
+            for entry in os.listdir(tdir):
+                if entry.endswith(".py"):
+                    return True
+                sub = os.path.join(tdir, entry)
+                if os.path.isdir(sub):
+                    for sub_entry in os.listdir(sub):
+                        if sub_entry.endswith(".py"):
+                            return True
+        except OSError:
+            continue
+    return False
+
+
 def detect_project_checks(root: str) -> dict[str, str]:
     """Return an ordered ``{kind: command}`` map of checks detected from ``root``.
 
@@ -95,24 +114,15 @@ def detect_project_checks(root: str) -> dict[str, str]:
     """
     checks: dict[str, str] = {}
     try:
-        pyproject = _read(root, "pyproject.toml")
-        # --- Python: pytest / tox / nox ---
-        if (_exists(root, "pytest.ini", "tox.ini", "setup.cfg", "conftest.py")
-                or "pytest" in pyproject or _exists(root, "tests", "test")):
-            checks["test"] = "pytest -q"
-        if "[tool.ruff" in pyproject or _exists(root, "ruff.toml", ".ruff.toml"):
-            checks["lint"] = "ruff check ."
-        if "[tool.mypy" in pyproject or _exists(root, "mypy.ini", ".mypy.ini"):
-            checks["type"] = "mypy ."
+        # --- Rust ---
+        if _exists(root, "Cargo.toml"):
+            checks.setdefault("test", "cargo test")
+            checks.setdefault("build", "cargo check")
         # --- Go ---
         if _exists(root, "go.mod"):
             checks.setdefault("test", "go test ./...")
             checks.setdefault("build", "go build ./...")
             checks.setdefault("vet", "go vet ./...")
-        # --- Rust ---
-        if _exists(root, "Cargo.toml"):
-            checks.setdefault("test", "cargo test")
-            checks.setdefault("build", "cargo check")
         # --- Node: only when a real test script exists (avoid the npm default
         #     "no test specified" exit-1 trap) ---
         pkg = _read(root, "package.json")
@@ -129,9 +139,23 @@ def detect_project_checks(root: str) -> dict[str, str]:
                     checks.setdefault("lint", f"{mgr} run lint")
                 if scripts.get("build"):
                     checks.setdefault("build", f"{mgr} run build")
-        # --- Make targets (only the read-only-ish ones) ---
+        # --- Make targets (precede Python in native CMake/Rust/Go repos) ---
         mk = _read(root, "Makefile") or _read(root, "makefile")
-        if mk:
+        has_native_manifest = _exists(root, "CMakeLists.txt", "Cargo.toml", "go.mod")
+        if mk and has_native_manifest:
+            for tgt in ("test", "lint", "check"):
+                if re.search(rf"^{tgt}\s*:", mk, re.MULTILINE):
+                    checks.setdefault(tgt if tgt != "check" else "test", f"make {tgt}")
+        # --- Python: pytest / tox / nox ---
+        pyproject = _read(root, "pyproject.toml")
+        if _has_pytest_configured(root):
+            checks.setdefault("test", "pytest -q")
+        if "[tool.ruff" in pyproject or _exists(root, "ruff.toml", ".ruff.toml"):
+            checks.setdefault("lint", "ruff check .")
+        if "[tool.mypy" in pyproject or _exists(root, "mypy.ini", ".mypy.ini"):
+            checks.setdefault("type", "mypy .")
+        # --- Make targets (only the read-only-ish ones) ---
+        if mk and not has_native_manifest:
             for tgt in ("test", "lint", "check"):
                 if re.search(rf"^{tgt}\s*:", mk, re.MULTILINE):
                     checks.setdefault(tgt if tgt != "check" else "test", f"make {tgt}")
@@ -148,6 +172,190 @@ def detect_project_checks(root: str) -> dict[str, str]:
         else:
             logger.debug("autopilot: dropped non-allowlisted auto-check %r (%s)", cmd, _reason)
     return safe
+
+
+_SCOPED_SKIP_DIRS = frozenset({
+    ".git",
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    ".tox",
+    ".nox",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "build",
+    "dist",
+    "__pycache__",
+})
+
+
+_SUBPROJECT_MANIFESTS = (
+    "Cargo.toml",
+    "go.mod",
+    "package.json",
+    "pyproject.toml",
+    "pytest.ini",
+    "tox.ini",
+    "setup.cfg",
+    "Makefile",
+    "makefile",
+    "CMakeLists.txt",
+)
+
+_PYTHON_CONFIG_BASENAMES = frozenset({
+    "pyproject.toml",
+    "pytest.ini",
+    "tox.ini",
+    "setup.cfg",
+    "setup.py",
+    "conftest.py",
+    "mypy.ini",
+    ".mypy.ini",
+    "ruff.toml",
+    ".ruff.toml",
+})
+
+
+def _has_pytest_configured(root: str) -> bool:
+    pyproject = _read(root, "pyproject.toml")
+    return (
+        _exists(root, "pytest.ini", "tox.ini", "setup.cfg", "conftest.py")
+        or "pytest" in pyproject
+        or _has_python_tests(root)
+    )
+
+
+def _is_python_check(cmd: str) -> bool:
+    first = (cmd.strip().split() or [""])[0]
+    base = os.path.basename(first)
+    return base in {"pytest", "python", "python3", "tox", "nox", "mypy", "pyright", "ruff", "flake8", "pylint"}
+
+
+def _sub_has_python_changes(root_path: str, sub: str, changed_files: list[str]) -> bool:
+    sub_real = os.path.realpath(os.path.abspath(sub))
+    sub_prefix = sub_real.rstrip(os.sep) + os.sep
+    for rel in changed_files:
+        if not isinstance(rel, str) or not rel.strip():
+            continue
+        fp = rel.strip()
+        full = os.path.realpath(os.path.abspath(fp if os.path.isabs(fp) else os.path.join(root_path, fp)))
+        if not (full == sub_real or full.startswith(sub_prefix)):
+            continue
+        base = os.path.basename(full)
+        if full.endswith((".py", ".pyi")) or base in _PYTHON_CONFIG_BASENAMES:
+            return True
+    return False
+
+
+def detect_scoped_project_checks(
+    root: str,
+    changed_files: list[str] | None = None,
+) -> list[tuple[str, str, str]]:
+    """Detect project checks at ``root`` and in matching changed-file
+    subdirectories (falling back to depth-1 subdirs when neither ``root`` nor
+    changed-file ancestors match).
+
+    Returns a deduplicated list of ``(sub_workdir, kind, cmd)`` tuples.
+    """
+    root_path = os.path.realpath(os.path.abspath(root))
+    results: list[tuple[str, str, str]] = []
+    seen_entries: set[tuple[str, str, str]] = set()
+
+    top_checks = detect_project_checks(root_path)
+    if top_checks:
+        has_native_root = _exists(root_path, "CMakeLists.txt", "Cargo.toml", "go.mod")
+        py_changed_root = _sub_has_python_changes(root_path, root_path, changed_files) if changed_files else True
+        for kind, cmd in top_checks.items():
+            if has_native_root and not py_changed_root and _is_python_check(cmd):
+                continue
+            item = (root_path, kind, cmd)
+            if item not in seen_entries:
+                seen_entries.add(item)
+                results.append(item)
+        if has_native_root and py_changed_root and _has_pytest_configured(root_path):
+            py_item = (root_path, "test", "pytest -q")
+            if py_item not in seen_entries and _verification.validate_command("pytest -q")[0]:
+                seen_entries.add(py_item)
+                results.append(py_item)
+
+    candidate_dirs: list[str] = []
+    seen_dirs: set[str] = set()
+
+    def _add_dir(d: str) -> None:
+        ad = os.path.abspath(d)
+        if os.path.islink(ad):
+            return
+        real_ad = os.path.realpath(ad)
+        if real_ad == root_path or not real_ad.startswith(root_path + os.sep) or real_ad in seen_dirs:
+            return
+        rel_parts = os.path.relpath(real_ad, root_path).split(os.sep)
+        if any(part in _SCOPED_SKIP_DIRS for part in rel_parts):
+            return
+        if os.path.isdir(real_ad):
+            seen_dirs.add(real_ad)
+            candidate_dirs.append(real_ad)
+
+    for rel in changed_files or []:
+        if not isinstance(rel, str) or not rel.strip():
+            continue
+        fp = rel.strip()
+        full = fp if os.path.isabs(fp) else os.path.join(root_path, fp)
+        cur = os.path.abspath(full if os.path.isdir(full) else os.path.dirname(full))
+        ancestors: list[str] = []
+        while cur.startswith(root_path + os.sep):
+            ancestors.append(cur)
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        for anc in ancestors:
+            _add_dir(anc)
+
+    def _scan_sub_dirs(dirs: list[str]) -> None:
+        for sub in dirs:
+            if not _exists(sub, *_SUBPROJECT_MANIFESTS):
+                continue
+            sub_checks = detect_project_checks(sub)
+            has_native_manifest = _exists(sub, "CMakeLists.txt", "Cargo.toml", "go.mod")
+            py_changed = _sub_has_python_changes(root_path, sub, changed_files) if changed_files else True
+            for kind, cmd in sub_checks.items():
+                if has_native_manifest and not py_changed and _is_python_check(cmd):
+                    continue
+                item = (sub, kind, cmd)
+                if item not in seen_entries:
+                    seen_entries.add(item)
+                    results.append(item)
+            if has_native_manifest and py_changed and _has_pytest_configured(sub):
+                py_item = (sub, "test", "pytest -q")
+                if py_item not in seen_entries and _verification.validate_command("pytest -q")[0]:
+                    seen_entries.add(py_item)
+                    results.append(py_item)
+
+    _scan_sub_dirs(candidate_dirs)
+
+    if not results:
+        fallback_dirs: list[str] = []
+        seen_fallback = set(candidate_dirs)
+        try:
+            for entry in sorted(os.listdir(root_path)):
+                if entry in _SCOPED_SKIP_DIRS or entry.startswith("."):
+                    continue
+                cand = os.path.join(root_path, entry)
+                if os.path.islink(cand):
+                    continue
+                real_cand = os.path.realpath(cand)
+                if not real_cand.startswith(root_path + os.sep) or real_cand == root_path:
+                    continue
+                if os.path.isdir(real_cand) and real_cand not in seen_fallback:
+                    seen_fallback.add(real_cand)
+                    fallback_dirs.append(real_cand)
+        except OSError as exc:
+            logger.debug("autopilot: failed listing %s (%s)", root_path, exc)
+        _scan_sub_dirs(fallback_dirs)
+
+    return results
 
 
 # Keyword → check-kind mapping. Split into SPECIFIC keywords (name the tool/domain
@@ -205,8 +413,13 @@ def _llm_map_checks(goal_text: str, criteria: list, checks: dict[str, str],
     only from the detected ``checks`` commands. Returns {} on any failure, so the
     deterministic keyword mapper governs. Never raises."""
     try:
-        from .council_gate import _aux_call, _extract_json  # type: ignore
+        from .client import call_model
+        from .config import load_config, runtime_provider
+        from .parsing import extract_json_object
 
+        cfg = load_config()
+        provider, default_model = runtime_provider(cfg)
+        model = council_model or default_model
         crit_lines = "\n".join(f"- {c.id}: {c.text}" for c in criteria)
         cmd_lines = "\n".join(f"- {k}: {v}" for k, v in checks.items())
         sys = (
@@ -216,11 +429,8 @@ def _llm_map_checks(goal_text: str, criteria: list, checks: dict[str, str],
             '"pytest -q"}]}. Use a command verbatim from the list; do not invent one.'
         )
         user = f"GOAL:\n{goal_text[:1500]}\n\nCRITERIA:\n{crit_lines}\n\nAVAILABLE COMMANDS:\n{cmd_lines}"
-        content = _aux_call(
-            [{"role": "system", "content": sys}, {"role": "user", "content": user}],
-            model=council_model, max_tokens=500, timeout=60,
-        )
-        data = _extract_json(content) or {}
+        resp = call_model(sys, user, provider=provider, model=model, max_tokens=500)
+        data = extract_json_object(resp.text) or {}
         allowed = set(checks.values())
         out: dict[str, str] = {}
         for item in (data.get("map") or []):

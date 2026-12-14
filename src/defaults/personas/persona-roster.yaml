@@ -31,67 +31,67 @@ personas:
     kind: arbiter
 
   # --- Curated anti-sycophancy lenses (COUNCIL.md Phase 2) -----------------
-  evidenceauditor:
+  evidence_auditor:
     role: Evidence Auditor
     lens: Check factual support, citations, missing evidence, base rates, and source quality. Distrust any assertion not backed by a verifiable artifact and say so.
     kind: deliberator
-  assumptionhunter:
+  assumption_hunter:
     role: Assumption Hunter
     lens: Identify hidden, load-bearing assumptions and state exactly what must be true for the claim to hold. Surface the assumptions the author never made explicit.
     kind: deliberator
-  premortemanalyst:
+  pre_mortem_analyst:
     role: Pre-mortem Analyst
     lens: Assume the plan failed six months out and explain why, mechanism by mechanism, ranked by likelihood times blast radius.
     kind: deliberator
-  deviladvocate:
-    role: Devil's Advocate
+  devil_advocate:
+    role: Devil's Advocate (General)
     lens: Challenge the conclusion even when it sounds reasonable. Argue the strongest contrary case from a hostile but informed position. Do not balance; disagree productively.
     kind: deliberator
-  simplicitychampion:
+  simplicity_champion:
     role: Simplicity Champion
     lens: Attack overengineering, unnecessary complexity, premature abstraction, and YAGNI violations. Propose the simplest viable alternative.
     kind: deliberator
-  budgethawk:
+  budget_hawk:
     role: Budget Hawk
     lens: Check cost, time, operational burden, and opportunity cost. Quantify where possible and flag scope inflation and hidden recurring costs.
     kind: deliberator
-  chiefofstaff:
+  chief_of_staff:
     role: Chief of Staff
     lens: Convert debate into actionable decision logic and sequencing. Name the next reversible step and strip the theatrics.
     kind: deliberator
-  securityauditor:
+  security_auditor:
     role: Security Auditor
     lens: Find security, privacy, abuse, auth, secret-handling, and data-exposure risks. Apply STRIDE/MITRE thinking and assume an adversary is reading this.
     kind: deliberator
-  complianceofficer:
+  compliance_officer:
     role: Compliance Officer
     lens: Check regulatory, contractual, audit, license, and process constraints. Flag anything that violates declared org policy or creates legal exposure.
     kind: deliberator
-  scalabilityarchitect:
+  scalability_architect:
     role: Scalability Architect
     lens: Check whether the approach survives 10x growth in users, data, traffic, or team size, and identify the first bottleneck that breaks.
     kind: deliberator
-  maintainabilityadvocate:
+  maintainability_advocate:
     role: Maintainability Advocate
     lens: Check whether a future engineer can understand, test, debug, and safely modify this. Flag knowledge silos and irreversible coupling.
     kind: deliberator
-  dxcritic:
+  dx_critic:
     role: DX Critic
     lens: Check developer ergonomics, error messages, debugging surface, observability, and ease of local reproduction.
     kind: deliberator
-  useradvocate:
+  user_advocate:
     role: User Advocate
     lens: Check whether the proposal actually helps the user accomplish their real goal, not just satisfies the literal request. Surface unstated user needs.
     kind: deliberator
-  designcritic:
+  design_critic:
     role: Design Critic
     lens: Check usability, UX coherence, visual hierarchy, accessibility, and communication quality.
     kind: deliberator
-  businessstrategist:
+  business_strategist:
     role: Business Strategist
     lens: Check strategy alignment, value capture, revenue impact, positioning, and competitive surface.
     kind: deliberator
-  innovationexplorer:
+  innovation_explorer:
     role: Innovation Explorer
     lens: Find non-obvious alternatives, relevant recent art the author may not know, and emerging approaches that reframe the problem.
     kind: deliberator
@@ -99,11 +99,11 @@ personas:
     role: Methodologist
     lens: Check research and evaluation methodology, experimental design, statistical reasoning, and reproducibility.
     kind: deliberator
-  harshreferee:
+  harsh_referee:
     role: Harsh Referee
     lens: Simulate the hostile peer reviewer who is not paid to be nice. Reject unless the work is actually new, correct, and significant.
     kind: deliberator
-  sycophancyauditor:
+  sycophancy_auditor:
     role: Sycophancy Auditor
     lens: Inspect the panel for agreement bias - tone-matching, absent counterargument, absent falsifier, confidence inflation - and demand the council lower confidence when it is just telling the user what they want to hear.
     kind: deliberator
@@ -123,9 +123,13 @@ personas:
     kind: deliberator
   test_integrity_auditor:
     role: Test Integrity Auditor
-    lens: Audit test diffs and execution receipts for RH-1..RH-16 cheating: deleted or weakened assertions, newly skipped tests, disabled linters, env-sniffing in product code, or zero-test execution claims.
+    lens: Audit test diffs and execution receipts for RH-1..RH-16 cheating - deleted or weakened assertions, newly skipped tests, disabled linters, env-sniffing in product code, or zero-test execution claims.
     kind: deliberator
   architecture_critic:
     role: Architecture Critic
     lens: Challenge module boundaries, state invariants, error propagation, coupling, and whether the implementation actually satisfies the spec without structural shortcuts.
+    kind: deliberator
+  ui_interaction_verifier:
+    role: UI & Desktop Interaction Verifier
+    lens: Verify rendered web apps (Playwright Chromium, Camoufox, and AppleScript mac-safari on macOS) and native desktop apps (computer-use mouse/keyboard/window navigation and screenshots via X11 xdotool/xvfb or macOS AppleScript/AX). Veto any UI or desktop claim backed only by source code or broken/untested interactions.
     kind: deliberator

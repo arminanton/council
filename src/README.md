@@ -64,32 +64,35 @@ $COUNCIL_SRC/bin/council query "Should we auto-merge any PR that passes CI?" --m
 
 ## 🎛️ Modes, panels, presets
 
-- **Modes:** `standard` → `truth` (3 critics), `fast` → `skeptic`+arbiter,
-  `deep` → 4 critics + a second arbiter pass.
-- **Named panels:** `anti_sycophancy`, `architecture`, `ship_gate`,
+- **Modes:** `standard` → `truth` (7 critics), `fast` → `fast` (6 critics),
+  `deep` → `deep` (7 critics + a second arbiter pass).
+- **Named panels (10 total, all >= 6 critics):** `truth`, `fast`, `deep`,
+  `anti_sycophancy`, `architecture`, `ship_gate`, `ship_gate_audited`, `ceo_gate`,
   `product_strategy`, `research_review`.
-- **Presets** (`--preset` / `preset=`): `adversarial`, `architecture`,
-  `security`, `product`, `research`, `balanced`.
+- **Presets (8 aliases via `--preset` / `preset=`):** `balanced`, `security`,
+  `audited`, `ceo`, `arch`, `product`, `research`, `adversarial`.
 - **Explicit:** `--personas a,b,c` or `--panel <name>`.
 
-> ⚖️ Default mode is **bounded**: `standard` runs the small `truth` panel, never
-> every registered persona, even though the roster ships 24 personas.
+> ⚖️ Default mode is **bounded**: `standard` runs the bounded `truth` panel,
+> never every registered persona, even though the roster ships 30 personas.
 
 ## 🎭 Roster
 
-**5 core personas** (advocate, skeptic, oracle, contrarian, arbiter) plus **19
-curated anti-sycophancy lenses**.
+**5 core personas** (advocate, skeptic, oracle, contrarian, arbiter) plus **25
+curated anti-sycophancy, code-gate, and UI/desktop verification lenses**.
 
 <details>
-<summary><b>See the full 24-persona roster</b></summary>
+<summary><b>See the full 30-persona roster</b></summary>
 
 <br/>
 
-Evidence auditor · assumption hunter · pre-mortem analyst · devil's advocate ·
-simplicity champion · budget hawk · chief of staff · security auditor ·
-compliance officer · scalability architect · maintainability advocate · DX
-critic · user advocate · design critic · business strategist · innovation
-explorer · methodologist · harsh referee · sycophancy auditor.
+Evidence auditor · assumption hunter · pre-mortem analyst · devil's advocate
+(general + code-gate) · simplicity champion · budget hawk · chief of staff ·
+security auditor · compliance officer · scalability architect · maintainability
+advocate · DX critic · user advocate · design critic · business strategist ·
+innovation explorer · methodologist · harsh referee · sycophancy auditor ·
+security investigator · slop & stub hunter · test integrity auditor ·
+architecture critic · UI & desktop interaction verifier.
 
 Full lens definitions live in `defaults/personas/persona-roster.yaml`; the main
 [README](../README.md#-the-personas) documents what each one catches.

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import threading
 import time
@@ -34,6 +35,8 @@ from pathlib import Path
 from typing import Any
 
 from .paths import get_paths
+
+logger = logging.getLogger(__name__)
 
 
 class CouncilCancelled(Exception):
@@ -111,10 +114,91 @@ def _canonical(value: Any) -> Any:
     return value
 
 
+# Note: server._INPROCESS_STATEFUL_TOOLS routes prepare_blind_envelope and
+# adjudicate_verdicts in-process (bypassing daemon delegation), while runstore
+# retains them here as defense-in-depth so direct runstore.job_key() callers
+# still hash live repo state.
+_STATEFUL_TOOLS = frozenset({
+    "query",
+    "gate",
+    "review_diff",
+    "preflight",
+    "review_claim",
+    "evaluate",
+    "prepare_blind_envelope",
+    "adjudicate_verdicts",
+})
+
+
 def job_key(tool: str, args: dict[str, Any]) -> str:
     """Stable content hash identifying a run by its inputs."""
+    norm_args = _canonical(args or {})
+    body: dict[str, Any] = {"tool": tool, "args": norm_args}
+    sid = str(
+        (args or {}).get("session_id")
+        or os.environ.get("COUNCIL_SESSION_ID")
+        or os.environ.get("AGY_CONVERSATION_ID")
+        or ""
+    ).strip()
+    if sid:
+        body["session_id"] = sid
+    if tool in _STATEFUL_TOOLS and (
+        tool != "query"
+        or bool((args or {}).get("stage0"))
+        or bool(str((args or {}).get("workdir") or (args or {}).get("repo_path") or "").strip())
+    ):
+        import uuid
+        from .git_state import compute_git_state_hash, compute_nongit_dir_hash, resolve_git_root
+
+        repo_dir = str((args or {}).get("repo_path") or (args or {}).get("workdir") or "").strip()
+        if not repo_dir and os.environ.get("COUNCIL_IN_DAEMON") != "1":
+            repo_dir = os.environ.get("COUNCIL_TARGET_WORKDIR", "").strip() or os.getcwd()
+        git_root = resolve_git_root(repo_dir) if repo_dir else None
+        live_hash = (
+            compute_git_state_hash(git_root)
+            if git_root
+            else (compute_nongit_dir_hash(repo_dir) if repo_dir else "")
+        )
+        if not live_hash:
+            live_hash = f"uncached:{uuid.uuid4().hex}"
+        body["state"] = {
+            "repo_dir": repo_dir,
+            "git_root": git_root or "",
+            "live_hash": live_hash,
+            "env": {
+                k: os.environ.get(k)
+                for k in (
+                    "COUNCIL_STAGE0_AUTOCHECK",
+                    "COUNCIL_UI_URL",
+                    "COUNCIL_SYCOPHANCY_THRESHOLD",
+                    "COUNCIL_ALLOW_SYNTHETIC_DIFF",
+                    "COUNCIL_GATE_MODE",
+                    "COUNCIL_GATE_PANEL",
+                    "COUNCIL_GATE_PEER_REVIEW",
+                    "COUNCIL_PROVIDER",
+                    "COUNCIL_MODEL",
+                    "COUNCIL_ARBITER_MODEL",
+                    "COUNCIL_ARBITER_PROVIDER",
+                    "COUNCIL_BUILDER_MODEL",
+                    "COUNCIL_DELIBERATOR_MODEL",
+                    "COUNCIL_VERIFIER_STRATEGY",
+                    "COUNCIL_STAGE0_CHECK_TIMEOUT",
+                    "COUNCIL_VERDICT_TTL_SECONDS",
+                    "AUTOPILOT_VERIFICATION_EXEC",
+                    "COUNCIL_LEDGER_DIR",
+                    "COUNCIL_TARGET_WORKDIR",
+                    "COUNCIL_SESSION_ID",
+                    "AGY_CONVERSATION_ID",
+                    "COUNCIL_STAGE0_SANDBOX",
+                    "COUNCIL_STAGE0_EXTRA_RO_PATHS",
+                    "COUNCIL_NONGIT_MAX_FILES",
+                    "COUNCIL_NONGIT_MAX_BYTES",
+                    "COUNCIL_VERIFIER_CHECK_TIMEOUT",
+                )
+            },
+        }
     payload = json.dumps(
-        {"tool": tool, "args": _canonical(args or {})},
+        body,
         sort_keys=True,
         ensure_ascii=False,
         default=str,
@@ -155,6 +239,19 @@ class RunState:
     cancel_reason: str = ""
     _cancel: threading.Event = field(default_factory=threading.Event, repr=False)
     _done: threading.Event = field(default_factory=threading.Event, repr=False)
+    _pid_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def add_child_pid(self, pid: int) -> None:
+        with self._pid_lock:
+            self.child_pids.add(pid)
+
+    def discard_child_pid(self, pid: int) -> None:
+        with self._pid_lock:
+            self.child_pids.discard(pid)
+
+    def snapshot_child_pids(self) -> list[int]:
+        with self._pid_lock:
+            return sorted(self.child_pids)
 
     @property
     def age(self) -> float:
@@ -186,7 +283,7 @@ class RunState:
             "provider": self.provider,
             "model": self.model,
             "pid": self.pid,
-            "child_pids": sorted(self.child_pids),
+            "child_pids": self.snapshot_child_pids(),
             "cancelled": self.is_cancelled(),
             "cancel_reason": self.cancel_reason,
         }
@@ -201,8 +298,8 @@ class RunStore:
         self._dir = runs_dir or (get_paths().workspace / "runs")
         try:
             self._dir.mkdir(parents=True, exist_ok=True)
-        except Exception:
-            pass
+        except OSError as exc:
+            logger.warning("runstore: failed creating runs dir %s (%s)", self._dir, exc)
 
     # ---- disk cache ---------------------------------------------------- #
     def _path(self, key: str) -> Path:
@@ -214,36 +311,37 @@ class RunStore:
             if not p.exists():
                 return None
             data = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+            logger.debug("runstore: ignoring unreadable cache file %s: %s", p, exc)
             return None
         if time.time() - float(data.get("cached_at", 0)) > result_ttl():
             return None
-        if data.get("status") not in ("done", "error"):
+        if data.get("status") != "done":
             return None
         return data
 
     def _save_cached(self, st: RunState) -> None:
         try:
             tmp = self._path(st.key).with_suffix(".json.tmp")
-            tmp.write_text(
-                json.dumps(
-                    {
-                        "key": st.key,
-                        "tool": st.tool,
-                        "mode": st.mode,
-                        "status": st.status,
-                        "result": st.result,
-                        "error": st.error,
-                        "cached_at": time.time(),
-                        "started_wall": st.started_wall,
-                    },
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
+            payload = json.dumps(
+                {
+                    "key": st.key,
+                    "tool": st.tool,
+                    "mode": st.mode,
+                    "status": st.status,
+                    "result": st.result,
+                    "error": st.error,
+                    "cached_at": time.time(),
+                    "started_wall": st.started_wall,
+                },
+                ensure_ascii=False,
             )
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
             os.replace(tmp, self._path(st.key))
-        except Exception:
-            pass
+        except OSError as exc:
+            logger.debug("runstore: failed saving cached run %s (%s)", st.key, exc)
 
     # ---- lifecycle ----------------------------------------------------- #
     def get_or_create(self, tool: str, args: dict[str, Any]) -> tuple[RunState, bool]:
@@ -292,7 +390,7 @@ class RunStore:
             st.status = status or ("error" if error else "done")
             st.updated = time.monotonic()
             st._done.set()
-            if st.status in ("done", "error"):
+            if st.status == "done":
                 self._save_cached(st)
 
     def cancel(self, key: str, reason: str = "supervisor") -> bool:
@@ -302,7 +400,7 @@ class RunStore:
                 return False
             st.cancel_reason = reason
             st._cancel.set()
-            pids = list(st.child_pids)
+            pids = st.snapshot_child_pids()
         for pid in pids:
             _safe_kill(pid)
         return True
@@ -362,10 +460,11 @@ class RunStore:
                     if time.time() - float(data.get("cached_at", 0)) > ttl:
                         p.unlink()
                         removed += 1
-                except Exception:
+                except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError) as exc:
+                    logger.debug("runstore: cleanup_disk skipped %s: %s", p, exc)
                     continue
-        except Exception:
-            pass
+        except OSError as exc:
+            logger.debug("runstore: cleanup_disk failed to scan %s: %s", self._dir, exc)
         return removed
 
 

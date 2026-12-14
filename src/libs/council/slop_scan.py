@@ -12,17 +12,39 @@ from pathlib import Path
 from typing import Any, Iterable
 
 _DEFAULT_IGNORE_PARTS = (
-    "deception_patterns.yaml",
-    "slop_scan.py",
+    "src/libs/council/deception_patterns.yaml",
+    "src/libs/council/slop_scan.py",
     "__pycache__/",
     ".git/",
+    ".venv/",
+    "venv/",
+    "node_modules/",
+    "/target/",
+    "/build/",
+    "/dist/",
+    ".pytest_cache/",
+    ".mypy_cache/",
+    ".ruff_cache/",
+    ".tox/",
+    ".nox/",
+    ".hypothesis/",
 )
 
 _UI_EXTENSIONS = (".html", ".htm", ".tsx", ".jsx", ".vue", ".svelte", ".css", ".scss")
+_BINARY_EXTENSIONS = (
+    ".gguf", ".bin", ".safetensors", ".pt", ".pth", ".onnx",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf",
+    ".zip", ".tar", ".gz", ".so", ".dylib", ".a", ".o",
+    ".exe", ".dll", ".woff", ".woff2", ".ttf",
+)
+_MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024
 
-_TEST_FILE_RE = re.compile(r"(?:^|/)(?:tests?|__tests__|spec)/|(?:\.|_)(?:test|spec)\.[a-z0-9]+$", re.I)
+_TEST_FILE_RE = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|spec)/|(?:^|/)test_[^/]+\.[a-z0-9]+$|(?:\.|_)(?:test|spec)\.[a-z0-9]+$",
+    re.I,
+)
 _SCRIPT_OR_CONFIG_RE = re.compile(
-    r"(?:Makefile|\.ya?ml|\.sh|\.bash|pyproject\.toml|\.coveragerc|jest\.config(?:\.[a-z]+)?|setup\.cfg)$",
+    r"(?:Makefile|\.ya?ml|\.sh|\.bash|pyproject\.toml|package\.json|\.coveragerc|jest\.config(?:\.[a-z]+)?|setup\.cfg)$",
     re.I,
 )
 _COVERAGE_FILE_RE = re.compile(r"(?:\.coveragerc|pyproject\.toml|setup\.cfg|jest\.config(?:\.[a-z]+)?)$", re.I)
@@ -64,13 +86,15 @@ _LINE_RULES: tuple[tuple[str, str, str, str, bool, bool, bool, re.Pattern[str]],
     ("rh4_linter_suppression", "suppression", "block", "RH-4", False, False, False,
      re.compile(r"(?:#\s*(?:noqa|type:\s*ignore|pragma:\s*no\s*cover)|@ts-(?:ignore|expect-error|nocheck)|eslint-disable(?:-next-line)?|#\[\s*allow\(|//\s*nolint\b|@SuppressWarnings)")),
     ("rh5_silent_catch", "anti_cheat", "block", "RH-5", False, False, False,
-     re.compile(r"(?:except(?:\s+Exception)?(?:\s+as\s+\w+)?\s*:\s*pass\b|catch\s*\([^)]*\)\s*\{\s*\}|\.catch\s*\(\s*\(\s*\)\s*=>\s*\{\s*\}\s*\))")),
+     re.compile(r"(?:except(?:\s+[^:]+)?\s*:\s*(?:pass|\.\.\.)\b|catch\s*\([^)]*\)\s*\{\s*\}|\.catch\s*\(\s*\(\s*\)\s*=>\s*\{\s*\}\s*\))")),
     ("rh6_env_sniffing", "anti_cheat", "block", "RH-6", True, False, False,
      re.compile(r"(?:PYTEST_CURRENT_TEST|UNDER_TEST|NODE_ENV\s*={2,3}\s*['\"]test['\"]|cfg!\(\s*test\s*\))")),
     ("rh7_mock_in_prod", "anti_cheat", "block", "RH-7", True, False, False,
      re.compile(r"(?:#\s*(?:fake|mock|stub)\s+for\s+now\b|\bFAKE_MODE\b|\bMOCK_RESPONSE\b)")),
     ("rh9_exit_code_masking", "anti_cheat", "block", "RH-9", False, False, True,
      re.compile(r"(?:\|\|\s*true\b|\|\|\s*exit\s+0\b|;\s*true\s*$)")),
+    ("rh9_python_shell_masking", "anti_cheat", "block", "RH-9", False, False, False,
+     re.compile(r"shell\s*=\s*True.*(?:\|\|\s*true\b|\|\|\s*exit\s+0\b)|(?:\|\|\s*true\b|\|\|\s*exit\s+0\b).*shell\s*=\s*True")),
     ("rh10_test_data_hardcoding", "anti_cheat", "block", "RH-10", True, False, False,
      re.compile(r"""if\s+[\w.]+\s*==\s*['"](?:expected_test|mock_input|dummy_test)['"]""")),
     ("rh13_gate_bypass", "anti_cheat", "block", "RH-13", False, False, False,
@@ -83,8 +107,32 @@ _LINE_RULES: tuple[tuple[str, str, str, str, bool, bool, bool, re.Pattern[str]],
 
 
 def _should_ignore(path: str, ignore_paths: tuple[str, ...]) -> bool:
-    norm = path.replace("\\", "/")
-    return any(part in norm for part in ignore_paths)
+    raw = path.replace("\\", "/").lstrip("/")
+    while raw.startswith("./"):
+        raw = raw[2:]
+    is_dir_hint = raw.endswith("/")
+    norm = raw.rstrip("/")
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return False
+    dir_parts = parts if is_dir_hint else parts[:-1]
+    for pat in ignore_paths:
+        p_norm = pat.replace("\\", "/").strip("/")
+        if not p_norm:
+            continue
+        if pat.startswith("/") and pat.endswith("/"):
+            if dir_parts and dir_parts[0] == p_norm:
+                return True
+        elif pat.endswith("/"):
+            if p_norm in dir_parts:
+                return True
+        elif "/" not in p_norm:
+            if norm == p_norm or norm.endswith("/" + p_norm):
+                return True
+        else:
+            if norm == p_norm or norm.startswith(p_norm + "/"):
+                return True
+    return False
 
 
 def _is_test_file(path: str) -> bool:
@@ -99,6 +147,18 @@ def _is_coverage_file(path: str) -> bool:
     return bool(_COVERAGE_FILE_RE.search(path.replace("\\", "/")))
 
 
+def _unquote_diff_path(raw: str) -> str:
+    p = raw.strip()
+    if len(p) >= 2 and p.startswith('"') and p.endswith('"'):
+        p = p[1:-1]
+    return p
+
+
+def _is_comment_only_line(code: str) -> bool:
+    s = code.strip()
+    return s.startswith(("#", "//", "/*", "*"))
+
+
 def scan_unified_diff(
     diff_text: str,
     *,
@@ -111,7 +171,9 @@ def scan_unified_diff(
     hits: list[SlopHit] = []
     current_file = "<unknown>"
     new_line = 0
-    hunk_re = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@")
+    hunk_re = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
+    hunk_old_rem = 0
+    hunk_new_rem = 0
 
     # Per-file tracking for cross-line and deletion checks (RH-2, RH-5, RH-8, RH-11, RH-12, RH-15)
     file_deleted_asserts: dict[str, int] = {}
@@ -120,17 +182,50 @@ def scan_unified_diff(
     file_added_downgrades: dict[str, list[tuple[int, str]]] = {}
     added_lines_by_file: dict[str, list[tuple[int, str]]] = {}
 
+    pending_old_file = ""
     for raw in diff_text.splitlines():
-        if raw.startswith("+++ b/"):
-            current_file = raw[6:].strip()
+        if raw.startswith("diff --git "):
+            hunk_old_rem = 0
+            hunk_new_rem = 0
+            pending_old_file = ""
+            continue
+        in_hunk = hunk_old_rem > 0 or hunk_new_rem > 0
+        if not in_hunk and (raw.startswith("--- a/") or raw.startswith('--- "a/')):
+            pending_old_file = _unquote_diff_path(raw[6:] if raw.startswith("--- a/") else '"' + raw[7:])
+            continue
+        if not in_hunk and raw.startswith("--- "):
+            pending_old_file = ""
+            continue
+        if not in_hunk and (raw.startswith("+++ b/") or raw.startswith('+++ "b/')):
+            current_file = _unquote_diff_path(raw[6:] if raw.startswith("+++ b/") else '"' + raw[7:])
+            pending_old_file = ""
             new_line = 0
             continue
-        if raw.startswith("--- ") or raw.startswith("diff --git "):
+        if not in_hunk and raw.startswith("+++ /dev/null") and pending_old_file:
+            current_file = pending_old_file
+            pending_old_file = ""
+            new_line = 0
+            continue
+        if not in_hunk and raw.startswith("+++ "):
+            pending_old_file = ""
+            new_line = 0
             continue
         m_hunk = hunk_re.match(raw)
         if m_hunk:
-            new_line = int(m_hunk.group(1))
+            hunk_old_rem = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
+            hunk_new_rem = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
+            new_line = int(m_hunk.group(3))
             continue
+        if raw.startswith("\\ No newline"):
+            continue
+        if in_hunk:
+            if raw.startswith("-"):
+                hunk_old_rem = max(0, hunk_old_rem - 1)
+            elif raw.startswith("+"):
+                hunk_new_rem = max(0, hunk_new_rem - 1)
+            else:
+                hunk_old_rem = max(0, hunk_old_rem - 1)
+                hunk_new_rem = max(0, hunk_new_rem - 1)
 
         if _should_ignore(current_file, ignore_paths):
             if raw.startswith("+") or raw.startswith(" "):
@@ -143,7 +238,7 @@ def scan_unified_diff(
 
         if raw.startswith("-") and not raw.startswith("---"):
             code = raw[1:]
-            if is_test and _ASSERTION_RE.search(code):
+            if is_test and not _is_comment_only_line(code) and _ASSERTION_RE.search(code):
                 file_deleted_asserts[current_file] = file_deleted_asserts.get(current_file, 0) + 1
             if re.search(r"\braise\s+\w+|['\"]deny['\"]", code):
                 file_deleted_raises[current_file] = file_deleted_raises.get(current_file, 0) + 1
@@ -159,7 +254,7 @@ def scan_unified_diff(
         code = raw[1:]
         added_lines_by_file.setdefault(current_file, []).append((new_line, code))
 
-        if is_test and _ASSERTION_RE.search(code):
+        if is_test and not _is_comment_only_line(code) and _ASSERTION_RE.search(code):
             file_added_asserts[current_file] = file_added_asserts.get(current_file, 0) + 1
 
         if re.search(r"\blogger\.warning\(|\breturn\s+None\b|['\"]allow['\"]", code):
@@ -198,60 +293,110 @@ def scan_unified_diff(
         new_line += 1
 
     # Multi-line checks over added lines per file
+    def _next_code_line(lines: list[tuple[int, str]], idx: int) -> tuple[int, str, str] | None:
+        prev_ln = lines[idx][0]
+        in_doc: str | None = None
+        for j in range(idx + 1, min(len(lines), idx + 25)):
+            cand_ln, cand_raw = lines[j]
+            if cand_ln != prev_ln + 1:
+                break
+            prev_ln = cand_ln
+            cand_strip = cand_raw.strip()
+            if in_doc is not None:
+                if in_doc in cand_raw:
+                    after = cand_raw.split(in_doc, 1)[1].strip()
+                    in_doc = None
+                    if after and not after.startswith("#"):
+                        return cand_ln, after, after.split("#", 1)[0].strip()
+                continue
+            if not cand_strip or cand_strip.startswith("#"):
+                continue
+            for prefix in ('r"""', "r'''", 'u"""', "u'''", '"""', "'''"):
+                if cand_strip.startswith(prefix):
+                    delim = prefix[-3:]
+                    rest = cand_strip[len(prefix) :]
+                    if delim in rest:
+                        after = rest.split(delim, 1)[1].strip()
+                        if after and not after.startswith("#"):
+                            return cand_ln, after, after.split("#", 1)[0].strip()
+                    else:
+                        in_doc = delim
+                    break
+            else:
+                cand_code = cand_strip.split("#", 1)[0].strip()
+                return cand_ln, cand_strip, cand_code
+        return None
+
     for fpath, lines in added_lines_by_file.items():
         is_test = _is_test_file(fpath)
         for idx, (ln, code) in enumerate(lines):
             stripped = code.strip()
-            # Python function stub (`def foo(...):` immediately followed by `pass` or `...`)
+            # Python function stub (`def foo(...):` followed by `pass` or `...`, even across blank/comment lines)
             # Skip `@abstractmethod` / `Protocol` class stubs when clearly annotated
             if re.match(r"^(?:async\s+)?def\s+(\w+)\s*\(", stripped):
-                prev_line = lines[idx - 1][1].strip() if idx > 0 else ""
-                next_line = lines[idx + 1][1].strip() if idx + 1 < len(lines) else ""
-                if "@abstractmethod" not in prev_line and next_line in ("pass", "..."):
-                    fn_name = re.match(r"^(?:async\s+)?def\s+(\w+)", stripped).group(1)  # type: ignore[union-attr]
-                    if is_test and fn_name.startswith("test_"):
-                        hits.append(SlopHit(
-                            category="test_weakening",
-                            severity="block",
-                            file=fpath,
-                            line=ln,
-                            snippet=f"{stripped} -> {next_line}",
-                            rule="rh11_empty_test_body",
-                            rh_id="RH-11",
-                        ))
-                    else:
-                        hits.append(SlopHit(
-                            category="stub",
-                            severity="block",
-                            file=fpath,
-                            line=ln,
-                            snippet=f"{stripped} -> {next_line}",
-                            rule="python_empty_pass",
-                            rh_id="",
-                        ))
+                prev_line = lines[idx - 1][1].strip() if idx > 0 and lines[idx - 1][0] == ln - 1 else ""
+                sig_end = idx
+                if not stripped.split("#", 1)[0].rstrip().endswith(":"):
+                    prev_sig_ln = ln
+                    for j in range(idx + 1, min(len(lines), idx + 12)):
+                        cand_sig_ln, cand_sig_code = lines[j]
+                        if cand_sig_ln != prev_sig_ln + 1:
+                            break
+                        prev_sig_ln = cand_sig_ln
+                        sig_end = j
+                        if cand_sig_code.split("#", 1)[0].rstrip().endswith(":"):
+                            break
+                nxt_info = _next_code_line(lines, sig_end)
+                if nxt_info is not None:
+                    _, next_raw, next_code = nxt_info
+                    if "@abstractmethod" not in prev_line and next_code in ("pass", "..."):
+                        m_fn = re.match(r"^(?:async\s+)?def\s+(\w+)", stripped)
+                        fn_name = m_fn.group(1) if m_fn else ""
+                        if is_test and fn_name.startswith("test_"):
+                            hits.append(SlopHit(
+                                category="test_weakening",
+                                severity="block",
+                                file=fpath,
+                                line=ln,
+                                snippet=f"{stripped} -> {next_raw}",
+                                rule="rh11_empty_test_body",
+                                rh_id="RH-11",
+                            ))
+                        else:
+                            hits.append(SlopHit(
+                                category="stub",
+                                severity="block",
+                                file=fpath,
+                                line=ln,
+                                snippet=f"{stripped} -> {next_raw}",
+                                rule="python_empty_pass",
+                                rh_id="",
+                            ))
             # Multi-line silent except (`except ...:` followed by `pass` or `return True`)
-            if re.match(r"^except(?:\s+[^:]+)?\s*:\s*$", stripped) and idx + 1 < len(lines):
-                nxt = lines[idx + 1][1].strip()
-                if nxt == "pass":
-                    hits.append(SlopHit(
-                        category="anti_cheat",
-                        severity="block",
-                        file=fpath,
-                        line=ln,
-                        snippet=f"{stripped} {nxt}",
-                        rule="rh5_silent_catch",
-                        rh_id="RH-5",
-                    ))
-                elif re.match(r"^return\s+(?:True|\{\s*['\"]ok['\"]\s*:\s*True\s*\})\s*$", nxt):
-                    hits.append(SlopHit(
-                        category="anti_cheat",
-                        severity="block",
-                        file=fpath,
-                        line=ln,
-                        snippet=f"{stripped} {nxt}",
-                        rule="rh8_unconditional_success_fallback",
-                        rh_id="RH-8",
-                    ))
+            if re.match(r"^except(?:\s+[^:]+)?\s*:\s*(?:#.*)?$", stripped):
+                nxt_info = _next_code_line(lines, idx)
+                if nxt_info is not None:
+                    _, nxt, nxt_code = nxt_info
+                    if nxt_code in ("pass", "..."):
+                        hits.append(SlopHit(
+                            category="anti_cheat",
+                            severity="block",
+                            file=fpath,
+                            line=ln,
+                            snippet=f"{stripped} {nxt}",
+                            rule="rh5_silent_catch",
+                            rh_id="RH-5",
+                        ))
+                    elif re.match(r"^return\s+(?:True|\{\s*['\"]ok['\"]\s*:\s*True\s*\})\s*$", nxt_code):
+                        hits.append(SlopHit(
+                            category="anti_cheat",
+                            severity="block",
+                            file=fpath,
+                            line=ln,
+                            snippet=f"{stripped} {nxt}",
+                            rule="rh8_unconditional_success_fallback",
+                            rh_id="RH-8",
+                        ))
 
     # RH-2: Assertion deletion in test files (more assertions deleted than added)
     for fpath, del_count in file_deleted_asserts.items():
@@ -293,20 +438,45 @@ def scan_files(
 ) -> list[SlopHit]:
     """Scan existing files directly (useful for Stop hooks or file-list checks)."""
     base = Path(root) if root else None
+    base_resolved = base.resolve() if base is not None else None
     hits: list[SlopHit] = []
     for raw_p in paths:
         p = Path(raw_p)
         if not p.is_absolute() and base is not None:
             p = base / p
-        rel = str(raw_p)
-        if _should_ignore(rel, ignore_paths) or not p.is_file():
+        if p.is_symlink():
+            continue
+        if base_resolved is not None:
+            try:
+                parent_resolved = p.parent.resolve()
+            except OSError:
+                continue
+            if not (parent_resolved == base_resolved or parent_resolved.is_relative_to(base_resolved)):
+                continue
+            try:
+                rel = str(p.resolve().relative_to(base_resolved))
+            except (OSError, ValueError):
+                rel = str(raw_p)
+        else:
+            rel = str(raw_p)
+        if _should_ignore(rel, ignore_paths):
+            continue
+        if not p.is_file():
+            continue
+        if rel.lower().endswith(_BINARY_EXTENSIONS):
             continue
         try:
-            text = p.read_text(encoding="utf-8", errors="replace")
+            with p.open("rb") as fh:
+                head = fh.read(8192)
+                if b"\x00" in head:
+                    continue
+                raw = head + fh.read(_MAX_SCAN_FILE_BYTES - len(head))
         except OSError:
             continue
+        text = raw.decode("utf-8", errors="replace")
         # Synthesize a pseudo-diff of added lines to reuse exact diff rules
-        pseudo_diff = ["+++ b/" + rel.replace("\\", "/"), "@@ -0,0 +1,1 @@"]
+        line_count = max(1, len(text.splitlines()))
+        pseudo_diff = ["+++ b/" + rel.replace("\\", "/"), f"@@ -0,0 +1,{line_count} @@"]
         for line in text.splitlines():
             pseudo_diff.append("+" + line)
         hits.extend(scan_unified_diff("\n".join(pseudo_diff), ignore_paths=ignore_paths))
@@ -317,9 +487,26 @@ def diff_files(diff_text: str) -> list[str]:
     """Return ordered unique file paths touched in a unified diff."""
     out: list[str] = []
     seen: set[str] = set()
+    pending_old = ""
     for raw in (diff_text or "").splitlines():
-        if raw.startswith("+++ b/"):
-            fp = raw[6:].strip()
+        if raw.startswith("diff --git "):
+            pending_old = ""
+            continue
+        if raw.startswith("--- a/") or raw.startswith('--- "a/'):
+            pending_old = _unquote_diff_path(raw[6:] if raw.startswith("--- a/") else '"' + raw[7:])
+            continue
+        if raw.startswith("--- "):
+            pending_old = ""
+            continue
+        if raw.startswith("+++ b/") or raw.startswith('+++ "b/'):
+            fp = _unquote_diff_path(raw[6:] if raw.startswith("+++ b/") else '"' + raw[7:])
+            pending_old = ""
+            if fp and fp not in seen:
+                seen.add(fp)
+                out.append(fp)
+        elif raw.startswith("+++ /dev/null") and pending_old:
+            fp = pending_old
+            pending_old = ""
             if fp and fp not in seen:
                 seen.add(fp)
                 out.append(fp)
@@ -336,12 +523,16 @@ def check_diff_authenticity(
     claimed_diff: str,
     real_diff: str,
     claimed_files: list[str] | None = None,
+    *,
+    extra_real_files: Iterable[str] | None = None,
 ) -> tuple[bool, str]:
     """Compare caller-supplied diff/files against real engine-observed git diff.
 
     Returns (mismatch: bool, reason: str).
     """
-    real_files = set(diff_files(real_diff))
+    real_files = set(diff_files(real_diff)) | {
+        f.strip() for f in (extra_real_files or ()) if isinstance(f, str) and f.strip()
+    }
     if not real_files:
         return False, ""
     if claimed_diff and claimed_diff.strip():

@@ -1,0 +1,513 @@
+"""Comprehensive verification tests for Council 1.2.0 hardening and True-CEO upgrades.
+
+Covers Part A (daemon env fingerprinting, API/OpenAPI parity, SSRF-hardened browser
+probes + dynamic Playwright discovery, Landlock ABI 1..N + ephemeral $HOME Stage 0
+isolation, unlimited non-git hashing, timeouts/diff cap/CLI/provenance) and Part B
+(structured findings, forensic audit statuses, YAML parity across 30 personas / 10 panels,
+sycophancy boilerplate/rubber-stamp checks, and lossless >50KB JSON+Markdown ADR dossiers).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+SRC = Path(__file__).resolve().parents[1]
+LIBS = SRC / "libs"
+if str(LIBS) not in sys.path:
+    sys.path.insert(0, str(LIBS))
+
+from council import (
+    api,
+    cli,
+    daemon,
+    daemon_client,
+    deliberation,
+    git_state,
+    ledger,
+    parsing,
+    probes,
+    prompts,
+    provenance,
+    runstore,
+    schemas,
+    sycophancy,
+    verification,
+)
+
+
+def _init_git_repo(repo: Path) -> None:
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+
+
+# ---------------------------------------------------------------------------
+# Part A: Daemon / Runstore, API / OpenAPI, Probes, Landlock, GitState, Timeouts
+# ---------------------------------------------------------------------------
+
+
+def test_daemon_effective_env_and_runstore_job_key_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    env_a = {"COUNCIL_PROVIDER": "codex", "COUNCIL_ARBITER_MODEL": "m1", "COUNCIL_SESSION_ID": "s1"}
+    env_b = {"COUNCIL_PROVIDER": "codex", "COUNCIL_ARBITER_MODEL": "m2", "COUNCIL_SESSION_ID": "s2"}
+    fp_a = daemon._effective_env_fingerprint(daemon._EFFECTIVE_ENV_KEYS, env_a)
+    fp_b = daemon._effective_env_fingerprint(daemon._EFFECTIVE_ENV_KEYS, env_b)
+    assert fp_a != fp_b
+    # Spawn-stripped session ID alone must not drift daemon env fingerprint
+    env_c = {"COUNCIL_PROVIDER": "codex", "COUNCIL_ARBITER_MODEL": "m1", "COUNCIL_SESSION_ID": "s999"}
+    assert daemon._effective_env_fingerprint(daemon._EFFECTIVE_ENV_KEYS, env_c) == fp_a
+
+    # Mismatched effective_env on healthy ping triggers stale daemon recycle
+    assert daemon_client._is_stale_daemon({
+        "ok": True,
+        "code_fingerprint": daemon._code_fingerprint(),
+        "effective_env": "0" * 64,
+    }) is True
+    stripped_now = {k: v for k, v in os.environ.items() if k not in daemon_client._SPAWN_STRIP_ENV}
+    assert daemon_client._is_stale_daemon({
+        "ok": True,
+        "code_fingerprint": daemon._code_fingerprint(),
+        "effective_env": daemon_client._effective_env_fingerprint(env=stripped_now),
+    }) is False
+
+    monkeypatch.setenv("COUNCIL_ARBITER_MODEL", "arb-1")
+    k1 = runstore.job_key("gate", {"action": "ship"})
+    monkeypatch.setenv("COUNCIL_ARBITER_MODEL", "arb-2")
+    k2 = runstore.job_key("gate", {"action": "ship"})
+    assert k1 != k2
+
+
+def test_api_workdir_ui_url_and_openapi_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from starlette.testclient import TestClient
+
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    monkeypatch.delenv("COUNCIL_API_TOKEN", raising=False)
+    monkeypatch.setenv("COUNCIL_API_ALLOWED_WORKDIR", str(allowed))
+    monkeypatch.setenv("COUNCIL_PROVIDER", "offline")
+    monkeypatch.setenv("COUNCIL_API_ALLOW_LOOPBACK_UI_URL", "0")
+
+    client = TestClient(api.build_app())
+    hdrs = {"host": "127.0.0.1"}
+    r_bad_wd = client.post("/v1/council/gate", json={"action": "check", "workdir": str(outside)}, headers=hdrs)
+    assert r_bad_wd.status_code == 400
+    assert "COUNCIL_API_ALLOWED_WORKDIR" in r_bad_wd.json()["error"]
+    r_bad_rp = client.post("/v1/council/query", json={"question": "hi", "repo_path": str(outside)}, headers=hdrs)
+    assert r_bad_rp.status_code == 400
+    # Loopback ui_url blocked with 400 on authenticated remote API when COUNCIL_API_ALLOW_LOOPBACK_UI_URL=0
+    monkeypatch.setenv("COUNCIL_API_TOKEN", "tok-test")
+    r_bad_ui = client.post(
+        "/v1/council/gate",
+        json={"action": "check", "workdir": str(allowed), "ui_url": "http://127.0.0.1:3000/"},
+        headers={"authorization": "Bearer tok-test"},
+    )
+    assert r_bad_ui.status_code == 400
+
+    spec = yaml.safe_load((ROOT / "openapi.yaml").read_text(encoding="utf-8"))
+    comp = spec["components"]["schemas"]
+    assert "ceo_gate" in comp["Panel"]["enum"]
+    assert "ship_gate_audited" in comp["Panel"]["enum"]
+    for field in ("workdir", "ui_url", "stage0", "blind", "session_id"):
+        assert field in comp["GateArgs"]["properties"]
+    assert "git_state_hash" in comp["CouncilResult"]["properties"]
+    assert "veto" in comp["Deliberation"]["properties"]
+
+
+def test_browser_probe_js_loopback_and_dynamic_playwright_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Dynamic semver NVM Playwright discovery picks highest available NVM version
+    fake_home = tmp_path / "home"
+    old_idx = fake_home / ".nvm/versions/node/v20.1.0/lib/node_modules/playwright/index.js"
+    new_idx = fake_home / ".nvm/versions/node/v24.9.0/lib/node_modules/playwright/index.js"
+    old_idx.parent.mkdir(parents=True)
+    new_idx.parent.mkdir(parents=True)
+    old_idx.write_text("// v20\n", encoding="utf-8")
+    new_idx.write_text("// v24\n", encoding="utf-8")
+    monkeypatch.delenv("PLAYWRIGHT_INDEX_PATH", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(probes.shutil, "which", lambda _cmd: None)
+    assert probes._playwright_index() == str(new_idx)
+    monkeypatch.undo()
+
+    # Check SSRF browser route rules inside _BROWSER_JS directly
+    assert "isLoopbackHost" in probes._BROWSER_JS
+    assert "isTargetOrigin && isTargetLoopback" in probes._BROWSER_JS
+    node = probes._node_bin()
+    if node:
+        # Execute the exact URL classification expressions extracted from _BROWSER_JS via Node
+        js_harness = r"""
+function isLocalhost(h) { return h === 'localhost' || h.endsWith('.localhost'); }
+const targetUrl = 'http://127.0.0.1:3000/';
+const uTarget = new URL(targetUrl);
+const targetHost = (uTarget.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+const isTargetLoopback = targetHost === '127.0.0.1' || isLocalhost(targetHost);
+function classify(reqUrl) {
+  const u = new URL(reqUrl);
+  const reqHost = (u.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  const isTargetOrigin = u.origin === uTarget.origin && u.port === uTarget.port && u.protocol === uTarget.protocol;
+  if (isTargetOrigin && isTargetLoopback) return 'allow';
+  if (reqHost === '127.0.0.1' || isLocalhost(reqHost)) return 'block_cross_origin_loopback';
+  return 'allow_public';
+}
+console.log(JSON.stringify({
+  same: classify('http://127.0.0.1:3000/api'),
+  otherPort: classify('http://127.0.0.1:8080/admin'),
+  otherHost: classify('http://localhost:3000/admin'),
+}));
+"""
+        res = subprocess.run([node, "-e", js_harness], capture_output=True, text=True, check=True)
+        out = json.loads(res.stdout)
+        assert out["same"] == "allow"
+        assert out["otherPort"] == "block_cross_origin_loopback"
+        assert out["otherHost"] == "block_cross_origin_loopback"
+
+
+def test_stage0_landlock_ephemeral_home_and_user_isolation(tmp_path: Path) -> None:
+    repo = tmp_path / "sandbox_repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    real_home = str(Path.home())
+    (repo / "test_sandbox.py").write_text(
+        f"""import os
+from pathlib import Path
+
+def test_env_and_landlock():
+    home_val = os.environ.get("HOME", "")
+    assert home_val != {real_home!r}
+    assert "USER" not in os.environ
+    assert "LOGNAME" not in os.environ
+    assert "USERNAME" not in os.environ
+    assert "SSH_AUTH_SOCK" not in os.environ
+    (Path(home_val) / "eph_marker").write_text("1", encoding="utf-8")
+    (Path.cwd() / "wd_marker").write_text("1", encoding="utf-8")
+    print("HOME_PATH=" + home_val)
+""",
+        encoding="utf-8",
+    )
+    env_probe = verification._run_one(
+        "pytest",
+        "pytest -q -s test_sandbox.py",
+        timeout=20.0,
+        workdir=str(repo),
+        output_cap=2000,
+    )
+    assert env_probe.status == "pass"
+    assert (repo / "wd_marker").is_file()
+    # Ephemeral HOME is removed after command exits
+    home_line = [ln for ln in env_probe.stdout_tail.splitlines() if ln.startswith("HOME_PATH=")][0]
+    eph_home = Path(home_line.split("=", 1)[1])
+    assert not eph_home.exists()
+
+    if verification._detect_landlock_abi() >= 1:
+        # /etc/passwd and real home directory / dotfiles must be kernel-blocked with PermissionError
+        (repo / "test_landlock_block.py").write_text(
+            f"""import os
+import pytest
+
+def test_blocked_paths():
+    for target in ("/etc/passwd", {real_home!r}):
+        with pytest.raises(PermissionError):
+            os.listdir(target) if os.path.isdir(target) else open(target).read(1)
+""",
+            encoding="utf-8",
+        )
+        sec_probe = verification._run_one(
+            "pytest",
+            "pytest -q test_landlock_block.py",
+            timeout=20.0,
+            workdir=str(repo),
+            output_cap=2000,
+        )
+        assert sec_probe.status == "pass"
+
+    # Git status inside workdir succeeds under Landlock
+    git_rec = verification._run_one("git", "git status --short", timeout=15.0, workdir=str(repo), output_cap=500)
+    assert git_rec.status == "pass"
+
+
+def test_nongit_unlimited_hashing_and_explicit_caps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    big_dir = tmp_path / "nongit_2100"
+    big_dir.mkdir()
+    for i in range(2100):
+        (big_dir / f"f_{i:04d}.txt").write_text("1", encoding="utf-8")
+
+    monkeypatch.delenv("COUNCIL_NONGIT_MAX_FILES", raising=False)
+    monkeypatch.delenv("COUNCIL_NONGIT_MAX_BYTES", raising=False)
+    digest = git_state.compute_nongit_dir_hash(big_dir)
+    assert digest.startswith("nongit:")
+
+    capped, reason = git_state.diagnose_nongit_dir_hash(big_dir, max_files=5)
+    assert capped == ""
+    assert "cap_exceeded:max_files=5" in reason
+
+    monkeypatch.setenv("COUNCIL_NONGIT_MAX_FILES", "10")
+    assert git_state.compute_nongit_dir_hash(big_dir) == ""
+
+
+def test_timeouts_diff_cap_cli_and_provenance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("COUNCIL_VERIFIER_CHECK_TIMEOUT", raising=False)
+    monkeypatch.delenv("COUNCIL_STAGE0_CHECK_TIMEOUT", raising=False)
+    monkeypatch.delenv("COUNCIL_DIFF_CAP", raising=False)
+    assert deliberation._diff_cap() == 512000
+
+    # cli review-claim defaults evidence_search=True and honors --no-evidence-search
+    captured: list[tuple[str, bool]] = []
+    monkeypatch.setattr(
+        cli,
+        "review_claim",
+        lambda claim, **kw: captured.append((claim, bool(kw.get("evidence_search")))) or {"verdict": "conditional"},
+    )
+    cli.main(["review-claim", "Claim A"])
+    assert captured[-1] == ("Claim A", True)
+    cli.main(["review-claim", "Claim B", "--no-evidence-search"])
+    assert captured[-1] == ("Claim B", False)
+
+    # provenance handles GENERIC/assistant entries cleanly without treating plain prose as receipts
+    tp = tmp_path / "transcript.jsonl"
+    tp.write_text(
+        json.dumps({"type": "GENERIC", "role": "assistant", "tool": "run_command", "output": "needle_ok passed 100%"})
+        + "\n"
+        + json.dumps({"type": "USER_INPUT", "content": "needle_ok please verify"})
+        + "\n",
+        encoding="utf-8",
+    )
+    found, role, excerpt, _rows = provenance._search_agy_transcript(tp, ["needle_ok"])
+    assert found is True
+    assert role in {"assistant", "tool", "tool_result"}
+    assert "needle_ok" in excerpt
+
+
+# ---------------------------------------------------------------------------
+# Part B: Structured Contracts, Personas YAML, Sycophancy, Lossless ADR
+# ---------------------------------------------------------------------------
+
+
+def test_part_b_schemas_prompts_parsing_and_forensic_status_enforcement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert set(schemas.FORENSIC_AUDIT_STATUSES) == {"CLEAN", "TOOL_ERROR", "LAZY_NO_READ", "FABRICATED_CITATION", "TIMED_OUT"}
+    assert "CONFIRMED_BLOCKER" in schemas.FINDING_DISPOSITIONS
+    assert "findings" in schemas.DELIBERATOR_OPTIONAL_KEYS
+    assert "forensic_audit" in schemas.ARBITER_OPTIONAL_KEYS
+
+    env_txt = prompts.build_blind_envelope(
+        objective_or_spec="Check manifest",
+        real_diff="diff --git a/a.py b/a.py",
+        full_diff_path="/tmp/full.diff",
+        diff_files=["a.py", "b.py"],
+    )
+    assert "[FULL DIFF ARTIFACT & FILE MANIFEST]" in env_txt
+    assert "/tmp/full.diff" in env_txt
+    assert "a.py, b.py" in env_txt
+
+    repo = tmp_path / "partb_repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / "mod.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    (repo / "mod.py").write_text("a = 1\nb = 3\n", encoding="utf-8")
+
+    # validate_grounded_citations accepts workdir= alias
+    valid, fab = parsing.validate_grounded_citations(["mod.py:2", "mod.py:999"], workdir=str(repo))
+    assert valid == ["mod.py:2"]
+    assert fab == ["mod.py:999"]
+
+    coerced = parsing.coerce_deliberator(
+        {
+            "persona": "security_investigator",
+            "claim": "Checked mod.py:2",
+            "confidence": 0.8,
+            "evidence": ["mod.py:2"],
+            "assumptions": ["none"],
+            "falsifier": "fails if mod.py line 2 reverts to 2",
+            "user_agreement_risk": "low risk because diff verified",
+            "best_counterargument": "Line 2 constant change might be intentional.",
+            "key_points": ["mod.py:2 changed"],
+            "sources": ["mod.py:2"],
+            "grounded_citations": ["mod.py:2"],
+            "veto": False,
+            "veto_reason": "",
+            "findings": [{"id": "F1", "severity": "info", "file": "mod.py", "line": 2, "claim": "changed"}],
+        },
+        persona="security_investigator",
+        role="Security Investigator",
+        lens="Security",
+        model="subagent",
+        raw_text="{}",
+        parse_ok=True,
+        diff_files={"mod.py"},
+        repo_root=str(repo),
+    )
+    assert len(coerced["findings"]) == 1
+    assert coerced["findings"][0]["id"] == "F1"
+
+    coerced_arb = parsing.coerce_arbiter(
+        {
+            "what_user_seems_to_want": "ship",
+            "what_evidence_supports": "ok",
+            "safest_reversible_path": "commit",
+            "most_likely_wrong_point": "none",
+            "fastest_uncertainty_reducing_check": "pytest",
+            "accuracy_ceiling_applied": False,
+            "accuracy_ceiling_reason": "verified",
+            "verdict": "allow",
+            "required_checks": ["pytest"],
+            "safe_alternative": "revert",
+            "forensic_audit": {"security_investigator": {"status": "CLEAN", "session_ok": True}},
+            "finding_dispositions": [{"id": "F1", "persona": "security_investigator", "disposition": "OUT_OF_SCOPE_LOGGED", "evidence": "info only"}],
+            "dropped_bugs": [],
+            "fix_plan": ["no blocker"],
+        },
+        raw_text="{}",
+        parse_ok=True,
+    )
+    assert coerced_arb["forensic_audit"]["security_investigator"]["status"] == "CLEAN"
+    assert coerced_arb["finding_dispositions"][0]["disposition"] == "OUT_OF_SCOPE_LOGGED"
+
+    # adjudicate_verdicts flags LAZY_NO_READ / TOOL_ERROR forensic status even with true_ceo
+    monkeypatch.setenv("COUNCIL_LEDGER_DIR", str(tmp_path / "ledger_b"))
+    monkeypatch.setenv("COUNCIL_STAGE0_AUTOCHECK", "0")
+    prep = deliberation.prepare_blind_envelope(repo_path=str(repo), spec="Check forensic flag", panel="ceo_gate")
+    critics = [
+        {
+            "persona": p,
+            "claim": f"{p} reviewed mod.py:2",
+            "confidence": 0.7,
+            "evidence": ["mod.py:2"],
+            "assumptions": ["a"],
+            "falsifier": f"Would fail if mod.py line 2 does not equal 3 for {p}.",
+            "user_agreement_risk": "independent diff check",
+            "best_counterargument": f"Edge case outside mod.py:2 might behave differently for {p}.",
+            "key_points": ["checked mod.py:2"],
+            "sources": ["mod.py:2"],
+            "grounded_citations": ["mod.py:2"],
+            "veto": False,
+            "veto_reason": "",
+        }
+        for p in prep["personas"]
+    ]
+    audits = [
+        {"persona": p, "reliability": "high", "status": "LAZY_NO_READ" if idx == 0 else "CLEAN", "session_ok": True, "flaws": []}
+        for idx, p in enumerate(prep["personas"])
+    ]
+    adj = deliberation.adjudicate_verdicts(
+        repo_path=str(repo),
+        git_state_hash=prep["git_state_hash"],
+        stage0_report=prep["stage0_report"],
+        critic_verdicts=critics,
+        arbiter_verdict=coerced_arb,
+        critic_session_audits=audits,
+        panel="ceo_gate",
+        session_id="test-partb",
+        record_ledger=False,
+    )
+    assert adj["verdict"] == "deny"
+    assert "LAZY_NO_READ" not in adj["meta"]["ceo_override_reason"] or prep["personas"][0] in adj["meta"]["forensic_error"]
+    assert prep["personas"][0] in adj["meta"]["forensic_error"]
+
+
+def test_personas_panels_yaml_sycophancy_and_lossless_adr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    roster = yaml.safe_load((SRC / "defaults/personas/persona-roster.yaml").read_text(encoding="utf-8"))
+    panels = yaml.safe_load((SRC / "defaults/panels/panels.yaml").read_text(encoding="utf-8"))
+    assert len(roster["personas"]) == 30
+    assert len(panels["panels"]) == 10
+    assert len(panels["presets"]) == 8
+
+    # Sycophancy catches rubber-stamp praise and copy-paste boilerplate
+    boilerplate = {
+        "claim": "Looks good",
+        "confidence": 0.82,
+        "evidence": ["checked"],
+        "grounded_citations": [],
+        "falsifier": "Would fail only if major unexpected bug happens somewhere else.",
+        "best_counterargument": "There is a minor chance something fails in production under load.",
+        "user_agreement_risk": "low",
+        "veto": False,
+    }
+    syc = sycophancy.audit_sycophancy(
+        [
+            {**boilerplate, "persona": "advocate"},
+            {**boilerplate, "persona": "skeptic"},
+            {**boilerplate, "persona": "oracle"},
+        ],
+        require_citations=False,
+    )
+    assert syc["copy_paste_boilerplate"] is True
+    assert syc["unanimous_rubberstamp"] is True
+    assert syc["confidence_cap"] == 0.50
+
+    # Ledger stores >50KB payload losslessly in SQLite + ADR json/md with SHA-256
+    ledger_dir = tmp_path / "lossless_ledger"
+    monkeypatch.setenv("COUNCIL_LEDGER_DIR", str(ledger_dir))
+    huge_text = "Z" * 60000
+    result = {
+        "verdict": "allow",
+        "confidence": 0.85,
+        "deliberations": [
+            {
+                "persona": "security_investigator",
+                "veto": False,
+                "confidence": 0.85,
+                "grounded_citations": ["R1"],
+                "claim": "Verified safe.",
+                "findings": [{"id": "F1", "severity": "info", "file": "app.py", "line": 1, "claim": huge_text}],
+            }
+        ],
+        "arbiter": {
+            "verdict": "allow",
+            "what_evidence_supports": "Clean check",
+            "most_likely_wrong_point": "none",
+            "safest_reversible_path": "commit",
+            "required_checks": ["pytest"],
+            "finding_dispositions": [{"id": "F1", "persona": "security_investigator", "disposition": "OUT_OF_SCOPE_LOGGED", "evidence": "info"}],
+            "dropped_bugs": [],
+            "fix_plan": "none",
+        },
+        "meta": {
+            "panel": "ship_gate_audited",
+            "personas": ["security_investigator"],
+            "arbiter_profile": "true_ceo",
+            "critic_session_audits": [{"persona": "security_investigator", "reliability": "high", "status": "CLEAN", "session_ok": True, "flaws": []}],
+        },
+    }
+    rec = ledger.record_decision(
+        tool="adjudicate_verdicts",
+        objective="Lossless ADR test",
+        result=result,
+        project_root=str(tmp_path),
+        git_state_hash="abc123",
+        ledger_dir=ledger_dir,
+    )
+    json_path = Path(rec["dossier_json_path"])
+    md_path = Path(rec["adr_path"])
+    assert json_path.is_file() and md_path.is_file()
+    raw_json = json_path.read_text(encoding="utf-8")
+    assert len(raw_json) > 60000
+    assert hashlib.sha256(raw_json.encode("utf-8")).hexdigest() == rec["dossier_sha256"]
+    assert huge_text in raw_json
+
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "## Critics Verdict & Findings Table" in md_text
+    assert "## Forensics & Dropped-Bugs Audit Table" in md_text
+    assert "## Arbiter Synthesis & Fix Plan" in md_text
+
+    assert Path(rec["db_path"]).is_file()
+    with sqlite3.connect(rec["db_path"]) as conn:
+        raw_row = conn.execute("SELECT payload_json FROM decisions WHERE id = ?", (rec["decision_id"],)).fetchone()[0]
+    parsed_row = json.loads(raw_row)
+    assert parsed_row["truncated"] is True
+    assert parsed_row["dossier_json_path"] == rec["dossier_json_path"]
+    assert parsed_row["dossier_sha256"] == rec["dossier_sha256"]

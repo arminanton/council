@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -14,7 +15,9 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from .runstore import CouncilBackendUnavailable, CouncilCancelled
+from .runstore import CouncilBackendUnavailable, CouncilCancelled, _safe_kill, current_run
+
+logger = logging.getLogger(__name__)
 
 
 # --- Transient backend-error retry policy -----------------------------------
@@ -207,9 +210,9 @@ def _offline_json(system: str, prompt: str) -> str | None:
             "confidence": confidence,
             "evidence": [f"Offline deterministic note for {role}."],
             "assumptions": ["The prompt is complete enough for a bounded first pass."],
-            "falsifier": "A concrete counterexample or contradicting source would falsify this view.",
+            "falsifier": f"A concrete counterexample or failing verification check in the {role} domain would falsify this view.",
             "user_agreement_risk": "Agreement is not evidence; correctness outranks pleasing the user.",
-            "best_counterargument": "The opposite recommendation may hold if a key assumption is wrong.",
+            "best_counterargument": f"From a competing {role} trade-off, delaying until direct verification reduces operational risk.",
             "key_points": [f"{role}: pressure-test before acting."],
             "sources": [],
             "grounded_citations": [],
@@ -380,9 +383,9 @@ def hermes_native_call(system: str, prompt: str, *, model: str | None = None, ma
         )
     except Exception as exc:
         try:
-            log_path.write_text(
+            _write_private_text(
+                log_path,
                 f"# council hermes run {run_id}\n# provider={provider} model={target_model}\n# ERROR: {exc}\n",
-                encoding="utf-8",
             )
         except Exception:
             pass
@@ -400,11 +403,11 @@ def hermes_native_call(system: str, prompt: str, *, model: str | None = None, ma
     if not tokens:
         tokens = max(1, len(content.split()))
     try:
-        log_path.write_text(
+        _write_private_text(
+            log_path,
             f"# council hermes run {run_id}\n# provider={provider or 'auto'} model={target_model or 'auto'} tokens={tokens}\n"
             f"# ---- system+prompt (truncated 2000) ----\n{(system + chr(10) + prompt)[:2000]}\n"
             f"# ---- response (truncated 4000) ----\n{content[:4000]}\n",
-            encoding="utf-8",
         )
     except Exception:
         pass
@@ -457,8 +460,8 @@ def _cli_command(provider: str, model: str, prompt: str) -> list[str]:
         return cmd
     if provider == "gemini-cli":
         binary = os.environ.get("GEMINI_CLI", "gemini")
-        # -y/yolo bypasses approval; --skip-trust avoids folder-trust prompts.
-        return [binary, "-m", model, "-y", "--skip-trust", "-p", prompt]
+        # Never pass -y/--yolo or --skip-trust on untrusted diffs/prompts.
+        return [binary, "-m", model, "-p", prompt]
     if provider in ("agy", "antigravity"):
         binary = (
             os.environ.get("AGY_CLI")
@@ -507,9 +510,16 @@ def _audit_root() -> Path:
     return p
 
 
+def _write_private_text(path: Path, text: str) -> None:
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
 def _write_running_marker(audit_dir: Path, run_id: str, provider: str, model: str, log_path: Path, cmd: list[str], pid: int) -> Path:
     marker = audit_dir / "_running" / f"{run_id}.run"
-    marker.write_text(
+    _write_private_text(
+        marker,
         "\n".join([
             f"run_id: {run_id}",
             f"provider: {provider}",
@@ -517,15 +527,79 @@ def _write_running_marker(audit_dir: Path, run_id: str, provider: str, model: st
             f"pid: {pid}",
             f"started_at: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
             f"log: {log_path}",
-            f"command: {' '.join(cmd)}",
+            f"command: {f'{chr(32).join(cmd[:-1])} <PROMPT len={len(cmd[-1])} chars>' if cmd else ''}",
             "",
         ]),
-        encoding="utf-8",
     )
     return marker
 
 
-async def cli_call(system: str, prompt: str, *, provider: str | None = None, model: str | None = None, max_tokens: int = 1000) -> ModelResponse:
+_SAFE_CLI_ENV_KEYS = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+)
+
+_PROVIDER_CLI_ENV_KEYS: dict[str, tuple[str, ...]] = {
+    "copilot": ("COPILOT_GITHUB_TOKEN", "GH_CONFIG_DIR", "GITHUB_HOST", "COPILOT_CLI"),
+    "copilot-cli": ("COPILOT_GITHUB_TOKEN", "GH_CONFIG_DIR", "GITHUB_HOST", "COPILOT_CLI"),
+    "codex": ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "CODEX_HOME", "CODEX_CLI"),
+    "codex-cli": ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "CODEX_HOME", "CODEX_CLI"),
+    "gemini-cli": ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GEMINI_CLI"),
+    "agy": ("AGY_CLI", "AGY_CONFIG_DIR", "OMNIGLYPH_SILENT", "OMNIGLYPH_NO_BANNER"),
+    "antigravity": ("AGY_CLI", "AGY_CONFIG_DIR", "OMNIGLYPH_SILENT", "OMNIGLYPH_NO_BANNER"),
+}
+
+
+def _scrubbed_cli_env(provider: str | None = None) -> dict[str, str]:
+    """Strict allowlist of safe OS/locale/XDG/CA/proxy vars plus active provider auth."""
+    sub_env: dict[str, str] = {}
+    for k in _SAFE_CLI_ENV_KEYS:
+        val = os.environ.get(k)
+        if val is not None:
+            sub_env[k] = val
+    p = (provider or "").strip().lower()
+    for k in _PROVIDER_CLI_ENV_KEYS.get(p, ()):
+        val = os.environ.get(k)
+        if val is not None:
+            sub_env[k] = val
+    sub_env["COUNCIL_SUBPROCESS"] = "1"
+    return sub_env
+
+
+async def cli_call(
+    system: str,
+    prompt: str,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    max_tokens: int = 1000,
+    run_state=None,
+) -> ModelResponse:
     provider = provider or os.environ.get("COUNCIL_PROVIDER", "offline")
     model = model or os.environ.get("COUNCIL_MODEL", "offline-same-model")
     if provider == "offline":
@@ -533,8 +607,8 @@ async def cli_call(system: str, prompt: str, *, provider: str | None = None, mod
     command = _cli_command(provider, model, f"{system}\n\n{prompt}")
     if not shutil.which(command[0]):
         raise FileNotFoundError(f"Council provider executable not found for {provider}: {command[0]}")
-    # Default: unbounded (0). Set COUNCIL_CLI_TIMEOUT=<sec> to enforce a wall clock.
-    raw_timeout = int(os.environ.get("COUNCIL_CLI_TIMEOUT", "0"))
+    # Default: 300s wall-clock cap. Set COUNCIL_CLI_TIMEOUT=0 for explicit unbounded waits.
+    raw_timeout = int(os.environ.get("COUNCIL_CLI_TIMEOUT", "300"))
     # 0 (or negative) means: no enforced wall-clock timeout.
     timeout: float | None = raw_timeout if raw_timeout > 0 else None
     workdir = os.environ.get("COUNCIL_WORKDIR") or None
@@ -543,7 +617,8 @@ async def cli_call(system: str, prompt: str, *, provider: str | None = None, mod
     audit_dir = _audit_root()
     run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{provider}-{uuid.uuid4().hex[:8]}"
     log_path = audit_dir / f"run-{run_id}.log"
-    log_fh = open(log_path, "wb", buffering=0)
+    log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    log_fh = os.fdopen(log_fd, "wb", buffering=0)
     header = (
         f"# council run {run_id}\n"
         f"# provider: {provider}  model: {model}\n"
@@ -557,17 +632,21 @@ async def cli_call(system: str, prompt: str, *, provider: str | None = None, mod
     ).encode("utf-8", errors="replace")
     log_fh.write(header)
 
-    sub_env = os.environ.copy()
-    sub_env["COUNCIL_SUBPROCESS"] = "1"
-    sub_env.pop("OMNIGLYPH_AGY_DEBUG", None)
-    proc = await asyncio.create_subprocess_exec(
-        *command,
-        cwd=workdir,
-        env=sub_env,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
+    sub_env = _scrubbed_cli_env(provider)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *command,
+            cwd=workdir,
+            env=sub_env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except Exception:
+        log_fh.close()
+        raise
+    if run_state is not None:
+        run_state.add_child_pid(proc.pid)
     marker = _write_running_marker(audit_dir, run_id, provider, model, log_path, command, proc.pid)
     # Print live-attach hint to MCP stderr (visible in gateway logs) — exactly once per run.
     try:
@@ -599,41 +678,45 @@ async def cli_call(system: str, prompt: str, *, provider: str | None = None, mod
     )
 
     try:
-        if timeout is None:
-            await proc.wait()
-            await pumps
-        else:
-            await asyncio.wait_for(asyncio.shield(_await_proc_and_pumps(proc, pumps)), timeout=timeout)
-    except asyncio.TimeoutError:
-        proc.kill()
         try:
-            await proc.wait()
-        except Exception:
-            pass
+            if timeout is None:
+                await proc.wait()
+                await pumps
+            else:
+                await asyncio.wait_for(asyncio.shield(_await_proc_and_pumps(proc, pumps)), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            try:
+                await proc.wait()
+            except Exception as exc:
+                logger.debug("proc wait failed after timeout kill: %s", exc)
+            try:
+                pumps.cancel()
+                await pumps
+            except Exception as exc:
+                logger.debug("pump cancel failed after timeout kill: %s", exc)
+            try:
+                log_fh.write(f"\n# ---- TIMEOUT after {timeout}s ----\n".encode("utf-8"))
+            finally:
+                log_fh.close()
+                try:
+                    marker.unlink()
+                except FileNotFoundError as exc:
+                    logger.debug("marker unlink skipped: %s", exc)
+            raise TimeoutError(f"Council provider {provider} timed out after {timeout}s") from None
+
+        rc = proc.returncode
         try:
-            pumps.cancel()
-            await pumps
-        except Exception:
-            pass
-        try:
-            log_fh.write(f"\n# ---- TIMEOUT after {timeout}s ----\n".encode("utf-8"))
+            log_fh.write(f"\n# ---- exit_code={rc} ended_at={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} ----\n".encode("utf-8"))
         finally:
             log_fh.close()
             try:
                 marker.unlink()
-            except FileNotFoundError:
-                pass
-        raise TimeoutError(f"Council provider {provider} timed out after {timeout}s") from None
-
-    rc = proc.returncode
-    try:
-        log_fh.write(f"\n# ---- exit_code={rc} ended_at={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} ----\n".encode("utf-8"))
+            except FileNotFoundError as exc:
+                logger.debug("marker unlink skipped: %s", exc)
     finally:
-        log_fh.close()
-        try:
-            marker.unlink()
-        except FileNotFoundError:
-            pass
+        if run_state is not None:
+            run_state.discard_child_pid(proc.pid)
 
     if rc != 0:
         raise RuntimeError(
@@ -672,7 +755,8 @@ def call_model(system: str, prompt: str, *, provider: str, model: str, max_token
         if provider == "hermes":
             # Synchronous in-process call; no event loop / subprocess needed.
             return hermes_native_call(system, prompt, model=model, max_tokens=max_tokens, cancel_check=cancel_check)
-        kwargs = {"provider": provider, "model": model, "max_tokens": max_tokens}
+        active_run = current_run()
+        kwargs = {"provider": provider, "model": model, "max_tokens": max_tokens, "run_state": active_run}
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -697,7 +781,13 @@ def call_model(system: str, prompt: str, *, provider: str, model: str, max_token
             while thread.is_alive():
                 thread.join(timeout=0.5)
                 if thread.is_alive():
-                    cancel_check()  # raises CouncilCancelled when cancelled
+                    try:
+                        cancel_check()  # raises CouncilCancelled when cancelled
+                    except CouncilCancelled:
+                        if active_run is not None:
+                            for pid in active_run.snapshot_child_pids():
+                                _safe_kill(pid)
+                        raise
         if error is not None:
             raise error
         if result is None:  # pragma: no cover - defensive; runner always sets result or error

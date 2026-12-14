@@ -77,6 +77,7 @@ def test_real_fix_flips_browser_probe_to_pass():
 
 @pytest.fixture()
 def isolate_ladder(monkeypatch, tmp_path):
+    monkeypatch.delenv("AUTOPILOT_VERIFICATION", raising=False)
     monkeypatch.setenv("CMX_DB_PATH", str(tmp_path / "cmx.db"))
     monkeypatch.setenv("LCM_DB_PATH", str(tmp_path / "lcm.db"))
     monkeypatch.setenv("HERMES_STATE_DB", str(tmp_path / "state.db"))

@@ -17,18 +17,6 @@ DELIBERATOR_VETO_KEYS = [
 ]
 
 ARBITER_REQUIRED_KEYS = [
-    "claim",
-    "confidence",
-    "evidence",
-    "assumptions",
-    "falsifier",
-    "user_agreement_risk",
-    "best_counterargument",
-    "key_points",
-    "sources",
-]
-
-ARBITER_REQUIRED_KEYS = [
     "what_user_seems_to_want",
     "what_evidence_supports",
     "safest_reversible_path",
@@ -40,3 +28,34 @@ ARBITER_REQUIRED_KEYS = [
     "required_checks",
     "safe_alternative",
 ]
+
+DELIBERATOR_OPTIONAL_KEYS = [
+    "findings",
+    "verdict",
+    "reasoning",
+    "citations",
+]
+
+ARBITER_OPTIONAL_KEYS = [
+    "forensic_audit",
+    "dropped_bugs",
+    "finding_dispositions",
+    "false_positives",
+    "fix_plan",
+    "re_plan",
+]
+
+FORENSIC_AUDIT_STATUSES = (
+    "CLEAN",
+    "TOOL_ERROR",
+    "LAZY_NO_READ",
+    "FABRICATED_CITATION",
+    "TIMED_OUT",
+)
+
+FINDING_DISPOSITIONS = (
+    "CONFIRMED_BLOCKER",
+    "CONFIRMED_WARNING",
+    "FALSE_POSITIVE_WITH_EVIDENCE",
+    "OUT_OF_SCOPE_LOGGED",
+)

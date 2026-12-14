@@ -67,13 +67,25 @@ def test_rest_api_offline():
 
     from council.api import build_app
 
-    c = TestClient(build_app())
+    c = TestClient(build_app(), base_url="http://127.0.0.1")
     assert c.get("/v1/health").json()["ok"] is True
-    g = c.post("/v1/council/gate", content='{"action":"deploy","risk_level":"critical"}')
+    g = c.post(
+        "/v1/council/gate",
+        content='{"action":"deploy","risk_level":"critical"}',
+        headers={"Content-Type": "application/json"},
+    )
     assert g.status_code == 200 and g.json()["gate"] == "deny"
     # legacy name normalizes through the API too
-    assert c.post("/v1/council/council_gate", content='{"action":"x","risk_level":"low"}').json()["gate"] == "allow"
-    assert c.post("/v1/council/bogus", content="{}").status_code == 404
+    assert c.post(
+        "/v1/council/council_gate",
+        content='{"action":"x","risk_level":"low"}',
+        headers={"Content-Type": "application/json"},
+    ).json()["gate"] == "allow"
+    assert c.post(
+        "/v1/council/bogus",
+        content="{}",
+        headers={"Content-Type": "application/json"},
+    ).status_code == 404
 
 
 def test_rest_api_bearer_token(monkeypatch):
@@ -83,7 +95,7 @@ def test_rest_api_bearer_token(monkeypatch):
     from council.api import build_app
 
     monkeypatch.setenv("COUNCIL_API_TOKEN", "secret")
-    c = TestClient(build_app())
+    c = TestClient(build_app(), base_url="http://127.0.0.1")
     # health is open; protected route requires the token
     assert c.get("/v1/daemon/status").status_code == 401
     ok = c.get("/v1/daemon/status", headers={"Authorization": "Bearer secret"})
@@ -148,7 +160,7 @@ def test_openapi_served_and_valid():
 
     from council.api import build_app
 
-    c = TestClient(build_app())
+    c = TestClient(build_app(), base_url="http://127.0.0.1")
     j = c.get("/openapi.json")
     assert j.status_code == 200
     spec = j.json()

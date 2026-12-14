@@ -14,9 +14,9 @@ not another confident chain-of-thought.**
 <br/>
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-8b5cf6.svg?style=flat-square)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.1.1-2dd4bf.svg?style=flat-square)](src/CHANGELOG.md)
-[![Tests](https://img.shields.io/badge/tests-230%20offline-22c55e.svg?style=flat-square)](src/tests)
-[![Personas](https://img.shields.io/badge/personas-24-f59e0b.svg?style=flat-square)](#-the-personas)
+[![Version](https://img.shields.io/badge/version-1.2.0-2dd4bf.svg?style=flat-square)](src/CHANGELOG.md)
+[![Tests](https://img.shields.io/badge/tests-offline%20verified-22c55e.svg?style=flat-square)](src/tests)
+[![Personas](https://img.shields.io/badge/personas-30-f59e0b.svg?style=flat-square)](#-the-personas)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%C2%B7%20HTTP%20%C2%B7%20SSE-6366f1.svg?style=flat-square)](#-tools)
 [![Harness](https://img.shields.io/badge/harness-agnostic-0ea5e9.svg?style=flat-square)](#-tools)
 
@@ -49,7 +49,7 @@ expensive, you convene the Council.
 
 | Without Council | With Council |
 |:--|:--|
-| 🤖 One model grades its own homework | 🎭 24 independent lenses argue and dissent |
+| 🤖 One model grades its own homework | 🎭 30 independent lenses argue and dissent |
 | 📝 A confident essay | 📊 A calibrated verdict + confidence capped by evidence |
 | 🤝 Agreement bias goes unchecked | 🪞 A sycophancy auditor forces a counter-pass |
 | 💬 "Looks fine to me" | 🔎 A tool-using verifier actually checks the claim |
@@ -73,7 +73,7 @@ expensive, you convene the Council.
 | 🛫 | **Preflight risky actions** | Review deploys, migrations, file ops, and public messages *before* execution. Returns a verdict, the blocking risks, the required checks, and a safer alternative. |
 | 🔍 | **Review plans & diffs** | Stress-test implementation plans and code diffs for bugs, missing tests, integration failures, security regressions, and weak assumptions. |
 | ✅ | **Stress-test claims & decisions** | Fact-check a claim or compare options against explicit criteria, and get one recommended path with its risks and gaps. |
-| 🎭 | **Adversarial deliberation** | 24 lenses across curated panels expose disagreement; the Arbiter synthesizes a calibrated verdict instead of an essay. |
+| 🎭 | **Adversarial deliberation** | 30 lenses across 10 curated panels expose disagreement; the Arbiter synthesizes a calibrated verdict instead of an essay. |
 | 🗳️ | **Anonymous peer review** | Personas rank each other's anonymized outputs (Borda); the Arbiter receives the aggregate ranking and a disagreement map. |
 | ♻️ | **Durable & re-attachable** | Runs are owned by a long-lived daemon, so a dropped connection never orphans work; an identical re-issue re-attaches or reuses the cached verdict. |
 | 🔎 | **Tool-using verification** | Personas surface what they cannot confirm; one unbiased verifier agent checks it with *real* tools (or web search); personas re-decide on the findings. |
@@ -96,9 +96,9 @@ expensive, you convene the Council.
 
 | | Capability | Original | 🏛️ Council (this build) |
 |:--:|:--|:--|:--|
-| 🎭 | **Personas** | 5 | **24** — 5 core + 18 anti-sycophancy lenses + sycophancy auditor |
-| 🧩 | **Bounded panels** | ❌ | **9** — truth · anti_sycophancy · architecture · ship_gate(+audited) · product_strategy · research_review · fast · deep |
-| 🎚️ | **Presets** | ❌ | **6** — balanced · security · arch · product · research · adversarial |
+| 🎭 | **Personas** | 5 | **30** — 5 core + 19 anti-sycophancy lenses + 6 True-CEO code/UI gate specialists |
+| 🧩 | **Bounded panels** | ❌ | **10** — truth · anti_sycophancy · architecture · ship_gate(+audited) · ceo_gate · product_strategy · research_review · fast · deep |
+| 🎚️ | **Presets** | ❌ | **8** — balanced · security · audited · ceo · arch · product · research · adversarial |
 | 🗳️ | **Anonymous peer review** | ❌ | **✅ Borda** aggregate + disagreement map |
 | 🧭 | **Accuracy ceiling** | ❌ | **✅ Engine-enforced** — caps confidence when evidence is thin or critics disagree |
 | 🔎 | **Tool-using verification** | ❌ | **✅ Two/three-pass** — one unbiased verifier agent checks open items with real tools (or web search), personas re-decide |
@@ -106,7 +106,7 @@ expensive, you convene the Council.
 | 🔌 | **Provider lanes** | OpenRouter/OpenAI | **hermes / in-process** (host-native) · codex-cli · copilot-cli · gemini-cli · offline |
 | ♻️ | **Durability** | dies with the connection | **✅ Daemon owns the run** — re-attach · single-flight dedup · self-recovery reaper |
 | ⏱️ | **Wall-clock safety** | read-timeout only | **✅ Hard wall-clock bound** per backend call (kills dripping-stream hangs) |
-| 🤖 | **Persona orchestration** | ❌ | **24 spawnable `council-*` profiles** + agent defs for Kanban |
+| 🤖 | **Persona orchestration** | ❌ | **30 spawnable `council-*` profiles** + agent defs for Kanban |
 | 🧠 | **RL / DPO signals** | pairs + rewards | **✅ `CouncilEvaluator`** — normalized rewards, DPO pairs from peer-ranking |
 | 🌐 | **Evidence retrieval** | URL fetch + search | **✅ SSRF-guarded** fetch + search **+ citation-quality scoring** that relaxes the ceiling |
 | 📡 | **Transport** | stdio | **stdio + streamable-HTTP + SSE MCP + REST API** |
@@ -123,12 +123,12 @@ expensive, you convene the Council.
 
 ## 🎭 The Personas
 
-**24 critics, each holding exactly one lens.** The same model wears every persona
+**30 critics, each holding exactly one lens.** The same model wears every persona
 through an isolated, stateless call, so diversity comes from *role + lens + the
 deliberation contract*, not from juggling providers. Every critic is told **not
 to balance** (balancing is the Arbiter's job), so nobody softens their finding to
 sound reasonable. A curated **panel** decides which lenses fire for a given
-question; the `standard` council never wakes all 24 at once.
+question; the `standard` council never wakes all 30 at once.
 
 ### ⭐ The Core Five
 
@@ -221,18 +221,16 @@ friendly `preset=` alias). Every panel below also runs the **Arbiter**; a ✅ in
 
 | Panel (`preset`) | Lenses it convenes | 2nd pass |
 |---|---|:--:|
-| 🎯 `truth` (`balanced`) | Skeptic · Oracle · Advocate | — |
-| ⚡ `fast` | Skeptic | — |
-| 🌊 `deep` | Skeptic · Oracle · Advocate · Contrarian | ✅ |
+| 🎯 `truth` (`balanced`) | Skeptic · Oracle · Advocate · Contrarian · Evidence Auditor · Assumption Hunter · Pre-mortem Analyst | — |
+| ⚡ `fast` | Skeptic · Oracle · Devil's Advocate (Code-Gate) · Evidence Auditor · Assumption Hunter · Pre-mortem Analyst | — |
+| 🌊 `deep` | Skeptic · Oracle · Advocate · Contrarian · Devil's Advocate · Evidence Auditor · Pre-mortem Analyst | ✅ |
 | 🥊 `anti_sycophancy` (`adversarial`) | Skeptic · Devil's Advocate · Assumption Hunter · Evidence Auditor · Pre-mortem Analyst · Sycophancy Auditor | ✅ |
-| 🏛️ `architecture` (`arch`) | Security Auditor · Simplicity Champion · Scalability Architect · Maintainability Advocate · DX Critic | — |
-| 🚢 `ship_gate` (`security`) | Security Auditor · Compliance Officer · Pre-mortem Analyst · Oracle · Sycophancy Auditor | ✅ |
-| 📦 `product_strategy` (`product`) | Business Strategist · User Advocate · Design Critic · Innovation Explorer · Budget Hawk | — |
-| 🔬 `research_review` (`research`) | Methodologist · Harsh Referee · Evidence Auditor · Assumption Hunter · Oracle | ✅ |
-
-> 🔒 `ship_gate_audited` is the ninth panel: `ship_gate` plus the **Evidence
-> Auditor**, auto-selected for the strictest gate-class calls
-> (`COUNCIL_GATE_PANEL=ship_gate_audited`).
+| 🏛️ `architecture` (`arch`) | Security Auditor · Simplicity Champion · Scalability Architect · Maintainability Advocate · DX Critic · Architecture Critic | ✅ |
+| 🚢 `ship_gate` (`security`) | Security Auditor · Compliance Officer · Pre-mortem Analyst · Oracle · Sycophancy Auditor · Devil's Advocate (Code-Gate) | ✅ |
+| 🔒 `ship_gate_audited` (`audited`) | Security Investigator · Slop & Stub Hunter · Test Integrity Auditor · Devil's Advocate (Code-Gate) · Architecture Critic · Pre-mortem Analyst · Compliance Officer · Sycophancy Auditor | ✅ |
+| ⚖️ `ceo_gate` (`ceo`) | Security Investigator · Slop & Stub Hunter · Test Integrity Auditor · Devil's Advocate (Code-Gate) · Architecture Critic · Pre-mortem Analyst | ✅ |
+| 📦 `product_strategy` (`product`) | Business Strategist · User Advocate · Design Critic · Innovation Explorer · Budget Hawk · Chief of Staff | — |
+| 🔬 `research_review` (`research`) | Methodologist · Harsh Referee · Evidence Auditor · Assumption Hunter · Oracle · Contrarian | ✅ |
 
 > 🛠️ **Make them yours.** Add or override any persona in
 > `workspace/personas/persona-roster.yaml` and any panel in
@@ -271,7 +269,7 @@ deliberations) for low-latency gating. `query` accepts `evidence_search=true`
 | 🌊 `deep` | 4 critics + second Arbiter pass | High-stakes or contentious decisions |
 
 Panels keep runs **bounded** — `standard` council never accidentally invokes all
-24 personas. For a hard decision, add `peer_review=true`.
+30 personas. For a hard decision, add `peer_review=true`.
 
 ---
 
@@ -397,7 +395,7 @@ into your host's skills directory through your normal skill-install step.
 <br/>
 
 ```bash
-# offline, deterministic — no network, no provider key (230 tests)
+# offline, deterministic — no network, no provider key
 COUNCIL_SRC=$PWD/src COUNCIL_WORKSPACE=$PWD/workspace PYTHONPATH=$PWD/src/libs \
   python -m pytest src/tests/ -q
 python src/tests/test_daemon_control.py    # daemon: dedup, cache, cancel, reaper, fallback
@@ -554,7 +552,7 @@ council/
     defaults/
       personas/persona-roster.yaml   panels/panels.yaml   profiles/index.yaml
       skills/council/                # packaged skills (incl. using-council)
-    tests/                  # offline pytest suite (230) + daemon control suite
+    tests/                  # offline pytest suite + daemon control suite
   workspace/                # durable user state (survives updates)
     personas/  panels/  config/  audit/  runs/  state/
   examples/                 # integrations.md · api_usage.md · benchmark_matrix.md
@@ -789,7 +787,7 @@ Built on the adversarial-council concept from
 [NousResearch/hermes-agent #848](https://github.com/NousResearch/hermes-agent/pull/848)
 and the original [Ridwannurudeen/hermes-council](https://github.com/Ridwannurudeen/hermes-council).
 
-This build adds the durability daemon, the expanded 24-persona roster and bounded
+This build adds the durability daemon, the expanded 30-persona roster and 10 bounded
 panels, anonymous peer review, the engine-enforced accuracy ceiling, sycophancy
 auditing, tool-using verification, multi-lane providers, the REST API, RL/DPO
 signals, and the spawnable `council-*` profiles.

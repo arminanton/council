@@ -1,7 +1,6 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["libs"]
-addopts = "-q"
 
 [tool.council]
 source_model = "pristine-src-plus-workspace-overlay"

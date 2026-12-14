@@ -32,7 +32,9 @@ Transport: newline-delimited JSON over an ``AF_UNIX`` stream socket at
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import os
 import signal
 import socket
@@ -40,11 +42,62 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from .paths import ensure_workspace_dirs, get_paths
 from .runstore import CouncilCancelled, RunStore, bind_run, result_ttl
+
+logger = logging.getLogger(__name__)
+
+_EFFECTIVE_ENV_KEYS = (
+    "COUNCIL_PROVIDER",
+    "COUNCIL_MODEL",
+    "COUNCIL_LEDGER_DIR",
+    "COUNCIL_STAGE0_AUTOCHECK",
+    "COUNCIL_ALLOW_SYNTHETIC_DIFF",
+    "COUNCIL_SYCOPHANCY_AUTOFORCE",
+    "COUNCIL_SYCOPHANCY_THRESHOLD",
+    "COUNCIL_GATE_MODE",
+    "COUNCIL_GATE_PANEL",
+    "COUNCIL_GATE_PEER_REVIEW",
+    "COUNCIL_ARBITER_MODEL",
+    "COUNCIL_ARBITER_PROVIDER",
+    "COUNCIL_BUILDER_MODEL",
+    "COUNCIL_DELIBERATOR_MODEL",
+    "COUNCIL_VERIFIER_STRATEGY",
+    "COUNCIL_MAC_SAFARI",
+    "COUNCIL_EVIDENCE_SEARCH",
+    "COUNCIL_MAX_PARALLEL",
+    "COUNCIL_RESULT_TTL",
+    "COUNCIL_STAGE0_CACHE_TTL",
+    "COUNCIL_STAGE0_CHECK_TIMEOUT",
+    "COUNCIL_VERDICT_TTL_SECONDS",
+    "AUTOPILOT_VERIFICATION_EXEC",
+    "COUNCIL_CLI_TIMEOUT",
+    "COUNCIL_HERMES_TIMEOUT",
+    "COUNCIL_BACKEND_RETRIES",
+    "COUNCIL_ALLOW_UNINTERCEPTED_REMOTE_BROWSER",
+    "COUNCIL_STAGE0_SANDBOX",
+    "COUNCIL_STAGE0_EXTRA_RO_PATHS",
+    "COUNCIL_NONGIT_MAX_FILES",
+    "COUNCIL_NONGIT_MAX_BYTES",
+    "COUNCIL_VERIFIER_CHECK_TIMEOUT",
+)
+
+
+def _effective_env_fingerprint(
+    keys: tuple[str, ...] = _EFFECTIVE_ENV_KEYS,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Hash sorted effective override env key=value pairs for daemon drift detection."""
+    src_env = os.environ if env is None else env
+    h = hashlib.sha256()
+    for k in sorted(set(keys)):
+        val = str(src_env.get(k, "")).strip()
+        h.update(f"{k}={val}\n".encode("utf-8"))
+    return h.hexdigest()
 
 
 def _state_dir() -> Path:
@@ -83,6 +136,30 @@ def _recv_line(conn: socket.socket, limit: int = 8 * 1024 * 1024) -> bytes:
     return b"".join(chunks)
 
 
+def _code_fingerprint() -> str:
+    """Hash sorted (filename, mtime_ns, size) for all *.py/*.yaml in council package and defaults."""
+    pkg_dir = Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    files = sorted(
+        [*pkg_dir.glob("*.py"), *pkg_dir.glob("*.yaml")],
+        key=lambda item: item.name,
+    )
+    defaults_dir = pkg_dir.parent.parent / "defaults"
+    if defaults_dir.is_dir():
+        defaults_files = sorted(
+            (p for p in defaults_dir.rglob("*") if p.is_file() and p.suffix in {".yaml", ".yml"}),
+            key=lambda item: str(item.relative_to(defaults_dir)),
+        )
+        files.extend(defaults_files)
+    for p in files:
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        h.update(f"{p.name}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
 class CouncilDaemon:
     def __init__(self) -> None:
         ensure_workspace_dirs()
@@ -93,6 +170,8 @@ class CouncilDaemon:
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
         self._started = time.time()
+        self._code_fingerprint = _code_fingerprint()
+        self._effective_env = _effective_env_fingerprint()
 
     # ---- job execution ------------------------------------------------- #
     def _run_job(self, key: str) -> None:
@@ -109,8 +188,8 @@ class CouncilDaemon:
                 meta = result.get("meta", {}) if isinstance(result, dict) else {}
                 st.provider = str(meta.get("provider", st.provider))
                 st.model = str(meta.get("model", st.model))
-            except Exception:
-                pass
+            except (AttributeError, TypeError, ValueError) as exc:
+                logger.debug("daemon job meta extraction skipped for %s: %s", st.key, exc)
             self.store.complete(st, result=result)
         except CouncilCancelled as exc:
             self.store.complete(st, error=f"cancelled: {exc}", status="cancelled")
@@ -143,7 +222,12 @@ class CouncilDaemon:
                 "runs": len(self.store.snapshot()),
                 "max_jobs": _max_jobs(),
                 "result_ttl_s": result_ttl(),
+                "code_fingerprint": self._code_fingerprint,
+                "effective_env": self._effective_env,
             }
+        if op == "shutdown":
+            threading.Thread(target=self.stop, name="council-daemon-shutdown", daemon=True).start()
+            return {"ok": True, "stopping": True}
         if op == "submit":
             tool = req.get("tool")
             args = req.get("args") or {}
@@ -200,13 +284,13 @@ class CouncilDaemon:
             resp = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         try:
             conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
-        except Exception:
-            pass
+        except OSError as exc:
+            logger.debug("daemon response send failed: %s", exc)
         finally:
             try:
                 conn.close()
-            except Exception:
-                pass
+            except OSError as exc:
+                logger.debug("daemon socket close failed: %s", exc)
 
     # ---- background maintenance --------------------------------------- #
     def _reaper_loop(self) -> None:
@@ -222,8 +306,8 @@ class CouncilDaemon:
                 if now - last_cleanup > 300:
                     self.store.cleanup_disk()
                     last_cleanup = now
-            except Exception:
-                pass
+            except (OSError, ValueError, RuntimeError) as exc:
+                logger.warning("daemon reaper loop iteration failed: %s", exc)
             self._stop.wait(timeout=3.0)
 
     # ---- lifecycle ----------------------------------------------------- #
@@ -232,8 +316,8 @@ class CouncilDaemon:
         try:
             if self._sock is not None:
                 self._sock.close()
-        except Exception:
-            pass
+        except OSError as exc:
+            logger.debug("daemon listener close failed: %s", exc)
 
     def serve(self) -> int:
         os.environ["COUNCIL_IN_DAEMON"] = "1"  # workers must not recurse into delegation
@@ -247,7 +331,11 @@ class CouncilDaemon:
             pass
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(str(path))
+        old_umask = os.umask(0o177)
+        try:
+            srv.bind(str(path))
+        finally:
+            os.umask(old_umask)
         os.chmod(str(path), 0o600)
         srv.listen(64)
         self._sock = srv
@@ -272,11 +360,16 @@ class CouncilDaemon:
         try:
             srv.close()
         finally:
+            self.pool.shutdown(wait=True)
+            try:
+                path.unlink()
+            except OSError as exc:
+                logging.getLogger(__name__).debug("daemon socket unlink failed: %s", exc)
             try:
                 if pid_path().read_text(encoding="utf-8").strip() == str(os.getpid()):
                     pid_path().unlink()
-            except Exception:
-                pass
+            except OSError as exc:
+                logging.getLogger(__name__).debug("daemon pid unlink failed: %s", exc)
         return 0
 
 
@@ -292,7 +385,8 @@ def _ping_existing(path: Path) -> bool:
         data = c.recv(65536)
         c.close()
         return bool(data) and json.loads(data.decode("utf-8")).get("ok") is True
-    except Exception:
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        logger.debug("daemon ping_existing failed for %s: %s", path, exc)
         return False
 
 
