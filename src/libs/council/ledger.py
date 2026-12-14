@@ -324,6 +324,8 @@ def record_decision(
                                 {
                                     "persona": entry.get("persona", ""),
                                     "reliability": entry.get("reliability", ""),
+                                    "status": entry.get("status", ""),
+                                    "session_ok": entry.get("session_ok"),
                                     "flaws": flaws,
                                 }
                             )

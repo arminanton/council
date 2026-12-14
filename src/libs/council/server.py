@@ -209,6 +209,7 @@ def _tool_schemas_canonical() -> list[dict[str, Any]]:
                         "properties": {
                             "persona": text_prop,
                             "reliability": text_prop,
+                            "status": text_prop,
                             "flaws": {"type": "array", "items": text_prop},
                             "session_ok": bool_prop,
                             "stats": {"type": "object"},

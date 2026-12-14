@@ -1281,6 +1281,26 @@ def test_round5_gate_and_polish_remediations(tmp_path: Path, monkeypatch: pytest
     assert res_veto_slip["verdict"] == "deny"
     assert prep["personas"][0] in res_veto_slip["meta"]["forensic_error"]
 
+    # 4b. FABRICATED_CITATION and TOOL_ERROR MUST ALWAYS deny even with reliability='medium', session_ok=True, veto=False
+    for bad_code in ("FABRICATED_CITATION", "TOOL_ERROR"):
+        bad_audits = [
+            {"persona": p, "reliability": "medium" if i == 0 else "high", "status": bad_code if i == 0 else "CLEAN", "session_ok": True, "flaws": [bad_code] if i == 0 else []}
+            for i, p in enumerate(prep["personas"])
+        ]
+        res_bad_code = deliberation.adjudicate_verdicts(
+            repo_path=str(repo),
+            git_state_hash=prep["git_state_hash"],
+            stage0_report=prep["stage0_report"],
+            critic_verdicts=critics,
+            arbiter_verdict=arb_r5,
+            critic_session_audits=bad_audits,
+            panel="ship_gate_audited",
+            session_id="s-r5",
+            record_ledger=False,
+        )
+        assert res_bad_code["verdict"] == "deny"
+        assert prep["personas"][0] in res_bad_code["meta"]["forensic_error"]
+
     # 5. prompts.py explicitly forbids diff-hunk citations and snippet suffixes in grounded_citations
     assert "NEVER append code snippets" in prompts._DELIBERATOR_CONTRACT
     assert "diff hunk-header line numbers" in prompts._ANTI_SYCOPHANCY

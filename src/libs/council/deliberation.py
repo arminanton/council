@@ -3162,7 +3162,7 @@ def adjudicate_verdicts(
                     or (isinstance(sess_ok, str) and sess_ok.strip().lower() in {"false", "0", "no", ""})
                 )
                 minor_slip_ok = (
-                    audit_status in {"MINOR_CITATION_SLIP", "FABRICATED_CITATION"}
+                    audit_status == "MINOR_CITATION_SLIP"
                     and rel == "medium"
                     and not sess_bad
                     and canon_ap not in vetoing_personas
