@@ -605,7 +605,7 @@ def _is_truthy_env(name: str) -> bool:
 
 def _is_valid_loopback_ls_address(addr: str) -> bool:
     raw = (addr or "").strip()
-    if not raw or "://" in raw:
+    if not raw or "://" in raw or "?" in raw or "#" in raw:
         return False
     try:
         parsed = urllib.parse.urlsplit(f"http://{raw}")
@@ -718,7 +718,7 @@ def _extract_agy_json_response(raw_text: str) -> tuple[str, str]:
 
     decoder = json.JSONDecoder()
     top_offsets: list[int] = []
-    indented_offsets: list[int] = []
+    indented_offsets: list[tuple[int, int]] = []
     pos = 0
     for line in stripped.splitlines(keepends=True):
         lstripped = line.lstrip()
@@ -727,9 +727,10 @@ def _extract_agy_json_response(raw_text: str) -> tuple[str, str]:
             if indent == 0:
                 top_offsets.append(pos)
             else:
-                indented_offsets.append(pos + indent)
+                indented_offsets.append((indent, pos + indent))
         pos += len(line)
-    for start in (*reversed(top_offsets), *reversed(indented_offsets)):
+    ordered_indented = [off for _, off in sorted(indented_offsets, key=lambda pair: (pair[0], -pair[1]))]
+    for start in (*reversed(top_offsets), *ordered_indented):
         try:
             obj, _ = decoder.raw_decode(stripped, start)
         except (ValueError, TypeError):

@@ -1742,6 +1742,8 @@ def test_agy_json_preamble_empty_response_non_zero_cleanup_and_env_stripping(
     assert client._is_valid_loopback_ls_address("[::1]:46080") is True
     assert client._is_valid_loopback_ls_address("localhost:46080") is True
     assert client._is_valid_loopback_ls_address("127.0.0.1:46080/") is False
+    assert client._is_valid_loopback_ls_address("127.0.0.1:46080?") is False
+    assert client._is_valid_loopback_ls_address("127.0.0.1:46080#") is False
     assert client._is_valid_loopback_ls_address("169.254.169.254:80") is False
     assert client._is_valid_loopback_ls_address("127.0.0.1:46080/evil") is False
     assert client._is_valid_loopback_ls_address("user@127.0.0.1:46080") is False
@@ -1803,14 +1805,20 @@ def test_agy_json_preamble_empty_response_non_zero_cleanup_and_env_stripping(
 
     async def _run_and_cancel() -> None:
         task = asyncio.create_task(client.cli_call("sys", "SLEEP", provider="agy", model="default"))
-        await asyncio.sleep(0.1)
+        for _ in range(50):
+            if list((ws_dir / "audit/_running").glob("*.run")):
+                break
+            await asyncio.sleep(0.02)
+        assert len(list((ws_dir / "audit/_running").glob("*.run"))) == 1
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
 
     asyncio.run(_run_and_cancel())
-    running_dir = ws_dir / "audit/running"
+    running_dir = ws_dir / "audit/_running"
+    assert running_dir.is_dir()
     assert list(running_dir.glob("*")) == []
+    assert any("# ---- CANCELLED ----" in p.read_text() for p in (ws_dir / "audit").glob("*.log"))
 
 
 def test_cargo_validation_and_landlock_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1828,6 +1836,8 @@ def test_cargo_validation_and_landlock_hardening(tmp_path: Path, monkeypatch: py
         "cargo test -- /etc/passwd",
         "git --git-dir=/tmp/g status",
         "git -C /etc status",
+        "ls /etc",
+        "find /home",
     ):
         ok, _ = verification.validate_command(bad_cmd)
         assert not ok, f"Expected rejection for {bad_cmd}"

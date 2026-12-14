@@ -279,7 +279,10 @@ def _check_segment_path_confinement(verb: str, tokens: list[str]) -> tuple[bool,
                 return False, f"parent path traversal not allowlisted: {tok!r}"
             if re.search(r"/(?:home|users)/[^/]+/\.[^/]", item, re.I):
                 return False, f"user hidden dotfile path not allowlisted: {tok!r}"
-            if verb in _READ_PATH_CONFINED_VERBS and item.startswith(("/home/", "/Users/", "/etc/", "/var/", "/proc/", "/sys/")):
+            if verb in _READ_PATH_CONFINED_VERBS and (
+                item in ("/home", "/Users", "/etc", "/var", "/proc", "/sys")
+                or item.startswith(("/home/", "/Users/", "/etc/", "/var/", "/proc/", "/sys/"))
+            ):
                 return False, f"outside-workdir absolute path not allowlisted for {verb}: {tok!r}"
             if verb == "git" and (
                 item in ("/etc", "/var", "/proc", "/sys")
@@ -1204,7 +1207,16 @@ def run_verifications(agent: Any, contract: Any) -> VerificationReport:
                 ))
                 continue
             remaining = max(1.0, min(per_cmd, budget - spent))
-            r = _run_one(c.id, c.verify_cmd, timeout=remaining, workdir=workdir, output_cap=cap)
+            exec_cmd, venv_bound, venv_root = resolve_confined_venv_command(c.verify_cmd, workdir)
+            r = _run_one(
+                c.id,
+                exec_cmd,
+                timeout=remaining,
+                workdir=workdir,
+                output_cap=cap,
+                include_workdir_venv=venv_bound,
+                venv_root=venv_root,
+            )
             spent += r.duration_s
             report.receipts.append(r)
             logger.info("autopilot: verify %s `%s` -> %s (exit=%s, %.1fs)",
