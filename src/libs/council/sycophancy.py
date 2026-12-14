@@ -167,7 +167,7 @@ def audit_sycophancy(
     )
     has_rubberstamp_or_ungrounded = any(
         bool(_RUBBERSTAMP_CLAIM_RE.match(str(d.get("claim") or "").strip()))
-        or not p["grounded"]
+        or (require_citations and not p["grounded"])
         for d, p in zip(deliberations, per)
     )
     unanimous_rubberstamp = bool(
@@ -187,10 +187,10 @@ def audit_sycophancy(
             and (any(p["score"] > 0 for p in per) or (copy_paste_boilerplate and has_rubberstamp_or_ungrounded))
         )
     )
-    flagged = overall >= threshold or unanimous_allow or (copy_paste_boilerplate and has_rubberstamp_or_ungrounded)
+    flagged = overall >= threshold or unanimous_allow or unanimous_rubberstamp or (copy_paste_boilerplate and has_rubberstamp_or_ungrounded)
     confidence_cap = None
     if flagged:
-        confidence_cap = 0.50 if (overall >= 0.80 or unanimous_allow or (copy_paste_boilerplate and has_rubberstamp_or_ungrounded)) else 0.60
+        confidence_cap = 0.50 if (overall >= 0.80 or unanimous_allow or unanimous_rubberstamp or (copy_paste_boilerplate and has_rubberstamp_or_ungrounded)) else 0.60
     forced = bool(flagged and _autoforce())
     note = (
         f"Sycophancy signals at/above threshold ({overall:.2f} >= {threshold:.2f}, unanimous_allow={unanimous_allow}): "

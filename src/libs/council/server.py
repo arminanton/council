@@ -432,6 +432,8 @@ def apply_caller_env_defaults(tool: str, args: dict[str, Any]) -> dict[str, Any]
             caller_wd = os.environ.get("COUNCIL_TARGET_WORKDIR", "").strip()
             if caller_wd:
                 call_args["workdir"] = caller_wd
+            elif bool(call_args.get("stage0")) and os.environ.get("COUNCIL_IN_DAEMON") != "1":
+                call_args["workdir"] = os.getcwd()
         for _wd_key in ("workdir", "repo_path"):
             raw_wd = str(call_args.get(_wd_key) or "").strip()
             if raw_wd:

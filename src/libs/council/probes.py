@@ -332,6 +332,9 @@ const spec = JSON.parse(process.argv[3]);
 const { chromium } = require(pwIndex);
 const dns = require('dns').promises;
 const fs = require('fs');
+const http = require('http');
+const https = require('https');
+const net = require('net');
 const path = require('path');
 
 function isPrivateIP(ip) {
@@ -375,25 +378,101 @@ function isLoopbackHost(ip) {
   if (targetIsHttp) { try { targetUrl = new URL(spec.target); } catch (e) { targetUrl = null; } }
   let targetReal = '';
   if (!targetIsHttp && spec.target_real) { try { targetReal = fs.realpathSync(spec.target_real); } catch (e) { targetReal = spec.target_real; } }
-  async function isAllowedHttpUrl(u) {
+  async function validateAndPinHttpUrl(u) {
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+      return { allowed: false, useRouteFetch: false, pinnedIp: null };
+    }
     const isTargetOrigin = Boolean(targetUrl && u.hostname.toLowerCase() === targetUrl.hostname.toLowerCase() && u.port === targetUrl.port && u.protocol === targetUrl.protocol);
     const isTargetLoopback = Boolean(targetUrl && isLoopbackHost(targetUrl.hostname));
     const reqHost = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (isTargetOrigin && isTargetLoopback) {
+      const pinnedIp = (spec.pinned_ip_map && spec.pinned_ip_map[reqHost]) || null;
+      return { allowed: true, useRouteFetch: true, pinnedIp };
+    }
+    if (isLoopbackHost(reqHost) || isPrivateIP(reqHost)) {
+      return { allowed: false, useRouteFetch: false, pinnedIp: null };
+    }
     if (Array.isArray(spec.pinned_hosts) && spec.pinned_hosts.length > 0 && !isTargetLoopback) {
-      if (!spec.pinned_hosts.includes(reqHost)) return false;
-      if (isLoopbackHost(reqHost) || isPrivateIP(reqHost)) return false;
-      return true;
-    }
-    if (!(isTargetOrigin && isTargetLoopback)) {
-      if (isLoopbackHost(reqHost) || isPrivateIP(reqHost)) return false;
-      try {
-        const addrs = await dns.lookup(reqHost, { all: true });
-        if (addrs.some(a => isPrivateIP(a.address))) return false;
-      } catch (e) {
-        return false;
+      if (!spec.pinned_hosts.includes(reqHost)) {
+        return { allowed: false, useRouteFetch: false, pinnedIp: null };
       }
+      const pinnedIp = spec.pinned_ip_map && spec.pinned_ip_map[reqHost];
+      if (!pinnedIp) {
+        return { allowed: false, useRouteFetch: false, pinnedIp: null };
+      }
+      return { allowed: true, useRouteFetch: false, pinnedIp };
     }
-    return true;
+    const mappedIp = spec.pinned_ip_map && spec.pinned_ip_map[reqHost];
+    if (mappedIp) {
+      return { allowed: true, useRouteFetch: false, pinnedIp: mappedIp };
+    }
+    try {
+      const addrs = await dns.lookup(reqHost, { all: true });
+      if (!addrs || addrs.length === 0 || addrs.some(a => isPrivateIP(a.address) || isLoopbackHost(a.address))) {
+        return { allowed: false, useRouteFetch: false, pinnedIp: null };
+      }
+      const v4 = addrs.find(a => a.family === 4);
+      const chosen = (v4 || addrs[0]).address;
+      return { allowed: true, useRouteFetch: false, pinnedIp: chosen };
+    } catch (e) {
+      return { allowed: false, useRouteFetch: false, pinnedIp: null };
+    }
+  }
+  function pinnedNodeFetch(urlStr, method, reqHeaders, bodyBuf, pinnedIp, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const u = new URL(urlStr);
+      const isHttps = u.protocol === 'https:';
+      const mod = isHttps ? https : http;
+      const reqHost = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      const hdrs = {};
+      for (const [k, v] of Object.entries(reqHeaders || {})) {
+        const lk = k.toLowerCase();
+        if (lk === 'host' || lk === 'content-length') continue;
+        hdrs[k] = v;
+      }
+      hdrs.host = u.host;
+      if (bodyBuf && bodyBuf.length > 0) {
+        hdrs['content-length'] = String(bodyBuf.length);
+      }
+      const opts = {
+        protocol: u.protocol,
+        hostname: reqHost,
+        port: u.port ? Number(u.port) : (isHttps ? 443 : 80),
+        path: u.pathname + u.search,
+        method: method || 'GET',
+        headers: hdrs,
+        timeout: timeoutMs || 10000,
+        lookup: (h, lookupOpts, cb) => {
+          if (typeof lookupOpts === 'function') { cb = lookupOpts; lookupOpts = {}; }
+          const fam = net.isIPv6(pinnedIp) ? 6 : 4;
+          if (lookupOpts && lookupOpts.all) return cb(null, [{ address: pinnedIp, family: fam }]);
+          return cb(null, pinnedIp, fam);
+        },
+      };
+      if (isHttps && !net.isIP(reqHost)) {
+        opts.servername = reqHost;
+      }
+      const req = mod.request(opts, res => {
+        const chunks = [];
+        res.on('data', c => chunks.push(c));
+        res.on('end', () => {
+          const outHeaders = {};
+          for (const [k, v] of Object.entries(res.headers || {})) {
+            if (Array.isArray(v)) outHeaders[k] = v.join(', ');
+            else if (v !== undefined) outHeaders[k] = String(v);
+          }
+          resolve({
+            status: res.statusCode || 200,
+            headers: outHeaders,
+            body: Buffer.concat(chunks),
+          });
+        });
+      });
+      req.on('timeout', () => { req.destroy(new Error('pinnedNodeFetch timeout')); });
+      req.on('error', reject);
+      if (bodyBuf && bodyBuf.length > 0) req.write(bodyBuf);
+      req.end();
+    });
   }
   await p.route('**/*', async route => {
     const reqUrl = route.request().url();
@@ -413,39 +492,79 @@ function isLoopbackHost(ip) {
     }
     try {
       let curUrl = reqUrl;
+      let curMethod = route.request().method() || 'GET';
+      let curBody = route.request().postDataBuffer() || null;
+      let curHeaders = {};
+      for (const [k, v] of Object.entries(route.request().headers() || {})) {
+        const lk = k.toLowerCase();
+        if (lk === 'host' || lk === 'content-length') continue;
+        curHeaders[k] = v;
+      }
       let hop = 0;
-      let resp = null;
+      let respObj = null;
+      const reqTimeoutMs = Math.min(Number(spec.timeout_ms) || 10000, 10000);
       while (hop <= 5) {
         const u = new URL(curUrl);
-        if (!(await isAllowedHttpUrl(u))) return route.abort('blockedbyclient');
-        const fetchOpts = hop === 0 ? { url: curUrl, maxRedirects: 0 } : { url: curUrl, method: 'GET', maxRedirects: 0 };
-        const reqHost = u.hostname.replace(/^\[|\]$/, '').toLowerCase();
-        const pinnedIp = spec.pinned_ip_map && spec.pinned_ip_map[reqHost];
-        if (u.protocol === 'http:' && pinnedIp) {
-          const fu = new URL(curUrl);
-          fu.hostname = pinnedIp.includes(':') ? '[' + pinnedIp + ']' : pinnedIp;
-          fetchOpts.url = fu.toString();
-          const baseHeaders = hop === 0 ? { ...route.request().headers() } : {};
-          delete baseHeaders.Host;
-          baseHeaders.host = u.host;
-          fetchOpts.headers = baseHeaders;
+        const check = await validateAndPinHttpUrl(u);
+        if (!check.allowed) return route.abort('blockedbyclient');
+        if (check.useRouteFetch) {
+          const fetchOpts = { url: curUrl, method: curMethod, maxRedirects: 0 };
+          const baseHeaders = { ...curHeaders };
+          if (curBody && curBody.length > 0) {
+            fetchOpts.data = curBody;
+          }
+          if (u.protocol === 'http:' && check.pinnedIp) {
+            const fu = new URL(curUrl);
+            fu.hostname = check.pinnedIp.includes(':') ? '[' + check.pinnedIp + ']' : check.pinnedIp;
+            fetchOpts.url = fu.toString();
+            baseHeaders.host = u.host;
+          }
+          if (Object.keys(baseHeaders).length > 0) {
+            fetchOpts.headers = baseHeaders;
+          }
+          const rfResp = await route.fetch(fetchOpts);
+          const st = rfResp.status();
+          respObj = {
+            status: st,
+            headers: rfResp.headers(),
+            body: (st >= 300 && st < 400) ? Buffer.alloc(0) : await rfResp.body(),
+          };
+        } else {
+          respObj = await pinnedNodeFetch(curUrl, curMethod, curHeaders, curBody, check.pinnedIp, reqTimeoutMs);
         }
-        resp = await route.fetch(fetchOpts);
-        const st = resp.status();
+        const st = respObj.status;
         if (st >= 300 && st < 400) {
-          const loc = resp.headers()['location'];
+          const loc = respObj.headers['location'];
           if (!loc) break;
-          curUrl = new URL(loc, curUrl).toString();
+          const nextUrl = new URL(loc, curUrl);
+          if (nextUrl.origin !== u.origin) {
+            for (const k of Object.keys(curHeaders)) {
+              const lk = k.toLowerCase();
+              if (lk === 'authorization' || lk === 'cookie' || lk === 'proxy-authorization') {
+                delete curHeaders[k];
+              }
+            }
+          }
+          if (st !== 307 && st !== 308) {
+            curMethod = 'GET';
+            curBody = null;
+            for (const k of Object.keys(curHeaders)) {
+              const lk = k.toLowerCase();
+              if (lk === 'content-type' || lk === 'content-length') {
+                delete curHeaders[k];
+              }
+            }
+          }
+          curUrl = nextUrl.toString();
           hop += 1;
           continue;
         }
         break;
       }
-      if (!resp || (resp.status() >= 300 && resp.status() < 400 && hop > 5)) {
+      if (!respObj || (respObj.status >= 300 && respObj.status < 400 && hop > 5)) {
         return route.abort('blockedbyclient');
       }
-      const body = await resp.body();
-      return route.fulfill({ status: resp.status(), headers: resp.headers(), body });
+      return route.fulfill({ status: respObj.status, headers: respObj.headers, body: respObj.body });
     } catch (e) {
       return route.abort('blockedbyclient');
     }
@@ -453,8 +572,14 @@ function isLoopbackHost(ip) {
   const url = spec.target_real ? ('file://' + spec.target_real)
       : (spec.target.startsWith('http') || spec.target.startsWith('file://')
       ? spec.target : ('file://' + spec.target));
-  await p.goto(url, { waitUntil: 'load', timeout: 15000 });
-  if (spec.click_selector && spec.click_times) {
+  let gotoOk = true;
+  try {
+    await p.goto(url, { waitUntil: 'load', timeout: 15000 });
+  } catch (e) {
+    gotoOk = false;
+    errors.push('goto_failed: ' + e.message.split('\n')[0]);
+  }
+  if (gotoOk && spec.click_selector && spec.click_times) {
     for (let i = 0; i < spec.click_times; i++) {
       try { await p.click(spec.click_selector, { timeout: 1500 }); }
       catch (e) { errors.push('click_failed: ' + e.message.split('\n')[0]); }
@@ -463,15 +588,23 @@ function isLoopbackHost(ip) {
   const textTimeout = Math.min(Number(spec.timeout_ms) || 10000, 10000);
   let textPresent = true, observedText = null;
   if (spec.assert_text) {
-    const body = await p.textContent('body', { timeout: textTimeout });
-    textPresent = (body || '').includes(spec.assert_text);
+    if (!gotoOk) {
+      textPresent = false;
+    } else {
+      try {
+        const body = await p.textContent('body', { timeout: textTimeout });
+        textPresent = (body || '').includes(spec.assert_text);
+      } catch (e) {
+        textPresent = false;
+      }
+    }
   }
-  if (spec.expect_text_in) {
+  if (gotoOk && spec.expect_text_in) {
     try { observedText = await p.textContent(spec.expect_text_in, { timeout: textTimeout }); }
     catch (e) { observedText = null; }
   }
   let shot = '';
-  if (spec.screenshot) {
+  if (gotoOk && spec.screenshot) {
     shot = spec.screenshot_path;
     try { await p.screenshot({ path: shot }); } catch (e) { shot = ''; }
   }
@@ -479,7 +612,7 @@ function isLoopbackHost(ip) {
       ? (observedText === spec.expect_text_equals) : true;
   const noErrs = spec.require_no_console_errors ? (errors.length === 0) : true;
   const shotOk = spec.screenshot ? Boolean(shot) : true;
-  const PASS = textPresent && textEquals && noErrs && shotOk;
+  const PASS = gotoOk && textPresent && textEquals && noErrs && shotOk;
   console.log(JSON.stringify({
     PASS, observed_text: observedText, text_present: textPresent,
     console_errors: errors, screenshot: shot,
@@ -745,18 +878,23 @@ def _run_browser_playwright(spec: ProbeSpec, node: str, pw: str, *, timeout: flo
             from .evidence import BlockedURLError
 
             try:
-                _pw_h, _pw_s, _pw_ips = _probe_resolve_ips(target)
-                _pin_ip = next((ip for ip in _pw_ips if ":" not in ip), _pw_ips[0])
-                _pin_fmt = f"[{_pin_ip}]" if ":" in _pin_ip else _pin_ip
-                _seen_hosts: set[str] = {_pw_h.lower()}
-                _host_resolver_rules = [f"MAP {_pw_h} {_pin_fmt}"]
-                _pinned_ip_map[_pw_h.lower()] = _pin_ip
+                _seen_hosts: set[str] = set()
+                _host_resolver_rules = []
                 for _ph, _pip in _pinned_pairs:
                     if _ph and _ph.lower() not in _seen_hosts:
                         _seen_hosts.add(_ph.lower())
                         _pfmt = f"[{_pip}]" if ":" in _pip else _pip
                         _host_resolver_rules.append(f"MAP {_ph} {_pfmt}")
                         _pinned_ip_map[_ph.lower()] = _pip
+                _pw_host_low = (_parsed_pw.hostname or "").strip().lower().strip("[]")
+                if _pw_host_low not in _pinned_ip_map:
+                    _pw_h, _pw_s, _pw_ips = _probe_resolve_ips(target)
+                    _pin_ip = next((ip for ip in _pw_ips if ":" not in ip), _pw_ips[0])
+                    _pin_fmt = f"[{_pin_ip}]" if ":" in _pin_ip else _pin_ip
+                    if _pw_h.lower() not in _seen_hosts:
+                        _seen_hosts.add(_pw_h.lower())
+                        _host_resolver_rules.append(f"MAP {_pw_h} {_pin_fmt}")
+                    _pinned_ip_map[_pw_h.lower()] = _pin_ip
                 _pinned_hosts = sorted(_seen_hosts)
             except (BlockedURLError, ValueError) as exc:
                 return ProbeReceipt(

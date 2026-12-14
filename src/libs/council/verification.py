@@ -698,23 +698,52 @@ def _is_safe_ro_toolchain_path(p: Path, real_home: Path) -> bool:
         return False
     if not rp.exists():
         return False
+    try:
+        real_home_res = real_home.resolve()
+    except OSError:
+        real_home_res = real_home
     if rp in {
         Path("/"), Path("/home"), Path("/Users"), Path("/etc"),
         Path("/var"), Path("/proc"), Path("/sys"), Path("/root"), Path("/tmp"),
         real_home,
+        real_home_res,
     }:
         return False
     for m in _SENSITIVE_DOT_MARKERS:
-        cred_dir = real_home / m.lstrip("/")
+        cred_dir = real_home_res / m.lstrip("/")
         try:
             cred_res = cred_dir.resolve()
         except OSError:
             cred_res = cred_dir
         if rp == cred_res or rp.is_relative_to(cred_res):
             return False
-    for parent in (real_home / ".local", real_home / ".cache", real_home / ".config", real_home / ".nvm"):
-        if rp == parent:
+    safe_dotdir_subpaths = {
+        ".local": (".local/bin", ".local/share/uv", ".local/share/mise", ".local/share/pipx", ".local/pipx"),
+        ".cache": (".cache/ms-playwright", ".cache/pip", ".cache/uv"),
+        ".nvm": (".nvm/versions",),
+    }
+    for dotdir_name in (".local", ".cache", ".config", ".nvm"):
+        parent = real_home_res / dotdir_name
+        try:
+            parent_res = parent.resolve()
+        except OSError:
+            parent_res = parent
+        if rp == parent_res:
             return False
+        if rp.is_relative_to(parent_res):
+            allowed_rels = safe_dotdir_subpaths.get(dotdir_name, ())
+            allowed_ok = False
+            for rel in allowed_rels:
+                sub = real_home_res / rel
+                try:
+                    sub_res = sub.resolve()
+                except OSError:
+                    sub_res = sub
+                if rp == sub_res or rp.is_relative_to(sub_res):
+                    allowed_ok = True
+                    break
+            if not allowed_ok:
+                return False
     return True
 
 

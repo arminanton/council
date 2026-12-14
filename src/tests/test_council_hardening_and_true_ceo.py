@@ -25,6 +25,11 @@ SRC = Path(__file__).resolve().parents[1]
 LIBS = SRC / "libs"
 if str(LIBS) not in sys.path:
     sys.path.insert(0, str(LIBS))
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+
+from test_senses_probes import _browser_only
 
 from council import (
     api,
@@ -40,6 +45,8 @@ from council import (
     provenance,
     runstore,
     schemas,
+    server,
+    slop_scan,
     sycophancy,
     verification,
 )
@@ -830,57 +837,6 @@ def test_round3_critic_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert probes._is_explicit_loopback_http("http://127.0.0.1:8000/") is True
     assert probes._is_explicit_loopback_http("http://public.invalid:8000/") is False
 
-    # 3. SEC-1: live Chromium Playwright blocks GET 302 -> loopback SSRF after HEAD 200 preflight (if playwright available)
-    node = probes._node_bin()
-    pw_idx = probes._playwright_index()
-    if node and pw_idx:
-        secret_hits: list[str] = []
-
-        class _RedirectTrickHandler(http.server.BaseHTTPRequestHandler):
-            def do_HEAD(self) -> None:
-                self.send_response(200)
-                self.end_headers()
-
-            def do_GET(self) -> None:
-                if self.path == "/secret":
-                    secret_hits.append(self.path)
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/plain")
-                    self.end_headers()
-                    self.wfile.write(b"TOP_SECRET_LOOPBACK_LEAK")
-                    return
-                self.send_response(302)
-                self.send_header("Location", f"http://127.0.0.1:{srv.server_address[1]}/secret")
-                self.end_headers()
-
-            def log_message(self, *_a) -> None:
-                return
-
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectTrickHandler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        monkeypatch.setattr(probes, "_validate_probe_url", lambda _u: (True, ""))
-        monkeypatch.setattr(evidence, "_resolve_validated_ips", lambda _u: ("public.invalid", "http", ["127.0.0.1"]))
-        try:
-            res = probes._run_browser_playwright(
-                probes.ProbeSpec(
-                    kind=probes.BROWSER,
-                    criterion_id="sec1_302",
-                    target=f"http://public.invalid:{srv.server_address[1]}/",
-                    assert_text="TOP_SECRET_LOOPBACK_LEAK",
-                    screenshot=False,
-                ),
-                node,
-                pw_idx,
-                timeout=15.0,
-                workdir=str(tmp_path),
-            )
-            assert res.status != probes.PASS
-            assert secret_hits == []
-        finally:
-            srv.shutdown()
-            srv.server_close()
-            monkeypatch.undo()
-
     # 4. ARCH-02 & DA-3: slop_scan complete single-line def does not false-flag following block; context-header body edit IS caught
     ok_oneline = (
         "diff --git a/src/mod.py b/src/mod.py\n"
@@ -913,6 +869,293 @@ def test_round3_critic_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     other_dir = tmp_path / ".docker" / "venv"
     other_dir.mkdir(parents=True)
     assert verification._is_safe_ro_toolchain_path(other_dir, real_home) is True
+
+
+@_browser_only
+def test_playwright_302_loopback_ssrf_blocked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Live Chromium Playwright blocks GET 302 -> loopback SSRF after HEAD 200 preflight."""
+    import http.server
+    import threading
+    from council import evidence
+
+    node = probes._node_bin()
+    pw_idx = probes._playwright_index()
+    assert node and pw_idx
+    secret_hits: list[str] = []
+
+    class _RedirectTrickHandler(http.server.BaseHTTPRequestHandler):
+        def do_HEAD(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            if self.path == "/secret":
+                secret_hits.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"TOP_SECRET_LOOPBACK_LEAK")
+                return
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{srv.server_address[1]}/secret")
+            self.end_headers()
+
+        def log_message(self, *_a) -> None:
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectTrickHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setattr(probes, "_validate_probe_url", lambda _u: (True, ""))
+    monkeypatch.setattr(evidence, "_resolve_validated_ips", lambda _u: ("public.invalid", "http", ["127.0.0.1"]))
+    try:
+        res = probes._run_browser_playwright(
+            probes.ProbeSpec(
+                kind=probes.BROWSER,
+                criterion_id="sec1_302",
+                target=f"http://public.invalid:{srv.server_address[1]}/",
+                assert_text="TOP_SECRET_LOOPBACK_LEAK",
+                screenshot=False,
+            ),
+            node,
+            pw_idx,
+            timeout=15.0,
+            workdir=str(tmp_path),
+        )
+        assert res.status in (probes.FAIL, probes.ERROR)
+        assert res.summary.startswith("[playwright")
+        assert secret_hits == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@_browser_only
+def test_playwright_pinned_fetch_preserves_307_and_strips_cross_origin_headers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live Chromium Playwright pinnedNodeFetch preserves 307 method/body and strips cross-origin auth/cookie on 302."""
+    import http.server
+    import threading
+    from council import evidence
+
+    node = probes._node_bin()
+    pw_idx = probes._playwright_index()
+    assert node and pw_idx
+    seen_requests: list[tuple[str, str, str, str, str]] = []
+
+    class _ChainHandler(http.server.BaseHTTPRequestHandler):
+        def do_HEAD(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            auth = self.headers.get("Authorization", "")
+            cookie = self.headers.get("Cookie", "")
+            seen_requests.append(("GET", self.path, auth, cookie, ""))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<html><body><div id='ok'>CHAIN_OK</div></body></html>")
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
+            auth = self.headers.get("Authorization", "")
+            cookie = self.headers.get("Cookie", "")
+            seen_requests.append(("POST", self.path, auth, cookie, body))
+            if self.path == "/step1":
+                self.send_response(307)
+                self.send_header("Location", "/step2")
+                self.end_headers()
+                return
+            if self.path == "/step2":
+                self.send_response(302)
+                self.send_header("Location", f"http://other.public.invalid:{srv.server_address[1]}/final")
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, *_a) -> None:
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ChainHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    monkeypatch.setattr(probes, "_validate_probe_url", lambda _u: (True, ""))
+    monkeypatch.setattr(
+        probes,
+        "_resolve_probe_redirect_chain",
+        lambda _u, timeout=3.0: (
+            True,
+            "",
+            [("public.invalid", "127.0.0.1"), ("other.public.invalid", "127.0.0.1")],
+        ),
+    )
+    monkeypatch.setattr(
+        evidence,
+        "_resolve_validated_ips",
+        lambda u: ("other.public.invalid" if "other" in u else "public.invalid", "http", ["127.0.0.1"]),
+    )
+    try:
+        html_page = (
+            "<html><body><script>"
+            f"fetch('http://public.invalid:{port}/step1', {{"
+            "method:'POST', headers:{'Authorization':'Bearer secret-tok','Cookie':'sid=xyz'}, body:'payload123'"
+            "}).then(r=>r.text()).then(t=>{document.body.innerHTML=t;});"
+            "</script></body></html>"
+        )
+
+        class _PageAndChainHandler(_ChainHandler):
+            def do_GET(self) -> None:
+                if self.path == "/start":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(html_page.encode("utf-8"))
+                    return
+                super().do_GET()
+
+        srv.RequestHandlerClass = _PageAndChainHandler
+        res = probes._run_browser_playwright(
+            probes.ProbeSpec(
+                kind=probes.BROWSER,
+                criterion_id="pinned_307_302",
+                target=f"http://public.invalid:{port}/start",
+                assert_text="CHAIN_OK",
+                screenshot=False,
+            ),
+            node,
+            pw_idx,
+            timeout=15.0,
+            workdir=str(tmp_path),
+        )
+        assert res.status == probes.PASS
+        assert ("POST", "/step1", "Bearer secret-tok", "", "payload123") in [
+            (m, p, a, "", b) for (m, p, a, _c, b) in seen_requests
+        ]
+        assert ("POST", "/step2", "Bearer secret-tok", "", "payload123") in [
+            (m, p, a, "", b) for (m, p, a, _c, b) in seen_requests
+        ]
+        final_gets = [r for r in seen_requests if r[0] == "GET" and r[1] == "/final"]
+        assert final_gets == [("GET", "/final", "", "", "")]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_round4_critic_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Round 4 remediations across probes, daemon_client, daemon, server, verification, sycophancy, slop_scan, openapi."""
+    # 1. probes._BROWSER_JS HTTPS pinning + /g IPv6 stripping + _pinned_pairs reuse
+    assert "https.request" in probes._BROWSER_JS or "const mod = isHttps ? https : http;" in probes._BROWSER_JS
+    assert "opts.servername = reqHost;" in probes._BROWSER_JS
+    assert "replace(/^\\[|\\]$/g, '')" in probes._BROWSER_JS
+
+    # 2. daemon_client._is_stale_daemon matches both stripped and full env, and catches drift
+    monkeypatch.setenv("COUNCIL_PROVIDER", "codex")
+    monkeypatch.setenv("AUTOPILOT_VERIFICATION_TIMEOUT", "99")
+    monkeypatch.setenv("COUNCIL_BACKEND_BACKOFF_CAP", "7.5")
+    stripped = {k: v for k, v in os.environ.items() if k not in daemon_client._SPAWN_STRIP_ENV}
+    fp_full = daemon._effective_env_fingerprint(env=os.environ)
+    fp_stripped = daemon._effective_env_fingerprint(env=stripped)
+    assert daemon_client._is_stale_daemon({"ok": True, "code_fingerprint": daemon._code_fingerprint(), "effective_env": fp_full}) is False
+    assert daemon_client._is_stale_daemon({"ok": True, "code_fingerprint": daemon._code_fingerprint(), "effective_env": fp_stripped}) is False
+    monkeypatch.setenv("AUTOPILOT_VERIFICATION_TIMEOUT", "120")
+    assert daemon_client._is_stale_daemon({"ok": True, "code_fingerprint": daemon._code_fingerprint(), "effective_env": fp_full}) is True
+    assert daemon_client._is_stale_daemon({"ok": True, "code_fingerprint": daemon._code_fingerprint(), "effective_env": "0" * 64}) is True
+    assert daemon_client._is_stale_daemon({"ok": True, "code_fingerprint": daemon._code_fingerprint(), "effective_env": fp_stripped}) is False
+
+    # 3. daemon draining refusal + _restart_if_stale does not spawn split-brain daemon while draining
+    d = daemon.CouncilDaemon()
+    d._draining = True
+    try:
+        ping_resp = d._dispatch({"op": "ping"})
+        assert ping_resp["ok"] is True and ping_resp["draining"] is True
+        sub_resp = d._dispatch({"op": "submit", "tool": "gate", "args": {"action": "ship"}})
+        assert sub_resp["ok"] is False and "draining" in sub_resp["error"]
+    finally:
+        d.pool.shutdown(wait=False)
+
+    assert daemon_client._pid_alive(-1) is False
+    assert daemon_client._pid_alive(os.getpid()) is False
+    monkeypatch.setattr(daemon_client, "_request", lambda req, timeout=2.0: {"ok": True, "draining": True, "pid": os.getpid()})
+    monkeypatch.setattr(daemon_client, "ping", lambda: {"ok": True, "draining": True, "pid": os.getpid()})
+    monkeypatch.setattr(daemon_client, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(daemon_client.time, "monotonic", iter([0.0, 0.5, 4.0, 0.0, 0.5, 4.0]).__next__)
+    monkeypatch.setattr(daemon_client.time, "sleep", lambda _s: None)
+    assert daemon_client._restart_if_stale() is None
+    assert daemon_client.ensure_daemon() is False
+
+    # 4. server.apply_caller_env_defaults sets workdir=os.getcwd() for stage0=True without minting random UUID
+    monkeypatch.delenv("COUNCIL_TARGET_WORKDIR", raising=False)
+    monkeypatch.delenv("COUNCIL_IN_DAEMON", raising=False)
+    monkeypatch.chdir(tmp_path)
+    applied = server.apply_caller_env_defaults("query", {"stage0": True})
+    assert applied["workdir"] == str(tmp_path)
+    k1 = runstore.job_key("query", applied)
+    assert not k1.startswith("uncached:")
+
+    # 5. verification._is_safe_ro_toolchain_path rejects symlinked $HOME and non-allowlisted dotdirs
+    real_home = tmp_path / "real_home"
+    real_home.mkdir()
+    sym_home = tmp_path / "sym_home"
+    sym_home.symlink_to(real_home)
+    (real_home / ".local" / "bin").mkdir(parents=True)
+    (real_home / ".local" / "share" / "uv").mkdir(parents=True)
+    (real_home / ".local" / "share" / "keyrings").mkdir(parents=True)
+    (real_home / ".config" / "gh").mkdir(parents=True)
+    (real_home / ".cache" / "ms-playwright").mkdir(parents=True)
+    (real_home / ".cache" / "secrets").mkdir(parents=True)
+    assert verification._is_safe_ro_toolchain_path(sym_home, sym_home) is False
+    assert verification._is_safe_ro_toolchain_path(real_home / ".config", real_home) is False
+    assert verification._is_safe_ro_toolchain_path(real_home / ".config" / "gh", real_home) is False
+    assert verification._is_safe_ro_toolchain_path(real_home / ".local" / "share" / "keyrings", real_home) is False
+    assert verification._is_safe_ro_toolchain_path(real_home / ".cache" / "secrets", real_home) is False
+    assert verification._is_safe_ro_toolchain_path(real_home / ".local" / "bin", real_home) is True
+    assert verification._is_safe_ro_toolchain_path(real_home / ".local" / "share" / "uv", real_home) is True
+    assert verification._is_safe_ro_toolchain_path(real_home / ".cache" / "ms-playwright", real_home) is True
+
+    # 6. sycophancy unanimous_rubberstamp fires even with require_citations=False
+    monkeypatch.delenv("COUNCIL_SYCOPHANCY_AUTOFORCE", raising=False)
+    monkeypatch.setenv("COUNCIL_SYCOPHANCY_THRESHOLD", "0.99")
+    delibs = [
+        {"persona": f"p{i}", "claim": f"unique claim {i}", "confidence": 0.9, "veto": False, "evidence": [], "grounded_citations": []}
+        for i in range(3)
+    ]
+    syc = sycophancy.audit_sycophancy(delibs, require_citations=False)
+    assert syc["unanimous_rubberstamp"] is True
+    assert syc["forced_redeliberation"] is True
+    assert syc["confidence_cap"] == 0.50
+
+    # 7. slop_scan PEP 695 generic defs, escaped quotes, and comments in signatures
+    pep695_diff = (
+        "diff --git a/src/mod.py b/src/mod.py\n"
+        "--- a/src/mod.py\n"
+        "+++ b/src/mod.py\n"
+        "@@ -1,5 +1,5 @@\n"
+        "+def generic_fn[T](x: T) -> T: return x\n"
+        "+def escaped_fn(s: str = \"a\\\"b\"): # ) comment\n"
+        "+    return s\n"
+        "+def next_fn() -> int:\n"
+        "+    return 1\n"
+    )
+    assert "python_empty_pass" not in {h.rule for h in slop_scan.scan_unified_diff(pep695_diff)}
+    pep695_stub_diff = (
+        "diff --git a/src/mod.py b/src/mod.py\n"
+        "--- a/src/mod.py\n"
+        "+++ b/src/mod.py\n"
+        "@@ -1,4 +1,4 @@\n"
+        "+def generic_stub[T](x: T) -> T: pass\n"
+        "+def escaped_stub(s: str = \"a\\\"b\"): # ) comment\n"
+        "+    pass\n"
+    )
+    assert "python_empty_pass" in {h.rule for h in slop_scan.scan_unified_diff(pep695_stub_diff)}
+
+    # 8. openapi.yaml RiskLevel enum matches deliberation.py
+    spec = yaml.safe_load((ROOT / "openapi.yaml").read_text(encoding="utf-8"))
+    risk_enum = set(spec["components"]["schemas"]["RiskLevel"]["enum"])
+    assert {"minimal", "read-only", "readonly"}.issubset(risk_enum)
+
 
 
 

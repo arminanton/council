@@ -6564,7 +6564,7 @@ def test_batch_1ah_remediation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
     # 6. probes._BROWSER_JS and _run_browser_camofox fail-closed when screenshot=True and screenshot fails
     assert "const shotOk = spec.screenshot ? Boolean(shot) : true;" in probes._BROWSER_JS
-    assert "const PASS = textPresent && textEquals && noErrs && shotOk;" in probes._BROWSER_JS
+    assert "const PASS = gotoOk && textPresent && textEquals && noErrs && shotOk;" in probes._BROWSER_JS
 
     class _FakeResp:
         def __init__(self, payload: bytes):

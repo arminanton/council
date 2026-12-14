@@ -349,7 +349,7 @@ def scan_unified_diff(
             stripped = code.strip()
             # Python function stub (`def foo(...):` followed by `pass` or `...`, even across blank/comment lines)
             # Skip `@abstractmethod` / `Protocol` class stubs when clearly annotated
-            if re.match(r"^(?:async\s+)?def\s+(\w+)\s*\(", stripped):
+            if re.match(r"^(?:async\s+)?def\s+\w+(?:\[[^\]]+\])?\s*\(", stripped):
                 has_abstract = False
                 for back in range(1, min(idx, 5) + 1):
                     if lines[idx - back][0] != ln - back:
@@ -364,13 +364,22 @@ def scan_unified_diff(
                 paren_depth = 0
                 in_sq = False
                 in_dq = False
+                in_esc = False
                 sig_colon_idx = -1
                 for ci, ch in enumerate(stripped):
+                    if in_esc:
+                        in_esc = False
+                        continue
+                    if (in_sq or in_dq) and ch == "\\":
+                        in_esc = True
+                        continue
                     if ch == "'" and not in_dq:
                         in_sq = not in_sq
                     elif ch == '"' and not in_sq:
                         in_dq = not in_dq
                     elif not in_sq and not in_dq:
+                        if ch == "#":
+                            break
                         if ch == "(":
                             paren_depth += 1
                         elif ch == ")":

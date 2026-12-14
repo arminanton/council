@@ -130,33 +130,58 @@ def _is_stale_daemon(ping_resp: dict[str, Any] | None) -> bool:
     if isinstance(remote_fp, str) and bool(remote_fp) and remote_fp != _code_fingerprint():
         return True
     remote_env = ping_resp.get("effective_env")
+    # Compare against both auto-spawned stripped baseline and caller's full env
+    # so matching operator-started daemons are not falsely killed while env drift is detected.
     stripped_env = {k: v for k, v in os.environ.items() if k not in _SPAWN_STRIP_ENV}
-    expected_env = _effective_env_fingerprint(env=stripped_env)
-    return isinstance(remote_env, str) and bool(remote_env) and remote_env != expected_env
+    expected_spawned = _effective_env_fingerprint(env=stripped_env)
+    expected_caller = _effective_env_fingerprint(env=os.environ)
+    return (
+        isinstance(remote_env, str)
+        and bool(remote_env)
+        and remote_env not in (expected_spawned, expected_caller)
+    )
 
 
-def _restart_if_stale() -> bool:
-    """Return True if a healthy, up-to-date daemon is running; shut down stale ones."""
+def _pid_alive(pid: Any) -> bool:
+    if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError as exc:
+        return isinstance(exc, PermissionError)
+    return True
+
+
+def _restart_if_stale() -> bool | None:
+    """Return True if a healthy up-to-date daemon is running; False if none/exited; None if still draining."""
     r = ping()
     if not r or not r.get("ok"):
         return False
-    if not _is_stale_daemon(r):
+    is_draining = bool(r.get("draining"))
+    if not is_draining and not _is_stale_daemon(r):
         return True
-    _request({"op": "shutdown"}, timeout=2.0)
+    old_pid = r.get("pid")
+    if not is_draining:
+        _request({"op": "shutdown"}, timeout=2.0)
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
-        if not ping():
-            break
+        if not ping() and not _pid_alive(old_pid):
+            return False
         time.sleep(0.1)
-    return False
+    if not ping() and not _pid_alive(old_pid):
+        return False
+    return None
 
 
 def ensure_daemon(timeout: float = 8.0) -> bool:
     """Return True if a daemon is (or becomes) reachable. Spawns one if needed."""
     if os.environ.get("COUNCIL_DAEMON", "1").strip() in {"0", "false", "no", "off"}:
         return False
-    if _restart_if_stale():
+    state = _restart_if_stale()
+    if state is True:
         return True
+    if state is None:
+        return False
     lock_path = socket_path().parent / "council-daemon.spawn.lock"
     try:
         import fcntl
@@ -167,8 +192,11 @@ def ensure_daemon(timeout: float = 8.0) -> bool:
         logging.getLogger(__name__).debug("daemon spawn lock acquire failed: %s", exc)
         lock = None
     try:
-        if _restart_if_stale():
+        state = _restart_if_stale()
+        if state is True:
             return True
+        if state is None:
+            return False
         _spawn_daemon()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:

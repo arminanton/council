@@ -134,6 +134,7 @@ class CouncilDaemon:
             max_workers=_max_jobs(), thread_name_prefix="council-job"
         )
         self._stop = threading.Event()
+        self._draining = False
         self._sock: socket.socket | None = None
         self._started = time.time()
         self._code_fingerprint = _code_fingerprint()
@@ -165,6 +166,8 @@ class CouncilDaemon:
             bind_run(None)
 
     def submit(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self._draining:
+            return {"ok": False, "error": "daemon draining"}
         st, is_new = self.store.get_or_create(tool, args)
         if is_new:
             self.pool.submit(self._run_job, st.key)
@@ -181,19 +184,31 @@ class CouncilDaemon:
     def _dispatch(self, req: dict[str, Any]) -> dict[str, Any]:
         op = req.get("op")
         if op == "ping":
+            snap = self.store.snapshot()
             return {
                 "ok": True,
                 "pid": os.getpid(),
                 "uptime_s": round(time.time() - self._started, 1),
-                "runs": len(self.store.snapshot()),
+                "runs": len(snap),
+                "active_runs": sum(1 for r in snap if r.get("status") == "running"),
+                "draining": self._draining,
                 "max_jobs": _max_jobs(),
                 "result_ttl_s": result_ttl(),
                 "code_fingerprint": self._code_fingerprint,
                 "effective_env": self._effective_env,
             }
         if op == "shutdown":
-            threading.Thread(target=self.stop, name="council-daemon-shutdown", daemon=True).start()
-            return {"ok": True, "stopping": True}
+            self._draining = True
+
+            def _drain_and_stop() -> None:
+                while not self._stop.is_set():
+                    if not any(r.get("status") == "running" for r in self.store.snapshot()):
+                        break
+                    self._stop.wait(timeout=0.1)
+                self.stop()
+
+            threading.Thread(target=_drain_and_stop, name="council-daemon-shutdown", daemon=True).start()
+            return {"ok": True, "stopping": True, "draining": True}
         if op == "submit":
             tool = req.get("tool")
             args = req.get("args") or {}

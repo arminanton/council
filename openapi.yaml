@@ -184,7 +184,7 @@ components:
       default: true_ceo
     RiskLevel:
       type: string
-      enum: [low, medium, high, critical, severe, destructive]
+      enum: [minimal, low, medium, high, critical, severe, destructive, read-only, readonly]
     QueryArgs:
       type: object
       required: [question]
