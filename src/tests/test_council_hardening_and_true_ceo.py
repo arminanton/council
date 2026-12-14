@@ -1725,10 +1725,23 @@ def test_agy_json_preamble_empty_response_non_zero_cleanup_and_env_stripping(
     text2, cid2 = client._extract_agy_json_response(multi_raw)
     assert text2 == "OK" and cid2 == "cid-2"
 
-    # 2. Loopback validation rejects non-loopback, paths, queries, userinfo, and bad ports
+    nested_raw = (
+        "{\n"
+        "  \"session_id\": \"cid-outer\",\n"
+        "  \"nested\": {\n"
+        "    \"response\": \"inner\"\n"
+        "  },\n"
+        "  \"response\": \"outer\"\n"
+        "}\n"
+    )
+    text3, cid3 = client._extract_agy_json_response(nested_raw)
+    assert text3 == "outer" and cid3 == "cid-outer"
+
+    # 2. Loopback validation rejects non-loopback, trailing '/', paths, queries, userinfo, and bad ports
     assert client._is_valid_loopback_ls_address("127.0.0.1:46080") is True
     assert client._is_valid_loopback_ls_address("[::1]:46080") is True
     assert client._is_valid_loopback_ls_address("localhost:46080") is True
+    assert client._is_valid_loopback_ls_address("127.0.0.1:46080/") is False
     assert client._is_valid_loopback_ls_address("169.254.169.254:80") is False
     assert client._is_valid_loopback_ls_address("127.0.0.1:46080/evil") is False
     assert client._is_valid_loopback_ls_address("user@127.0.0.1:46080") is False
@@ -1771,10 +1784,37 @@ def test_agy_json_preamble_empty_response_non_zero_cleanup_and_env_stripping(
         asyncio.run(client.cli_call("sys", "SLEEP", provider="agy", model="default"))
     assert cleaned_log.read_text().splitlines() == ["ephem-err1", "ephem-err1"]
 
+    # 5. COUNCIL_KEEP_AGY_SESSIONS=1 returns verbatim raw output without JSON unwrapping
+    fake_keep = tmp_path / "agy-keep"
+    fake_keep.write_text(
+        "#!/usr/bin/env python3\n"
+        "print('prefix {\"response\": \"inner\"} suffix')\n"
+    )
+    fake_keep.chmod(0o755)
+    monkeypatch.setenv("AGY_CLI", str(fake_keep))
+    monkeypatch.setenv("COUNCIL_KEEP_AGY_SESSIONS", "1")
+    monkeypatch.setenv("COUNCIL_CLI_TIMEOUT", "5")
+    resp_keep = asyncio.run(client.cli_call("sys", "KEEP", provider="agy", model="default"))
+    assert resp_keep.text == 'prefix {"response": "inner"} suffix'
+
+    # 6. CancelledError kills child process and cleans up running marker
+    monkeypatch.setenv("AGY_CLI", str(fake_err))
+    monkeypatch.setenv("COUNCIL_KEEP_AGY_SESSIONS", "0")
+
+    async def _run_and_cancel() -> None:
+        task = asyncio.create_task(client.cli_call("sys", "SLEEP", provider="agy", model="default"))
+        await asyncio.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run_and_cancel())
+    running_dir = ws_dir / "audit/running"
+    assert list(running_dir.glob("*")) == []
+
 
 def test_cargo_validation_and_landlock_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify Cargo command allowlist/flags, .cargo containment, symlink-escape rejection, and real Cargo Landlock."""
-    import shutil
+    """Verify Cargo/git command allowlist, .cargo containment, and Python venv confinement."""
     from council import verification
 
     # 1. Cargo command validation & flag confinement
@@ -1787,6 +1827,7 @@ def test_cargo_validation_and_landlock_hardening(tmp_path: Path, monkeypatch: py
         "cargo test --manifest-path /tmp/Cargo.toml",
         "cargo test -- /etc/passwd",
         "git --git-dir=/tmp/g status",
+        "git -C /etc status",
     ):
         ok, _ = verification.validate_command(bad_cmd)
         assert not ok, f"Expected rejection for {bad_cmd}"
@@ -1796,6 +1837,7 @@ def test_cargo_validation_and_landlock_hardening(tmp_path: Path, monkeypatch: py
         "cargo +stable test",
         "cargo -q check --offline",
         "cargo clippy --all-targets -- -D warnings",
+        "git -C /tmp status",
     ):
         ok, reason = verification.validate_command(good_cmd)
         assert ok, f"Expected allow for {good_cmd}: {reason}"
@@ -1815,57 +1857,84 @@ def test_cargo_validation_and_landlock_hardening(tmp_path: Path, monkeypatch: py
     assert verification._is_safe_ro_toolchain_path(fake_home / ".cargo/registry", fake_home) is True
     assert verification._is_safe_ro_toolchain_path(fake_home / ".cargo/git", fake_home) is True
 
-    # 3. Real Landlock ABI >= 1 symlink-escape test & Cargo execution
-    if verification._detect_landlock_abi() >= 1:
-        repo = tmp_path / "esc_repo"
-        (repo / ".venv/bin").mkdir(parents=True)
-        fake_cargo_bin = fake_home / ".cargo/bin/cargo"
-        fake_cargo_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        fake_cargo_bin.chmod(0o755)
-        (repo / ".venv/bin/python").symlink_to(fake_cargo_bin)
+    # 3. Positive + negative venv confinement for .venv/bin/python -> /usr/bin/python3*
+    repo = tmp_path / "venv_repo"
+    sub = repo / "sub"
+    (repo / ".venv/bin").mkdir(parents=True)
+    sub.mkdir(parents=True)
+    sys_py = next((Path(d) / "python3" for d in ("/usr/bin", "/bin") if (Path(d) / "python3").is_file()), None)
+    assert sys_py is not None
+    (repo / ".venv/bin/python").symlink_to(sys_py)
+    (repo / ".venv/bin/pytest").symlink_to(sys_py)
+    assert verification._venv_binary_confined(repo / ".venv/bin/python", repo / ".venv") is True
+    assert verification._venv_binary_confined(repo / ".venv/bin/pytest", repo / ".venv") is False
+    cmd_root, used_root, root_used = verification.resolve_confined_venv_command("python -V", repo, repo_wd=repo)
+    assert used_root is True and cmd_root == "./.venv/bin/python -V" and root_used == repo
+    cmd_sub, used_sub, sub_root_used = verification.resolve_confined_venv_command("python -V", sub, repo_wd=repo)
+    assert used_sub is True and cmd_sub == "../.venv/bin/python -V" and sub_root_used == repo
 
-        monkeypatch.setenv("HOME", str(fake_home))
-        monkeypatch.setenv("CARGO_HOME", str(fake_home / ".cargo"))
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-        ep = tmp_path / "eph_esc"
-        ep.mkdir()
-        preexec, _abi = verification._build_landlock_preexec(repo, ep)
-        cred_path = str(fake_home / ".cargo/credentials.toml")
-        probe = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                f"import sys\ntry:\n open({cred_path!r}).read()\n sys.exit(99)\nexcept PermissionError:\n print('BLOCKED')\n",
-            ],
-            preexec_fn=preexec,
-            capture_output=True,
-            text=True,
-            timeout=15.0,
-        )
-        assert probe.returncode == 0 and "BLOCKED" in probe.stdout
 
-        # 4. Real Cargo execution inside Landlock when cargo is installed
-        monkeypatch.undo()
-        cargo_exe = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
-        if os.path.isfile(cargo_exe) and os.access(cargo_exe, os.X_OK):
-            crate = tmp_path / "mini_crate"
-            (crate / "src").mkdir(parents=True)
-            (crate / "Cargo.toml").write_text(
-                '[package]\nname = "mini_crate"\nversion = "0.1.0"\nedition = "2021"\n',
-                encoding="utf-8",
-            )
-            (crate / "src/lib.rs").write_text(
-                "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"
-                "#[cfg(test)]\nmod tests {\n    use super::*;\n"
-                "    #[test]\n    fn it_works() { assert_eq!(add(2, 2), 4); }\n}\n",
-                encoding="utf-8",
-            )
-            receipt = verification._run_one(
-                "cargo_test",
-                "cargo test --offline",
-                timeout=60.0,
-                workdir=str(crate),
-                output_cap=4000,
-            )
-            assert receipt.status == "pass", f"Cargo Landlock test failed: {receipt}"
-            assert receipt.sandbox.startswith("landlock_v")
+def test_landlock_venv_symlink_and_cargo_execution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify real Landlock ABI >= 1 symlink-escape rejection and Cargo execution."""
+    import shutil
+    from council import verification
+
+    assert verification._detect_landlock_abi() >= 1
+
+    fake_home = tmp_path / "fake_home"
+    for d in (".cargo/bin", ".cargo/registry", ".cargo/git"):
+        (fake_home / d).mkdir(parents=True, exist_ok=True)
+    (fake_home / ".cargo/credentials.toml").write_text("token = 'secret'\n", encoding="utf-8")
+
+    repo = tmp_path / "esc_repo"
+    (repo / ".venv/bin").mkdir(parents=True)
+    fake_cargo_bin = fake_home / ".cargo/bin/cargo"
+    fake_cargo_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_cargo_bin.chmod(0o755)
+    (repo / ".venv/bin/python").symlink_to(fake_cargo_bin)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("CARGO_HOME", str(fake_home / ".cargo"))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    ep = tmp_path / "eph_esc"
+    ep.mkdir()
+    preexec, _abi = verification._build_landlock_preexec(repo, ep)
+    cred_path = str(fake_home / ".cargo/credentials.toml")
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"import sys\ntry:\n open({cred_path!r}).read()\n sys.exit(99)\nexcept PermissionError:\n print('BLOCKED')\n",
+        ],
+        preexec_fn=preexec,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+    )
+    assert probe.returncode == 0 and "BLOCKED" in probe.stdout
+
+    monkeypatch.undo()
+    cargo_exe = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
+    assert os.path.isfile(cargo_exe) and os.access(cargo_exe, os.X_OK)
+
+    crate = tmp_path / "mini_crate"
+    (crate / "src").mkdir(parents=True)
+    (crate / "Cargo.toml").write_text(
+        '[package]\nname = "mini_crate"\nversion = "0.1.0"\nedition = "2021"\n',
+        encoding="utf-8",
+    )
+    (crate / "src/lib.rs").write_text(
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"
+        "#[cfg(test)]\nmod tests {\n    use super::*;\n"
+        "    #[test]\n    fn it_works() { assert_eq!(add(2, 2), 4); }\n}\n",
+        encoding="utf-8",
+    )
+    receipt = verification._run_one(
+        "cargo_test",
+        "cargo test --offline",
+        timeout=60.0,
+        workdir=str(crate),
+        output_cap=4000,
+    )
+    assert receipt.status == "pass", f"Cargo Landlock test failed: {receipt}"
+    assert receipt.sandbox.startswith("landlock_v")

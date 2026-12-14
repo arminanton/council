@@ -615,7 +615,7 @@ def _is_valid_loopback_ls_address(addr: str) -> bool:
         parsed.scheme != "http"
         or parsed.username is not None
         or parsed.password is not None
-        or parsed.path not in ("", "/")
+        or parsed.path != ""
         or parsed.query
         or parsed.fragment
     ):
@@ -655,7 +655,7 @@ def _delete_ephemeral_agy_conversation(conversation_id: str, binary: str = "") -
                 },
                 method="POST",
             )
-            opener = urllib.request.build_opener(_NoRedirectHandler())
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
             with opener.open(req, timeout=5.0) as resp:  # nosec B310 - validated loopback ANTIGRAVITY_LS_ADDRESS RPC
                 status = getattr(resp, "status", 200)
                 if 200 <= status < 300:
@@ -717,14 +717,19 @@ def _extract_agy_json_response(raw_text: str) -> tuple[str, str]:
             logger.debug("Direct JSON parse of agy output failed (%s); scanning lines", exc)
 
     decoder = json.JSONDecoder()
-    offsets: list[int] = []
+    top_offsets: list[int] = []
+    indented_offsets: list[int] = []
     pos = 0
     for line in stripped.splitlines(keepends=True):
         lstripped = line.lstrip()
         if lstripped.startswith("{"):
-            offsets.append(pos + (len(line) - len(lstripped)))
+            indent = len(line) - len(lstripped)
+            if indent == 0:
+                top_offsets.append(pos)
+            else:
+                indented_offsets.append(pos + indent)
         pos += len(line)
-    for start in reversed(offsets):
+    for start in (*reversed(top_offsets), *reversed(indented_offsets)):
         try:
             obj, _ = decoder.raw_decode(stripped, start)
         except (ValueError, TypeError):
@@ -862,6 +867,29 @@ async def cli_call(
                         command[0] if command else "",
                     )
             raise TimeoutError(f"Council provider {provider} timed out after {timeout}s") from None
+        except asyncio.CancelledError:
+            try:
+                if proc.returncode is None:
+                    proc.kill()
+                    try:
+                        await proc.wait()
+                    except (Exception, asyncio.CancelledError) as exc:
+                        logger.debug("proc wait failed after cancel kill: %s", exc)
+                try:
+                    pumps.cancel()
+                    await pumps
+                except (Exception, asyncio.CancelledError) as exc:
+                    logger.debug("pump cancel failed after cancel kill: %s", exc)
+            finally:
+                try:
+                    log_fh.write(b"\n# ---- CANCELLED ----\n")
+                finally:
+                    log_fh.close()
+                    try:
+                        marker.unlink()
+                    except FileNotFoundError as exc:
+                        logger.debug("marker unlink skipped: %s", exc)
+            raise
 
         rc = proc.returncode
         try:
@@ -891,9 +919,9 @@ async def cli_call(
             f"(full log: {log_path})"
         )
     raw_text = bytes(stdout_buf).decode(errors="replace").strip()
-    if is_agy:
+    if is_agy and not keep_agy:
         text, ephem_cid = _extract_agy_json_response(raw_text)
-        if ephem_cid and not keep_agy:
+        if ephem_cid:
             await asyncio.to_thread(
                 _delete_ephemeral_agy_conversation,
                 ephem_cid,

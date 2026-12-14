@@ -281,6 +281,11 @@ def _check_segment_path_confinement(verb: str, tokens: list[str]) -> tuple[bool,
                 return False, f"user hidden dotfile path not allowlisted: {tok!r}"
             if verb in _READ_PATH_CONFINED_VERBS and item.startswith(("/home/", "/Users/", "/etc/", "/var/", "/proc/", "/sys/")):
                 return False, f"outside-workdir absolute path not allowlisted for {verb}: {tok!r}"
+            if verb == "git" and (
+                item in ("/etc", "/var", "/proc", "/sys")
+                or item.startswith(("/etc/", "/var/", "/proc/", "/sys/"))
+            ):
+                return False, f"system path not allowlisted for git: {tok!r}"
     return True, ""
 
 
@@ -673,8 +678,8 @@ def _scrubbed_env(
             if not dst.exists() and not dst.is_symlink():
                 try:
                     os.symlink(src, dst)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    logger.debug("cargo subdir symlink skipped (%s -> %s): %s", src, dst, exc)
         if "RUSTUP_HOME" not in env and (real_home_path / ".rustup").is_dir():
             env["RUSTUP_HOME"] = str(real_home_path / ".rustup")
     env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
@@ -1043,8 +1048,11 @@ def _venv_binary_confined(cand: Path, venv_base: Path) -> bool:
     except OSError:
         return False
     return resolved_cand.is_relative_to(venv_base.resolve()) or (
-        resolved_cand.parent in _ALLOWED_ABS_BIN_DIRS
-        and (resolved_cand.name == cand.name or resolved_cand.name.startswith("python"))
+        str(resolved_cand.parent) in _ALLOWED_ABS_BIN_DIRS
+        and (
+            resolved_cand.name == cand.name
+            or (cand.name.startswith("python") and resolved_cand.name.startswith("python"))
+        )
     )
 
 
