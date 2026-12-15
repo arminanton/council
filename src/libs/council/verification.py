@@ -683,7 +683,9 @@ def _scrubbed_env(
     if ephemeral_root is not None:
         ep = Path(ephemeral_root)
         ep_home = str(ep / "home")
-        ep_tmp = str(ep / "tmp")
+        ep_tmp_path = ep / "tmp"
+        ep_tmp_path.mkdir(parents=True, exist_ok=True)
+        ep_tmp = str(ep_tmp_path)
         env["HOME"] = ep_home
         env["TMPDIR"] = ep_tmp
         env["TEMP"] = ep_tmp

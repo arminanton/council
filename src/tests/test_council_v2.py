@@ -602,9 +602,9 @@ def test_verifier_stream_json_watchdog_env_i_and_forensics_multiline(
 
     from council import forensics, verification, verifier_agent, watchdog
 
-    assert verification._scrubbed_env(tmp_path, ephemeral_root=tmp_path)["TMUX_TMPDIR"] == str(
-        tmp_path / "tmp"
-    )
+    scrubbed = verification._scrubbed_env(tmp_path, ephemeral_root=tmp_path)
+    assert scrubbed["TMUX_TMPDIR"] == str(tmp_path / "tmp")
+    assert (tmp_path / "tmp").is_dir()
 
     # 1. Verifier agent command uses stream-json for agy
     cmd = verifier_agent._agent_command("agy", "gemini-4-neon-high", "check")
@@ -892,3 +892,315 @@ def test_verifier_agent_run_verification_agy_and_deep_tmux_large_log(
     )
     assert audit["ok"] is True
     assert audit["verified_entries"] == 1
+
+
+def test_tmux_foreign_server_isolation_fast_exit_stalled_tail_and_large_deep_verifier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not shutil.which("tmux"):
+        return
+    import os
+    import tempfile
+    import uuid
+
+    from council import forensics, verifier_agent, watchdog
+
+    tmux_tmp = Path(tempfile.mkdtemp(prefix="tm-"))
+    foreign_sock = f"f-{uuid.uuid4().hex[:6]}"
+    isolated_sock = f"c-{uuid.uuid4().hex[:6]}"
+    monkeypatch.setenv("TMUX_TMPDIR", str(tmux_tmp))
+    monkeypatch.delenv("COUNCIL_TMUX_SOCKET", raising=False)
+
+    try:
+        # 1. Foreign $TMUX isolation with COUNCIL_TMUX_SOCKET unset (DA-1)
+        foreign = subprocess.run(
+            ["tmux", "-L", foreign_sock, "new-session", "-d", "-s", "foreign", "sleep 30"],
+            check=False,
+            capture_output=True,
+        )
+        assert foreign.returncode == 0
+        foreign_sock_path = tmux_tmp / f"tmux-{os.getuid()}" / foreign_sock
+        monkeypatch.setenv("TMUX", f"{foreign_sock_path},1,0")
+
+        fast_log = tmp_path / "fast_exit.log"
+        res_fast = watchdog.run_with_watchdog(
+            [sys.executable, "-c", "print('FAST_EXIT_OK')"],
+            workdir=tmp_path,
+            log_path=fast_log,
+            heartbeat_s=0.05,
+            stall_s=2.0,
+            max_wall_s=10.0,
+            env={"OPENAI_API_KEY": "sk-parent-secret-777"},
+            runner="tmux",
+        )
+        assert res_fast.runner == "tmux"
+        assert res_fast.status == "completed"
+        assert res_fast.exit_code == 0
+        assert "FAST_EXIT_OK" in res_fast.stdout
+        for leftover in tmp_path.glob(f"{fast_log.name}.*"):
+            assert not leftover.name.endswith((".rc", ".rc.tmp", ".env.json", ".run.py"))
+
+        # Check secret is absent from both child and parent /proc/<pid>/cmdline
+        ppid_probe = tmp_path / "ppid_probe.json"
+        probe_cmd = (
+            "import json, os, pathlib; "
+            "self_cmd = pathlib.Path('/proc/self/cmdline').read_bytes().decode('utf-8', 'replace'); "
+            "ppid_cmd = pathlib.Path(f'/proc/{os.getppid()}/cmdline').read_bytes().decode('utf-8', 'replace'); "
+            f"open({str(ppid_probe)!r}, 'w').write(json.dumps({{'self': self_cmd, 'ppid': ppid_cmd}}))"
+        )
+        res_probe = watchdog.run_with_watchdog(
+            [sys.executable, "-c", probe_cmd],
+            workdir=tmp_path,
+            log_path=tmp_path / "ppid_probe.log",
+            heartbeat_s=0.05,
+            stall_s=2.0,
+            max_wall_s=10.0,
+            env={"OPENAI_API_KEY": "sk-parent-secret-777"},
+            runner="tmux",
+        )
+        assert res_probe.status == "completed"
+        probe_txt = ppid_probe.read_text(encoding="utf-8")
+        assert "sk-parent-secret-777" not in probe_txt
+
+        # Verify foreign server still has only its own session (no split-brain leak)
+        ls_foreign = subprocess.run(
+            ["tmux", "-L", foreign_sock, "list-sessions"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert "foreign:" in ls_foreign.stdout
+        assert len(ls_foreign.stdout.strip().splitlines()) == 1
+
+        # 2. Blank-pane VERIFIER_STALLED falls back to stdout tail (ARCH-02)
+        monkeypatch.setenv("COUNCIL_TMUX_SOCKET", isolated_sock)
+        stall_log = tmp_path / "stall_tail.log"
+        res_stall = watchdog.run_with_watchdog(
+            [sys.executable, "-c", "import time; print('SILENT_LOG_TAIL_MARKER', flush=True); time.sleep(10)"],
+            workdir=tmp_path,
+            log_path=stall_log,
+            heartbeat_s=0.05,
+            stall_s=0.25,
+            max_wall_s=5.0,
+            env={},
+            runner="tmux",
+        )
+        assert res_stall.runner == "tmux"
+        assert res_stall.status == "VERIFIER_STALLED"
+        assert "SILENT_LOG_TAIL_MARKER" in res_stall.pane_tail
+
+        # 3. Large >220 KB run_deep_verifier_tmux under real runner='tmux' (TIA-2)
+        fake_agy = tmp_path / "fake_agy_tmux.py"
+        huge_tool_out = "TMUX_DEEP_ANCHOR_99 " + ("Q" * 225_000)
+        deep_manifest_json = json.dumps({
+            "manifest": [
+                {
+                    "request_id": "VR-T1",
+                    "status": "CONFIRMED_PASS",
+                    "evidence_command": "pytest",
+                    "artifact_paths": ["mod.py"],
+                    "observed_excerpt": "TMUX_DEEP_ANCHOR_99",
+                }
+            ],
+            "independent_findings": [],
+        })
+        fake_agy.write_text(
+            "\n".join([
+                f"#!{sys.executable}",
+                "import json, sys",
+                "args = sys.argv[1:]",
+                "if args[:2] in (['conversations', 'clean'], ['conversations', 'delete']) or (args and args[0] == 'clean'):",
+                "    sys.exit(0)",
+                "print(json.dumps({'event': 'init', 'conversation_id': 'cid-tmux-big'}))",
+                f"print(json.dumps({{'event': 'step_update', 'step_update': {{'step_type': 'tool', 'state': 'DONE', 'tool_name': 'run_command', 'tool_info': {{'output': {huge_tool_out!r}}}}}}}))",
+                f"print(json.dumps({{'event': 'result', 'result': {{'conversation_id': 'cid-tmux-big', 'response': {deep_manifest_json!r}}}}}))",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+        (tmp_path / "mod.py").write_text("x = 1\n", encoding="utf-8")
+        monkeypatch.setenv("AGY_CLI", str(fake_agy))
+        monkeypatch.setenv("COUNCIL_WORKSPACE", str(tmp_path / "ws"))
+        monkeypatch.setenv("COUNCIL_VERIFIER_RUNNER", "tmux")
+        res_deep_tmux = verifier_agent.run_deep_verifier_tmux(
+            question="Verify mod.py",
+            attributed=[{"request_ids": ["VR-T1"], "personas": ["security_investigator"], "item": "Verify mod.py", "target": "mod.py"}],
+            provider="agy",
+            model="gemini-4-neon-high",
+            workdir=str(tmp_path),
+        )
+        assert res_deep_tmux["ran"] is True
+        assert res_deep_tmux["watchdog"]["runner"] == "tmux"
+        audit_tmux = forensics.audit_verifier_manifest(
+            {"log_path": res_deep_tmux["log_path"], "manifest": res_deep_tmux["manifest"]},
+            repo_root=tmp_path,
+        )
+        assert audit_tmux["ok"] is True
+        assert audit_tmux["verified_entries"] == 1
+    finally:
+        subprocess.run(["tmux", "-L", foreign_sock, "kill-server"], check=False, capture_output=True)
+        subprocess.run(["tmux", "-L", isolated_sock, "kill-server"], check=False, capture_output=True)
+        shutil.rmtree(tmux_tmp, ignore_errors=True)
+
+
+def test_watchdog_payload_cleanup_on_shim_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from council import watchdog
+
+    orig_write = watchdog._write_private_file
+
+    def _fail_on_shim(path: Path, content: str, mode: int = 0o600) -> None:
+        if path.name.endswith(".run.py"):
+            raise OSError("simulated shim write failure")
+        orig_write(path, content, mode)
+
+    monkeypatch.setattr(watchdog, "_write_private_file", _fail_on_shim)
+    log_p = tmp_path / "shim_fail.log"
+    with pytest.raises(OSError, match="simulated shim write failure"):
+        watchdog._run_tmux_watchdog(
+            [sys.executable, "-c", "print(1)"],
+            wd=str(tmp_path),
+            log_path=log_p,
+            session="fail-sess",
+            heartbeat_s=0.05,
+            stall_s=1.0,
+            max_wall_s=5.0,
+            env={"OPENAI_API_KEY": "sk-should-be-unlinked"},
+        )
+    assert list(tmp_path.glob("*.env.json")) == []
+    assert list(tmp_path.glob("*.run.py")) == []
+
+
+def test_forensics_tool_only_multi_provider_and_comment_apostrophe(tmp_path: Path) -> None:
+    from council import forensics
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text(
+        "# don't collapse this comment apostrophe\nfoo(\n    a,\n    b,\n)\n"
+        'doc = """triple\n\'quote\'"""\nx = "a(b)"\n',
+        encoding="utf-8",
+    )
+
+    # Comment apostrophe does not break multiline normalization; string literal mutation stays fabricated
+    slip_st, _ = forensics._check_quote_against_file(repo, "app.py", 2, "foo(a, b)")
+    assert slip_st == "minor_slip"
+    str_st, _ = forensics._check_quote_against_file(repo, "app.py", 8, 'x = "a ( b )"')
+    assert str_st == "fabricated"
+
+    # 1. agy DONE tool event with token ONLY in command/parameters -> fail closed
+    agy_cmd_only = tmp_path / "agy_cmd_only.log"
+    agy_cmd_only.write_text(
+        json.dumps({"event": "init", "conversation_id": "c1"})
+        + "\n"
+        + json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "state": "DONE",
+                "tool_name": "run_command",
+                "tool_info": {"command": "echo FABRICATED_TOKEN", "output": "command not found"},
+            },
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    res_cmd = forensics.audit_verifier_manifest(
+        {"log_path": str(agy_cmd_only), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "FABRICATED_TOKEN"}]},
+        repo_root=repo,
+    )
+    assert res_cmd["ok"] is False
+    assert res_cmd["verified_entries"] == 0
+
+    # 2. agy ACTIVE-only tool event -> fail closed
+    agy_active = tmp_path / "agy_active.log"
+    agy_active.write_text(
+        json.dumps({"event": "init", "conversation_id": "c2"})
+        + "\n"
+        + json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "state": "ACTIVE",
+                "tool_name": "run_command",
+                "tool_info": {"output": "UNEXECUTED_TOKEN"},
+            },
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    res_active = forensics.audit_verifier_manifest(
+        {"log_path": str(agy_active), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "UNEXECUTED_TOKEN"}]},
+        repo_root=repo,
+    )
+    assert res_active["ok"] is False
+    assert res_active["verified_entries"] == 0
+
+    # 3. Zero-tool Codex JSONL, Claude JSONL, Gemini JSON, and bare JSON manifest -> fail closed
+    for name, content in (
+        (
+            "codex_zero.log",
+            json.dumps({"type": "thread.started", "thread_id": "t1"})
+            + "\n"
+            + json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "SELF_TOKEN"}})
+            + "\n",
+        ),
+        (
+            "claude_zero.log",
+            json.dumps({"type": "system", "subtype": "init"})
+            + "\n"
+            + json.dumps({"type": "result", "result": json.dumps({"manifest": [{"request_id": "VR-1", "observed_excerpt": "SELF_TOKEN"}]})})
+            + "\n",
+        ),
+        (
+            "gemini_zero.log",
+            json.dumps({"response": json.dumps({"manifest": [{"request_id": "VR-1", "observed_excerpt": "SELF_TOKEN"}]})}),
+        ),
+        (
+            "bare_manifest.log",
+            json.dumps({"manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "SELF_TOKEN"}]}),
+        ),
+    ):
+        lp = tmp_path / name
+        lp.write_text(content, encoding="utf-8")
+        r = forensics.audit_verifier_manifest(
+            {"log_path": str(lp), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "SELF_TOKEN"}]},
+            repo_root=repo,
+        )
+        assert r["ok"] is False, f"{name} should not self-attest"
+        assert r["verified_entries"] == 0
+
+    # 4. Real Codex command_execution (aggregated_output) & Claude tool_result pass; Codex command-only fails
+    codex_ok = tmp_path / "codex_ok.log"
+    codex_ok.write_text(
+        json.dumps({"type": "thread.started", "thread_id": "t2"})
+        + "\n"
+        + json.dumps({
+            "type": "item.completed",
+            "item": {"type": "command_execution", "command": "echo CMD_ONLY", "aggregated_output": "REAL_CODEX_OUT"},
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    assert forensics.audit_verifier_manifest(
+        {"log_path": str(codex_ok), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CODEX_OUT"}]},
+        repo_root=repo,
+    )["ok"] is True
+    assert forensics.audit_verifier_manifest(
+        {"log_path": str(codex_ok), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "CMD_ONLY"}]},
+        repo_root=repo,
+    )["ok"] is False
+
+    claude_ok = tmp_path / "claude_ok.log"
+    claude_ok.write_text(
+        json.dumps({"type": "system", "subtype": "init"})
+        + "\n"
+        + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "content": "REAL_CLAUDE_OUT"}]}})
+        + "\n",
+        encoding="utf-8",
+    )
+    assert forensics.audit_verifier_manifest(
+        {"log_path": str(claude_ok), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CLAUDE_OUT"}]},
+        repo_root=repo,
+    )["ok"] is True

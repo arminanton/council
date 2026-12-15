@@ -950,14 +950,11 @@ def run_verification(
     if audit_dir is None:
         base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.council/workspace")
         audit_dir = Path(base) / "audit"
+    from .watchdog import _ensure_private_dir
+
     try:
-        audit_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if os.stat(audit_dir).st_uid == os.geteuid():
-            os.chmod(audit_dir, 0o700)
-        running_dir = audit_dir / "_running"
-        running_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if os.stat(running_dir).st_uid == os.geteuid():
-            os.chmod(running_dir, 0o700)
+        _ensure_private_dir(audit_dir)
+        _ensure_private_dir(audit_dir / "_running")
     except OSError as exc:
         logger.debug("verifier_agent: audit I/O error: %s", exc)
 
@@ -1004,6 +1001,8 @@ def run_verification(
             _delete_ephemeral_agy_conversation(ephem_cid, command[0])
         if extracted_text:
             text = extracted_text
+        elif ephem_cid or '"event":' in text:
+            text = ""
 
     if rc == 124:
         result["error"] = f"verifier timed out after {timeout:.0f}s"
@@ -1171,6 +1170,17 @@ def parse_verification_manifest(text: str, expected_request_ids: list[str] | Non
     return manifest, independent, missing_ids
 
 
+def _read_log_bounded(path: Path, max_bytes: int = 32 * 1024 * 1024) -> str:
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+            return fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
 def run_deep_verifier_tmux(
     question: str,
     attributed: list[dict[str, Any]],
@@ -1190,7 +1200,7 @@ def run_deep_verifier_tmux(
         _is_truthy_env,
         _scrubbed_cli_env,
     )
-    from .watchdog import run_with_watchdog
+    from .watchdog import _ensure_private_dir, run_with_watchdog
 
     out = result if result is not None else {
         "ran": False, "provider": provider, "strategy": "deep_tmux",
@@ -1229,12 +1239,7 @@ def run_deep_verifier_tmux(
     if audit_dir is None:
         base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.council/workspace")
         audit_dir = Path(base) / "audit"
-    audit_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        if os.stat(audit_dir).st_uid == os.geteuid():
-            os.chmod(audit_dir, 0o700)
-    except OSError as exc:
-        logger.debug("verifier_agent: chmod audit_dir skipped: %s", exc)
+    _ensure_private_dir(audit_dir)
     log_path = audit_dir / f"verifier-{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}.log"
 
     def _env_float(name: str, default: float) -> float:
@@ -1263,12 +1268,9 @@ def run_deep_verifier_tmux(
     }
     raw_text = ""
     if wres.log_path:
-        try:
-            lp = Path(wres.log_path)
-            if lp.is_file():
-                raw_text = lp.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            raw_text = ""
+        lp = Path(wres.log_path)
+        if lp.is_file():
+            raw_text = _read_log_bounded(lp)
     if not raw_text:
         raw_text = wres.stdout
     if eff_provider in {"agy", "antigravity"}:
@@ -1277,6 +1279,8 @@ def run_deep_verifier_tmux(
             _delete_ephemeral_agy_conversation(ephem_cid, command[0])
         if extracted_text:
             raw_text = extracted_text
+        elif ephem_cid or '"event":' in raw_text:
+            raw_text = ""
 
     if wres.status in ("VERIFIER_STALLED", "max_wall_exceeded", "error"):
         out["stall_status"] = wres.status
@@ -1296,6 +1300,18 @@ def run_deep_verifier_tmux(
     out["manifest"] = manifest
     out["independent_findings"] = independent
     out["missing_request_ids"] = missing_ids
+    if wres.status == "failed" and not manifest and not independent:
+        err_msg = wres.stall_reason or f"verifier exited with code {wres.exit_code}"
+        out["verification_incomplete"] = True
+        out["error"] = err_msg
+        out["receipts"] = [{
+            "criterion_id": "verifier_watchdog",
+            "command": " ".join(command[:4]),
+            "status": "error",
+            "exit_code": wres.exit_code,
+            "stderr_tail": (err_msg + "\n" + wres.pane_tail[-500:]).strip(),
+        }]
+        return out
     findings: list[dict[str, Any]] = []
     receipts: list[dict[str, Any]] = []
     for m in manifest:

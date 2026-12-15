@@ -19,9 +19,9 @@ import json
 import logging
 import os
 import re
-import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -102,13 +102,45 @@ def _tmux_base_cmd() -> list[str]:
 def _ensure_private_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return
         resolved = path.resolve()
         if resolved in {Path("/"), Path("/tmp"), Path("/var/tmp"), Path.home().resolve()}:
             return
-        if os.stat(path).st_uid == os.geteuid():
+        if st.st_uid == os.geteuid():
             os.chmod(path, 0o700)
     except OSError as exc:
         logger.debug("watchdog: chmod private dir skipped for %s: %s", path, exc)
+
+
+def _read_private_rc(path: Path) -> int | None:
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return 1
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        return 1
+    if st.st_uid != os.geteuid() or not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        return 1
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            text = fh.read()
+    except (OSError, ValueError):
+        return 1
+    lines = text.strip().splitlines()
+    if not lines:
+        return 1
+    try:
+        return int(lines[0])
+    except ValueError:
+        return 1
 
 
 def _write_private_file(path: Path, text: str, mode: int = 0o600) -> None:
@@ -146,6 +178,7 @@ def _tmux_capture_pane(session: str, lines: int = 200) -> str:
     try:
         proc = subprocess.run(
             [*_tmux_base_cmd(), "capture-pane", "-p", "-t", session, "-S", f"-{max(20, lines)}"],
+            env=_tmux_client_env(),
             capture_output=True,
             text=True,
             timeout=5.0,
@@ -160,6 +193,7 @@ def _tmux_session_alive(session: str) -> bool:
     try:
         proc = subprocess.run(
             [*_tmux_base_cmd(), "has-session", "-t", session],
+            env=_tmux_client_env(),
             capture_output=True,
             text=True,
             timeout=5.0,
@@ -174,6 +208,7 @@ def _tmux_kill_session(session: str) -> None:
     try:
         subprocess.run(
             [*_tmux_base_cmd(), "kill-session", "-t", session],
+            env=_tmux_client_env(),
             capture_output=True,
             text=True,
             timeout=5.0,
@@ -187,6 +222,7 @@ def _tmux_pane_pid(session: str) -> int:
     try:
         proc = subprocess.run(
             [*_tmux_base_cmd(), "list-panes", "-t", session, "-F", "#{pane_pid}"],
+            env=_tmux_client_env(),
             capture_output=True,
             text=True,
             timeout=5.0,
@@ -308,8 +344,15 @@ def _run_tmux_watchdog(
     cancel_check=None,
 ) -> WatchdogResult:
     started = time.monotonic()
-    rc_file = log_path.with_suffix(".rc")
+    token = uuid.uuid4().hex[:8]
+    rc_file = log_path.with_name(f"{log_path.name}.{token}.rc")
+    rc_tmp = log_path.with_name(f"{log_path.name}.{token}.rc.tmp")
+    payload_file = log_path.with_name(f"{log_path.name}.{token}.env.json")
+    shim_file = log_path.with_name(f"{log_path.name}.{token}.run.py")
     rc_file.unlink(missing_ok=True)
+    rc_tmp.unlink(missing_ok=True)
+    payload_file.unlink(missing_ok=True)
+    shim_file.unlink(missing_ok=True)
     log_path.unlink(missing_ok=True)
     _write_private_file(log_path, "", 0o600)
 
@@ -321,26 +364,13 @@ def _run_tmux_watchdog(
     if not clean_env.get("PATH", "").strip():
         clean_env["PATH"] = os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
 
-    token = uuid.uuid4().hex[:8]
-    payload_file = log_path.with_name(f"{log_path.name}.{token}.env.json")
-    shim_file = log_path.with_name(f"{log_path.name}.{token}.run.py")
-    payload_file.unlink(missing_ok=True)
-    shim_file.unlink(missing_ok=True)
-
-    # Store cmd/env in an atomic 0o600 payload file and immediately unlink both
-    # payload and shim inside the Python exec shim before spawning the target
-    # command, avoiding .run.sh TOCTOU windows and /proc/<pid>/cmdline secrets.
-    _write_private_file(
-        payload_file,
-        json.dumps({"cmd": list(command), "env": clean_env, "wd": wd}),
-        0o600,
-    )
     shim_code = "\n".join([
         "import json, os, subprocess, sys",
         f"p_path = {str(payload_file)!r}",
         f"s_path = {str(shim_file)!r}",
         f"l_path = {str(log_path)!r}",
         f"r_path = {str(rc_file)!r}",
+        f"r_tmp = {str(rc_tmp)!r}",
         "with open(p_path, 'r', encoding='utf-8') as fh:",
         "    data = json.load(fh)",
         "for fp in (p_path, s_path):",
@@ -363,27 +393,41 @@ def _run_tmux_watchdog(
         "        lfd = os.open(l_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)",
         "    try:",
         "        proc = subprocess.Popen(cmd, env=cenv, stdin=subprocess.DEVNULL, stdout=lfd, stderr=subprocess.STDOUT)",
-        "        del cenv",
-        "        os.close(lfd)",
-        "        rc = proc.wait()",
         "    except OSError as exc:",
         "        try:",
         "            os.write(lfd, f'watchdog exec error: {exc}\\n'.encode('utf-8', errors='replace'))",
         "        finally:",
         "            os.close(lfd)",
         "        rc = 127",
-        "try:",
-        "    os.unlink(r_path)",
-        "except OSError:",
-        "    pass",
-        "rfd = os.open(r_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)",
+        "    else:",
+        "        os.close(lfd)",
+        "        del cenv",
+        "        rc = proc.wait()",
+        "for rp in (r_tmp, r_path):",
+        "    try:",
+        "        os.unlink(rp)",
+        "    except OSError:",
+        "        pass",
+        "rfd = os.open(r_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)",
         "with os.fdopen(rfd, 'w', encoding='utf-8') as rfh:",
         "    rfh.write(f'{rc}\\n')",
+        "os.replace(r_tmp, r_path)",
         "sys.exit(rc)",
     ]) + "\n"
-    _write_private_file(shim_file, shim_code, 0o600)
 
+    pane_pid = 0
+    session_started = False
     try:
+        # Store cmd/env in an atomic 0o600 payload file and immediately unlink both
+        # payload and shim inside the Python exec shim before spawning the target
+        # command, avoiding .run.sh TOCTOU windows and /proc/<pid>/cmdline secrets.
+        _write_private_file(
+            payload_file,
+            json.dumps({"cmd": list(command), "env": clean_env, "wd": wd}),
+            0o600,
+        )
+        _write_private_file(shim_file, shim_code, 0o600)
+
         new_sess = subprocess.run(
             [
                 *_tmux_base_cmd(),
@@ -393,7 +437,9 @@ def _run_tmux_watchdog(
                 session,
                 "-c",
                 wd,
-                f"{shlex.quote(sys.executable)} {shlex.quote(str(shim_file))}",
+                "--",
+                sys.executable,
+                str(shim_file),
             ],
             env=_tmux_client_env(),
             capture_output=True,
@@ -416,6 +462,7 @@ def _run_tmux_watchdog(
                 cancel_check=cancel_check,
             )
 
+        session_started = True
         pane_pid = _tmux_pane_pid(session)
         last_progress = time.monotonic()
         last_pane_hash = ""
@@ -428,13 +475,12 @@ def _run_tmux_watchdog(
         while True:
             if cancel_check is not None:
                 cancel_check()
-            if rc_file.is_file():
-                try:
-                    rc = int(rc_file.read_text(encoding="utf-8").strip().splitlines()[0])
-                except (OSError, ValueError, IndexError):
-                    rc = 1
+            rc = _read_private_rc(rc_file)
+            if rc is not None:
                 stdout = _read_tail(log_path)
-                pane_tail = _tmux_capture_pane(session, 200) or "\n".join(stdout.splitlines()[-200:])
+                pane_tail = _tmux_capture_pane(session, 200)
+                if not pane_tail.strip():
+                    pane_tail = "\n".join(stdout.splitlines()[-200:])
                 return WatchdogResult(
                     status="completed" if rc == 0 else "failed",
                     exit_code=rc,
@@ -452,12 +498,14 @@ def _run_tmux_watchdog(
                 _kill_process_tree(pane_pid)
                 _tmux_kill_session(session)
                 stdout = _read_tail(log_path)
+                if not pane_tail.strip():
+                    pane_tail = "\n".join(stdout.splitlines()[-200:])
                 return WatchdogResult(
                     status="max_wall_exceeded",
                     exit_code=124,
                     stdout=stdout,
                     log_path=str(log_path),
-                    pane_tail=pane_tail or "\n".join(stdout.splitlines()[-200:]),
+                    pane_tail=pane_tail,
                     duration_s=round(now - started, 3),
                     heartbeats=heartbeats,
                     runner="tmux",
@@ -488,15 +536,16 @@ def _run_tmux_watchdog(
                     repeat_tail_hash = tail_sig
                     repeat_count = 1
 
-            if not _tmux_session_alive(session) and not rc_file.is_file():
+            if not _tmux_session_alive(session) and not rc_file.exists():
                 # Session exited unexpectedly before writing rc_file
                 stdout = _read_tail(log_path)
+                pane_tail = pane_txt if pane_txt.strip() else "\n".join(stdout.splitlines()[-200:])
                 return WatchdogResult(
                     status="failed",
                     exit_code=1,
                     stdout=stdout,
                     log_path=str(log_path),
-                    pane_tail=pane_txt or "\n".join(stdout.splitlines()[-200:]),
+                    pane_tail=pane_tail,
                     duration_s=round(now - started, 3),
                     heartbeats=heartbeats,
                     runner="tmux",
@@ -508,12 +557,14 @@ def _run_tmux_watchdog(
                 _kill_process_tree(pane_pid)
                 _tmux_kill_session(session)
                 stdout = _read_tail(log_path)
+                if not pane_tail.strip():
+                    pane_tail = "\n".join(stdout.splitlines()[-200:])
                 return WatchdogResult(
                     status="VERIFIER_STALLED",
                     exit_code=124,
                     stdout=stdout,
                     log_path=str(log_path),
-                    pane_tail=pane_tail or "\n".join(stdout.splitlines()[-200:]),
+                    pane_tail=pane_tail,
                     duration_s=round(now - started, 3),
                     heartbeats=heartbeats,
                     runner="tmux",
@@ -523,10 +574,14 @@ def _run_tmux_watchdog(
             time.sleep(heartbeat_s)
             heartbeats += 1
     finally:
-        _tmux_kill_session(session)
+        if session_started:
+            if pane_pid > 0:
+                _kill_process_tree(pane_pid)
+            _tmux_kill_session(session)
         payload_file.unlink(missing_ok=True)
         shim_file.unlink(missing_ok=True)
         rc_file.unlink(missing_ok=True)
+        rc_tmp.unlink(missing_ok=True)
 
 
 def _run_subprocess_watchdog(

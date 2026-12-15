@@ -32,43 +32,86 @@ def _normalize_ws(text: str) -> str:
 
 
 def _normalize_code_ws(text: str) -> str:
-    """Collapse delimiter whitespace and trailing commas outside quoted strings."""
-    norm = _normalize_ws(text)
-    if not norm:
+    """Collapse delimiter whitespace and trailing commas outside quoted strings and # comments."""
+    if not text or not text.strip():
         return ""
     parts: list[str] = []
     buf: list[str] = []
     quote: str | None = None
+    in_comment = False
     escaped = False
 
     def _flush_unquoted() -> None:
         if not buf:
             return
-        seg = "".join(buf)
+        seg = _normalize_ws("".join(buf))
         buf.clear()
+        if not seg:
+            return
         seg = re.sub(r"\s*([(\[{)\]},])\s*", r"\1", seg)
         seg = re.sub(r",([)\]}])", r"\1", seg)
         parts.append(seg)
 
-    for ch in norm:
+    def _flush_comment(trailing_nl: bool) -> None:
+        if not buf:
+            return
+        seg = _normalize_ws("".join(buf))
+        buf.clear()
+        if seg:
+            parts.append(seg + (" " if trailing_nl else ""))
+
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
         if quote is not None:
             buf.append(ch)
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == quote:
+            if len(quote) == 1 and ch == "\n":
                 parts.append("".join(buf))
                 buf.clear()
                 quote = None
+                escaped = False
+            elif escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif len(quote) == 3 and text.startswith(quote, i) and len(buf) >= 6:
+                buf.append(text[i + 1 : i + 3])
+                i += 2
+                parts.append("".join(buf))
+                buf.clear()
+                quote = None
+            elif len(quote) == 1 and ch == quote:
+                parts.append("".join(buf))
+                buf.clear()
+                quote = None
+        elif in_comment:
+            if ch == "\n":
+                _flush_comment(trailing_nl=True)
+                in_comment = False
+            else:
+                buf.append(ch)
+        elif ch == "#":
+            _flush_unquoted()
+            in_comment = True
+            buf.append(ch)
+        elif text.startswith('"""', i) or text.startswith("'''", i):
+            _flush_unquoted()
+            quote = text[i : i + 3]
+            buf.append(quote)
+            i += 2
         elif ch in ("'", '"'):
             _flush_unquoted()
             quote = ch
             buf.append(ch)
         else:
             buf.append(ch)
+        i += 1
+
     if quote is not None:
         parts.append("".join(buf))
+    elif in_comment:
+        _flush_comment(trailing_nl=False)
     else:
         _flush_unquoted()
     return "".join(parts)
@@ -192,6 +235,51 @@ def _collect_json_strings(
             _collect_json_strings(item, out, depth=depth + 1, parse_depth=parse_depth)
 
 
+_TOOL_OUTPUT_KEYS = frozenset({
+    "output",
+    "stdout",
+    "stderr",
+    "result",
+    "content",
+    "aggregated_output",
+})
+_MANIFEST_SELF_KEYS = frozenset({"manifest", "verification_manifest", "response", "result"})
+_AGY_COMPLETED_STATES = frozenset({"DONE", "COMPLETED", "SUCCESS"})
+_CODEX_CLAUDE_TYPES = frozenset({
+    "system",
+    "assistant",
+    "user",
+    "result",
+    "thread.started",
+    "turn.started",
+    "turn.completed",
+    "item.started",
+    "item.updated",
+    "item.completed",
+    "tool_result",
+    "tool_output",
+})
+
+
+def _collect_tool_output_fields(mapping: dict[str, Any], out: list[str]) -> None:
+    for key, val in mapping.items():
+        if key in _TOOL_OUTPUT_KEYS:
+            _collect_json_strings(val, out)
+
+
+def _is_agy_stream_record(o: dict[str, Any]) -> bool:
+    ev = str(o.get("event") or "")
+    if ev == "init":
+        return "conversation_id" in o or "init" in o
+    if ev == "step_update":
+        return isinstance(o.get("step_update"), dict)
+    if ev == "result":
+        return isinstance(o.get("result"), dict)
+    if ev == "error":
+        return "error" in o
+    return ev in {"tool_output", "tool_result"}
+
+
 def _extract_log_searchable_text(log_text: str) -> str:
     if not log_text:
         return ""
@@ -207,11 +295,10 @@ def _extract_log_searchable_text(log_text: str) -> str:
         if isinstance(obj, dict):
             parsed_objs.append(obj)
 
-    stream_events = {"init", "step_update", "result", "error", "tool_output", "tool_result"}
-    is_stream_json = any(str(o.get("event") or "") in stream_events for o in parsed_objs)
-    if is_stream_json:
+    if any(_is_agy_stream_record(o) for o in parsed_objs):
         # Exclude the verifier's own final result/init/error/agent_response/prompt events
-        # so observed_excerpt must be corroborated by tool execution/output events.
+        # and unexecuted ACTIVE steps / command parameters so observed_excerpt must be
+        # corroborated by completed tool-output payloads.
         tool_parts: list[str] = []
         for o in parsed_objs:
             ev = str(o.get("event") or "")
@@ -220,15 +307,79 @@ def _extract_log_searchable_text(log_text: str) -> str:
             if ev == "step_update":
                 su = o.get("step_update")
                 if isinstance(su, dict) and str(su.get("step_type") or "") == "tool":
-                    _collect_json_strings(su, tool_parts)
+                    st_val = str(su.get("state") or "").strip().upper()
+                    if st_val and st_val not in _AGY_COMPLETED_STATES:
+                        continue
+                    ti = su.get("tool_info")
+                    if isinstance(ti, dict):
+                        _collect_tool_output_fields(ti, tool_parts)
+                    _collect_tool_output_fields(
+                        {k: v for k, v in su.items() if k != "tool_info"},
+                        tool_parts,
+                    )
                 continue
             if ev in {"tool_output", "tool_result"}:
-                _collect_json_strings(o, tool_parts)
+                ti = o.get("tool_info")
+                if isinstance(ti, dict):
+                    _collect_tool_output_fields(ti, tool_parts)
+                _collect_tool_output_fields(
+                    {k: v for k, v in o.items() if k != "tool_info"},
+                    tool_parts,
+                )
         return "\n".join(tool_parts)
 
-    parts = [log_text]
-    for o in parsed_objs:
-        _collect_json_strings(o, parts)
+    if any(str(o.get("type") or "") in _CODEX_CLAUDE_TYPES for o in parsed_objs):
+        tool_parts = []
+        for o in parsed_objs:
+            t = str(o.get("type") or "")
+            if t == "item.completed":
+                item = o.get("item")
+                if isinstance(item, dict) and str(item.get("type") or "") in {
+                    "command_execution",
+                    "mcp_tool_call",
+                    "tool_result",
+                    "tool_output",
+                    "file_change",
+                }:
+                    _collect_tool_output_fields(item, tool_parts)
+                    res_obj = item.get("result")
+                    if isinstance(res_obj, dict):
+                        _collect_tool_output_fields(res_obj, tool_parts)
+            elif t in {"tool_result", "tool_output"}:
+                _collect_tool_output_fields(o, tool_parts)
+            elif t == "user":
+                msg = o.get("message")
+                if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+                    for blk in msg["content"]:
+                        if isinstance(blk, dict) and str(blk.get("type") or "") == "tool_result":
+                            _collect_tool_output_fields(blk, tool_parts)
+        return "\n".join(tool_parts)
+
+    # Non-stream fallback: block zero-tool bare JSON / Gemini JSON self-attestation
+    stripped = log_text.strip()
+    if stripped.startswith("{"):
+        try:
+            whole_obj = json.loads(stripped)
+        except (ValueError, TypeError):
+            whole_obj = None
+        if isinstance(whole_obj, dict) and any(k in whole_obj for k in _MANIFEST_SELF_KEYS):
+            return ""
+
+    parts: list[str] = []
+    for line in log_text.splitlines():
+        s = line.strip()
+        if s.startswith("{"):
+            try:
+                obj = json.loads(s)
+            except (ValueError, TypeError):
+                obj = None
+            if isinstance(obj, dict):
+                if any(k in obj for k in _MANIFEST_SELF_KEYS):
+                    continue
+                parts.append(line)
+                _collect_json_strings(obj, parts)
+                continue
+        parts.append(line)
     return "\n".join(parts)
 
 
