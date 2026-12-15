@@ -574,19 +574,32 @@ _SAFE_CLI_ENV_KEYS = (
     "no_proxy",
 )
 
+# Non-credential session markers required for `agy-bin` headless OAuth-file detection
+# (omitting all three triggers interactive browser OAuth); SSH_AUTH_SOCK, SSH_AGENT_PID,
+# SSH_ASKPASS, and SSH_ASKPASS_REQUIRE MUST remain strictly excluded.
+_AGY_CLI_ENV_KEYS: tuple[str, ...] = (
+    "AGY_CLI",
+    "AGY_CONFIG_DIR",
+    "OMNIGLYPH_SILENT",
+    "OMNIGLYPH_NO_BANNER",
+    "SSH_CLIENT",
+    "SSH_CONNECTION",
+    "SSH_TTY",
+)
+
 _PROVIDER_CLI_ENV_KEYS: dict[str, tuple[str, ...]] = {
     "copilot": ("COPILOT_GITHUB_TOKEN", "GH_CONFIG_DIR", "GITHUB_HOST", "COPILOT_CLI"),
     "copilot-cli": ("COPILOT_GITHUB_TOKEN", "GH_CONFIG_DIR", "GITHUB_HOST", "COPILOT_CLI"),
     "codex": ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "CODEX_HOME", "CODEX_CLI"),
     "codex-cli": ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "CODEX_HOME", "CODEX_CLI"),
     "gemini-cli": ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GEMINI_CLI"),
-    "agy": ("AGY_CLI", "AGY_CONFIG_DIR", "OMNIGLYPH_SILENT", "OMNIGLYPH_NO_BANNER", "SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY"),
-    "antigravity": ("AGY_CLI", "AGY_CONFIG_DIR", "OMNIGLYPH_SILENT", "OMNIGLYPH_NO_BANNER", "SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY"),
+    "agy": _AGY_CLI_ENV_KEYS,
+    "antigravity": _AGY_CLI_ENV_KEYS,
 }
 
 
 def _scrubbed_cli_env(provider: str | None = None) -> dict[str, str]:
-    """Strict allowlist of safe OS/locale/XDG/CA/proxy vars plus active provider auth."""
+    """Strict allowlist of safe OS/locale/XDG/CA/proxy vars plus active provider auth and headless runtime markers."""
     sub_env: dict[str, str] = {}
     for k in _SAFE_CLI_ENV_KEYS:
         val = os.environ.get(k)

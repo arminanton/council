@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -27,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 @dataclass
@@ -260,13 +262,24 @@ def _run_tmux_watchdog(
     out_file.unlink(missing_ok=True)
     log_path.write_text("", encoding="utf-8")
 
-    # Build self-contained script inside workdir's temp wrapper so quoting and large prompts work cleanly.
+    # Build self-contained script inside workdir's temp wrapper so quoting and large prompts work cleanly,
+    # and use `env -i` so a pre-existing tmux server cannot leak or override scrubbed env vars.
     env_file = log_path.with_suffix(".run.sh")
     quoted_cmd = " ".join(shlex.quote(a) for a in command)
+    env_args = " ".join(
+        f"{k}={shlex.quote(str(v))}"
+        for k, v in env.items()
+        if _ENV_KEY_RE.fullmatch(str(k))
+    )
+    exec_line = (
+        f"(env -i {env_args} {quoted_cmd}) > {shlex.quote(str(out_file))} 2>&1"
+        if env_args
+        else f"(env -i {quoted_cmd}) > {shlex.quote(str(out_file))} 2>&1"
+    )
     script_lines = [
         "#!/usr/bin/env bash",
         f"cd {shlex.quote(wd)} || exit 127",
-        f"({quoted_cmd}) > {shlex.quote(str(out_file))} 2>&1",
+        exec_line,
         "rc=$?",
         f"printf '%s\\n' \"$rc\" > {shlex.quote(str(rc_file))}",
         "exit $rc",
@@ -327,7 +340,7 @@ def _run_tmux_watchdog(
                     status="completed" if rc == 0 else "failed",
                     exit_code=rc,
                     stdout=stdout,
-                    log_path=str(out_file if out_file.is_file() else log_path),
+                    log_path=str(out_file if out_file.is_file() and out_file.stat().st_size > 0 else log_path),
                     pane_tail=_tmux_capture_pane(session, 200),
                     duration_s=round(time.monotonic() - started, 3),
                     heartbeats=heartbeats,
@@ -343,7 +356,7 @@ def _run_tmux_watchdog(
                     status="max_wall_exceeded",
                     exit_code=124,
                     stdout=_read_tail(out_file) or _read_tail(log_path),
-                    log_path=str(log_path),
+                    log_path=str(out_file if out_file.is_file() and out_file.stat().st_size > 0 else log_path),
                     pane_tail=pane_tail,
                     duration_s=round(now - started, 3),
                     heartbeats=heartbeats,
@@ -384,7 +397,7 @@ def _run_tmux_watchdog(
                     status="failed",
                     exit_code=1,
                     stdout=_read_tail(out_file) or _read_tail(log_path),
-                    log_path=str(log_path),
+                    log_path=str(out_file if out_file.is_file() and out_file.stat().st_size > 0 else log_path),
                     pane_tail=pane_txt,
                     duration_s=round(now - started, 3),
                     heartbeats=heartbeats,
@@ -400,7 +413,7 @@ def _run_tmux_watchdog(
                     status="VERIFIER_STALLED",
                     exit_code=124,
                     stdout=_read_tail(out_file) or _read_tail(log_path),
-                    log_path=str(log_path),
+                    log_path=str(out_file if out_file.is_file() and out_file.stat().st_size > 0 else log_path),
                     pane_tail=pane_tail,
                     duration_s=round(now - started, 3),
                     heartbeats=heartbeats,

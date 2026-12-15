@@ -317,7 +317,7 @@ def _agent_command(provider: str, model: str, prompt: str) -> list[str] | None:
             binary,
             "--disable-slash-commands",
             "--output-format",
-            "json",
+            "stream-json",
             "--model",
             eff_model,
         ]

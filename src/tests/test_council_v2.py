@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -506,13 +507,20 @@ def test_extract_agy_stream_json_and_large_prompt_stdin(tmp_path: Path, monkeypa
     assert not deleted_log.exists()
 
 
-def test_scrubbed_cli_env_agy_preserves_ssh_headless_markers_only(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_scrubbed_cli_env_agy_preserves_ssh_headless_markers_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
     from council import client
 
     monkeypatch.setenv("SSH_CLIENT", "10.0.0.1 12345 22")
     monkeypatch.setenv("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22")
     monkeypatch.setenv("SSH_TTY", "/dev/pts/0")
     monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock")
+    monkeypatch.setenv("SSH_AGENT_PID", "99999")
+    monkeypatch.setenv("SSH_ASKPASS", "/usr/bin/ssh-askpass")
+    monkeypatch.setenv("SSH_ASKPASS_REQUIRE", "force")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-secret")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
@@ -523,7 +531,16 @@ def test_scrubbed_cli_env_agy_preserves_ssh_headless_markers_only(monkeypatch: p
         assert env["SSH_CLIENT"] == "10.0.0.1 12345 22"
         assert env["SSH_CONNECTION"] == "10.0.0.1 12345 10.0.0.2 22"
         assert env["SSH_TTY"] == "/dev/pts/0"
-        for blocked in ("SSH_AUTH_SOCK", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY", "GH_TOKEN"):
+        for blocked in (
+            "SSH_AUTH_SOCK",
+            "SSH_AGENT_PID",
+            "SSH_ASKPASS",
+            "SSH_ASKPASS_REQUIRE",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "GH_TOKEN",
+        ):
             assert blocked not in env
 
     codex_env = client._scrubbed_cli_env("codex")
@@ -531,3 +548,157 @@ def test_scrubbed_cli_env_agy_preserves_ssh_headless_markers_only(monkeypatch: p
     assert "SSH_CONNECTION" not in codex_env
     assert "SSH_TTY" not in codex_env
     assert "SSH_AUTH_SOCK" not in codex_env
+    assert "SSH_AGENT_PID" not in codex_env
+    assert "SSH_ASKPASS" not in codex_env
+    assert "SSH_ASKPASS_REQUIRE" not in codex_env
+
+    # End-to-end client.cli_call subprocess env propagation test for agy / antigravity
+    fake_agy = tmp_path / "agy"
+    env_dump = tmp_path / "child_env.json"
+    fake_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        f"with open({str(env_dump)!r}, 'w', encoding='utf-8') as fh:\n"
+        "    json.dump(dict(os.environ), fh)\n"
+        "if sys.argv[1:3] == ['conversations', 'delete']:\n"
+        "    sys.exit(0)\n"
+        "if 'stream-json' in sys.argv:\n"
+        "    print(json.dumps({'event': 'init', 'conversation_id': 'cid-env-1'}))\n"
+        "    print(json.dumps({'event': 'result', 'result': {'conversation_id': 'cid-env-1', 'response': 'ok'}}))\n"
+        "elif 'json' in sys.argv:\n"
+        "    print(json.dumps({'conversation_id': 'cid-env-1', 'response': 'ok'}))\n"
+        "else:\n"
+        "    print('ok')\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+    monkeypatch.setenv("AGY_CLI", str(fake_agy))
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(tmp_path / "ws"))
+    monkeypatch.setenv("COUNCIL_KEEP_AGY_SESSIONS", "1")
+
+    for provider in ("agy", "antigravity"):
+        env_dump.unlink(missing_ok=True)
+        resp = asyncio.run(client.cli_call("SYS", "hello", provider=provider, model="gemini-4-hydrogen-high"))
+        assert resp.text == "ok"
+        child_env = json.loads(env_dump.read_text(encoding="utf-8"))
+        assert child_env["SSH_CLIENT"] == "10.0.0.1 12345 22"
+        assert child_env["SSH_CONNECTION"] == "10.0.0.1 12345 10.0.0.2 22"
+        assert child_env["SSH_TTY"] == "/dev/pts/0"
+        assert child_env["COUNCIL_SUBPROCESS"] == "1"
+        for blocked in (
+            "SSH_AUTH_SOCK",
+            "SSH_AGENT_PID",
+            "SSH_ASKPASS",
+            "SSH_ASKPASS_REQUIRE",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ):
+            assert blocked not in child_env
+
+
+def test_verifier_stream_json_watchdog_env_i_and_forensics_multiline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from council import forensics, verifier_agent, watchdog
+
+    # 1. Verifier agent command uses stream-json for agy
+    cmd = verifier_agent._agent_command("agy", "gemini-4-neon-high", "check")
+    assert cmd is not None
+    fmt_idx = cmd.index("--output-format")
+    assert cmd[fmt_idx + 1] == "stream-json"
+
+    # 2. tmux watchdog isolates env via `env -i` even if parent/tmux server env has secrets
+    if shutil.which("tmux"):
+        monkeypatch.setenv("COUNCIL_TEST_LEAKED_SECRET", "leak")
+        subprocess.run(
+            ["tmux", "set-environment", "-g", "COUNCIL_TEST_LEAKED_SECRET", "leak"],
+            check=False,
+            capture_output=True,
+        )
+        try:
+            tmux_log = tmp_path / "tmux_env_iso.log"
+            out_json = tmp_path / "tmux_env_out.json"
+            res = watchdog.run_with_watchdog(
+                [
+                    sys.executable,
+                    "-c",
+                    f"import json, os; open({str(out_json)!r}, 'w').write(json.dumps(dict(os.environ)))",
+                ],
+                workdir=tmp_path,
+                log_path=tmux_log,
+                heartbeat_s=0.05,
+                stall_s=2.0,
+                max_wall_s=10.0,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CUSTOM_ALLOWED": "ok"},
+                runner="tmux",
+            )
+            assert res.status == "completed"
+            tmux_child_env = json.loads(out_json.read_text(encoding="utf-8"))
+            assert tmux_child_env.get("CUSTOM_ALLOWED") == "ok"
+            assert "COUNCIL_TEST_LEAKED_SECRET" not in tmux_child_env
+            assert not tmux_log.with_suffix(".run.sh").exists()
+        finally:
+            subprocess.run(
+                ["tmux", "set-environment", "-gu", "COUNCIL_TEST_LEAKED_SECRET"],
+                check=False,
+                capture_output=True,
+            )
+
+    # 3. forensics._check_quote_against_file tolerates multiline call collapsed to one line as minor_slip
+    repo = tmp_path / "forensics_multiline"
+    repo.mkdir()
+    (repo / "sample.py").write_text(
+        "import subprocess\n\nsubprocess.run(\n    [\"tmux\", \"new-session\"]\n)\n",
+        encoding="utf-8",
+    )
+    status_slip, _detail_slip = forensics._check_quote_against_file(
+        repo, "sample.py", 3, 'subprocess.run(["tmux", "new-session"])'
+    )
+    assert status_slip == "minor_slip"
+
+    status_fab, _detail_fab = forensics._check_quote_against_file(
+        repo, "sample.py", 3, 'subprocess.run(["totally", "invented"])'
+    )
+    assert status_fab == "fabricated"
+
+    # 4. audit_verifier_manifest matches JSON/NDJSON-escaped excerpts from stream-json logs
+    ndjson_log = tmp_path / "verifier_stream.log"
+    inner_resp = json.dumps({"observed": 'line1 "quoted"\nline2 checked'})
+    ndjson_log.write_text(
+        json.dumps({"event": "init", "conversation_id": "cid-v"})
+        + "\n"
+        + json.dumps({"event": "result", "response": inner_resp})
+        + "\n",
+        encoding="utf-8",
+    )
+    ok_audit = forensics.audit_verifier_manifest(
+        {
+            "log_path": str(ndjson_log),
+            "manifest": [
+                {
+                    "request_id": "VR-1",
+                    "status": "CONFIRMED_PASS",
+                    "observed_excerpt": 'line1 "quoted"\nline2 checked',
+                }
+            ],
+        },
+        repo_root=repo,
+    )
+    assert ok_audit["ok"] is True
+    assert ok_audit["verified_entries"] == 1
+
+    bad_audit = forensics.audit_verifier_manifest(
+        {
+            "log_path": str(ndjson_log),
+            "manifest": [
+                {
+                    "request_id": "VR-2",
+                    "status": "CONFIRMED_PASS",
+                    "observed_excerpt": "not present anywhere in stream log",
+                }
+            ],
+        },
+        repo_root=repo,
+    )
+    assert bad_audit["ok"] is False
+    assert any("VR-2" in issue for issue in bad_audit["issues"])

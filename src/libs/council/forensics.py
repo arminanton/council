@@ -14,6 +14,7 @@ Replaces the 3 to 5 LLM forensic-auditor subagents completely:
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
@@ -28,6 +29,10 @@ _SKIP_COUNT_RE = re.compile(r"\b(\d+)\s+skipped\b", re.IGNORECASE)
 
 def _normalize_ws(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip())
+
+
+def _normalize_code_ws(text: str) -> str:
+    return re.sub(r"\s*([(\[{)\]},])\s*", r"\1", _normalize_ws(text))
 
 
 def _read_file_lines(path: Path) -> list[str] | None:
@@ -91,11 +96,15 @@ def _check_quote_against_file(
         return "ok", ""
     if _normalize_ws(q) in _normalize_ws(window):
         return "minor_slip", f"whitespace normalization slip at {rel_file}:{line_spec}"
+    if _normalize_code_ws(q) in _normalize_code_ws(window):
+        return "minor_slip", f"multiline/delimiter whitespace collapsed at {rel_file}:{line_spec}"
 
     # Check whole file for off-by-N line-number slip vs truly invented quote
     full_text = "\n".join(lines)
     if q in full_text or _normalize_ws(q) in _normalize_ws(full_text):
         return "minor_slip", f"quote found elsewhere in {rel_file} (line-number off-by-N slip vs {line_spec})"
+    if _normalize_code_ws(q) in _normalize_code_ws(full_text):
+        return "minor_slip", f"quote found elsewhere in {rel_file} (multiline/delimiter whitespace collapsed vs {line_spec})"
 
     return "fabricated", f"quote not found in {rel_file}: {q[:80]!r}"
 
@@ -112,6 +121,43 @@ def _extract_stage0_counts(stage0_report: dict[str, Any]) -> tuple[set[int], set
         for m in _SKIP_COUNT_RE.finditer(blob):
             skipped_nums.add(int(m.group(1)))
     return passed_nums, skipped_nums
+
+
+def _collect_json_strings(obj: Any, out: list[str], depth: int = 0) -> None:
+    if depth > 4:
+        return
+    if isinstance(obj, str):
+        out.append(obj)
+        s = obj.strip()
+        if depth < 2 and s.startswith("{") and s.endswith("}"):
+            try:
+                nested = json.loads(s)
+            except (ValueError, TypeError):
+                nested = None
+            if nested is not None:
+                _collect_json_strings(nested, out, depth + 1)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _collect_json_strings(v, out, depth + 1)
+    elif isinstance(obj, list):
+        for item in obj:
+            _collect_json_strings(item, out, depth + 1)
+
+
+def _extract_log_searchable_text(log_text: str) -> str:
+    if not log_text:
+        return ""
+    parts = [log_text]
+    for line in log_text.splitlines():
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except (ValueError, TypeError):
+            continue
+        _collect_json_strings(obj, parts)
+    return "\n".join(parts)
 
 
 def audit_verifier_manifest(
@@ -132,6 +178,7 @@ def audit_verifier_manifest(
             log_text = lp.read_text(encoding="utf-8", errors="replace")
         except OSError:
             log_text = ""
+    searchable_log = _normalize_ws(_extract_log_searchable_text(log_text)) if log_text else ""
     manifest = verifier_result.get("manifest") or []
     issues: list[str] = []
     verified = 0
@@ -153,7 +200,7 @@ def audit_verifier_manifest(
                 issues.append(f"Verifier {rid}: missing artifact_path {ap_str}")
         if st in ("CONFIRMED_PASS", "CONFIRMED_DEFECT"):
             excerpt = str(item.get("observed_excerpt") or "").strip()
-            if log_text and excerpt and _normalize_ws(excerpt[:80]) not in _normalize_ws(log_text):
+            if searchable_log and excerpt and _normalize_ws(excerpt[:80]) not in searchable_log:
                 issues.append(f"Verifier {rid}: observed_excerpt not found in verifier log")
             else:
                 verified += 1
