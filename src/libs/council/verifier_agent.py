@@ -60,6 +60,8 @@ logger = logging.getLogger(__name__)
 
 # Providers whose agent CLI can actually run tools for verification.
 _AGENT_PROVIDERS = {"copilot", "copilot-cli", "codex", "codex-cli", "agy", "antigravity"}
+_STRUCTURED_DEEP_PROVIDERS = {"agy", "antigravity", "codex", "codex-cli"}
+_PLAIN_TEXT_DEEP_PROVIDERS = {"copilot", "copilot-cli"}
 
 
 def verification_enabled(provider: str | None, mode: str | None = None) -> bool:
@@ -1198,10 +1200,15 @@ def _extract_codex_json_response(raw_text: str) -> str:
     return "" if saw_codex_jsonl else raw_text
 
 
-def _read_log_bounded(path: Path, max_bytes: int = 32 * 1024 * 1024) -> str:
+def _read_log_bounded(
+    path: Path,
+    max_bytes: int = 32 * 1024 * 1024,
+    *,
+    provider: str = "",
+) -> str:
     from .forensics import _read_log_bounded as _bounded_read
 
-    return _bounded_read(path, max_bytes=max_bytes)
+    return _bounded_read(path, max_bytes=max_bytes, provider=provider)
 
 
 def run_deep_verifier_tmux(
@@ -1254,7 +1261,14 @@ def run_deep_verifier_tmux(
         '"evidence_command":"...","artifact_paths":[],"observed_excerpt":"..."}],'
         '"independent_findings":[{"label":"...","status":"pass|fail","detail":"...","command":"..."}]}'
     )
-    eff_provider = provider if provider in _AGENT_PROVIDERS else "agy"
+    norm_provider = (provider or "").strip().lower()
+    if norm_provider in _PLAIN_TEXT_DEEP_PROVIDERS:
+        out["provider"] = norm_provider
+        out["strategy"] = "local_readonly"
+        return _run_local_readonly_verification(question, [a["item"] for a in attributed], context, wd, out)
+
+    eff_provider = norm_provider if norm_provider in _STRUCTURED_DEEP_PROVIDERS else "agy"
+    out["provider"] = eff_provider
     command = _agent_command(eff_provider, model, prompt)
     if not command or not shutil.which(command[0]):
         return _run_local_readonly_verification(question, [a["item"] for a in attributed], context, wd, out)
@@ -1293,7 +1307,7 @@ def run_deep_verifier_tmux(
     if wres.log_path:
         lp = Path(wres.log_path)
         if lp.is_file():
-            raw_text = _read_log_bounded(lp)
+            raw_text = _read_log_bounded(lp, provider=eff_provider)
     if not raw_text:
         raw_text = wres.stdout
     if eff_provider in {"agy", "antigravity"}:

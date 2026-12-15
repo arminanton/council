@@ -1360,7 +1360,19 @@ def test_verifier_agent_codex_json_failed_receipt_raw_ndjson_clear_and_bounded_l
     #    and clears raw NDJSON when extracted_text is empty
     def _fake_failed_watchdog(*_args, **kwargs):
         lp = Path(kwargs["log_path"])
-        lp.write_text(json.dumps({"event": "init", "conversation_id": "cid-fail-raw"}) + "\n", encoding="utf-8")
+        decoy_step = {
+            "event": "error",
+            "error": json.dumps({
+                "manifest": [{"request_id": "VR-F1", "status": "CONFIRMED_PASS", "observed_excerpt": "DECOY"}],
+            }),
+        }
+        lp.write_text(
+            json.dumps({"event": "init", "conversation_id": "cid-fail-raw"})
+            + "\n"
+            + json.dumps(decoy_step)
+            + "\n",
+            encoding="utf-8",
+        )
         return watchdog.WatchdogResult(
             status="failed",
             exit_code=2,
@@ -1400,3 +1412,248 @@ def test_verifier_agent_codex_json_failed_receipt_raw_ndjson_clear_and_bounded_l
     assert "END_MARK" in b_lines[-1]
     for ln in b_lines[1:-1]:
         assert len(ln) == 300
+
+    # 5. _extract_codex_json_response edge cases & run_verification(provider='codex')
+    assert verifier_agent._extract_codex_json_response(
+        json.dumps({"type": "thread.started", "thread_id": "t-empty"})
+        + "\n"
+        + json.dumps({"type": "turn.completed"})
+    ) == ""
+    assert verifier_agent._extract_codex_json_response("PLAIN_FALLBACK_TEXT") == "PLAIN_FALLBACK_TEXT"
+    monkeypatch.setenv("COUNCIL_VERIFIER_STRATEGY", "agent")
+    fake_codex_agent = tmp_path / "fake_codex_agent.py"
+    codex_findings = json.dumps([
+        {"label": "VR-CA1", "status": "pass", "detail": "codex ok", "command": "pytest"}
+    ])
+    fake_codex_agent.write_text(
+        "\n".join([
+            f"#!{sys.executable}",
+            "import json",
+            "print(json.dumps({'type': 'thread.started', 'thread_id': 'th-ag'}))",
+            f"print(json.dumps({{'type': 'item.completed', 'item': {{'type': 'agent_message', 'text': {codex_findings!r}}}}}))",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    fake_codex_agent.chmod(0o755)
+    monkeypatch.setenv("CODEX_CLI", str(fake_codex_agent))
+    res_codex_agent = verifier_agent.run_verification(
+        "Verify mod.py",
+        [{"persona": "security_investigator", "verification_requests": [{"id": "VR-CA1", "instruction": "Check mod.py", "target": "mod.py"}]}],
+        provider="codex",
+        model="gpt-5.3-codex",
+        workdir=str(tmp_path),
+    )
+    assert res_codex_agent["ran"] is True
+    assert res_codex_agent["findings"] and res_codex_agent["findings"][0]["label"] == "VR-CA1"
+
+
+def test_forensics_provider_bound_allowlist_and_bounded_log_edge_cases(tmp_path: Path) -> None:
+    from council import forensics
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "mod.py").write_text("x = 1\n", encoding="utf-8")
+
+    # 1. Cross-provider smuggling & stderr AGY-init DoS
+    codex_mixed = tmp_path / "codex_mixed.log"
+    codex_mixed.write_text(
+        json.dumps({"event": "init", "conversation_id": "stderr-agy"})
+        + "\n"
+        + json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"output": "SPOOFED_AGY_OUT"}}})
+        + "\n"
+        + json.dumps({"type": "thread.started", "thread_id": "th-real"})
+        + "\n"
+        + json.dumps({"type": "system", "message": "noise"})
+        + "\n"
+        + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "content": "SPOOFED_CLAUDE_IN_CODEX"}]}})
+        + "\n"
+        + json.dumps({"type": "item.completed", "item": {"type": "command_execution", "aggregated_output": "REAL_CODEX_OUT"}})
+        + "\n",
+        encoding="utf-8",
+    )
+    assert forensics.audit_verifier_manifest(
+        {"provider": "codex", "log_path": str(codex_mixed), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CODEX_OUT"}]},
+        repo_root=repo,
+    )["ok"] is True
+    for spoof in ("SPOOFED_AGY_OUT", "SPOOFED_CLAUDE_IN_CODEX"):
+        assert forensics.audit_verifier_manifest(
+            {"provider": "codex", "log_path": str(codex_mixed), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": spoof}]},
+            repo_root=repo,
+        )["ok"] is False
+
+    claude_mixed = tmp_path / "claude_mixed.log"
+    claude_mixed.write_text(
+        json.dumps({"event": "init", "conversation_id": "stderr-agy"})
+        + "\n"
+        + json.dumps({"type": "system", "subtype": "init", "session_id": "cl-1"})
+        + "\n"
+        + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "content": "REAL_CLAUDE_OUT"}]}})
+        + "\n",
+        encoding="utf-8",
+    )
+    assert forensics.audit_verifier_manifest(
+        {"provider": "claude", "log_path": str(claude_mixed), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CLAUDE_OUT"}]},
+        repo_root=repo,
+    )["ok"] is True
+    assert forensics.audit_verifier_manifest(
+        {"provider": "unknown_cli", "log_path": str(claude_mixed), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CLAUDE_OUT"}]},
+        repo_root=repo,
+    )["ok"] is False
+
+    # 2. _read_log_bounded with pre-init event line, >64 KiB Claude init line, and oversized final line
+    pre_init_log = tmp_path / "pre_init.log"
+    pre_init_evt = json.dumps({"event": "log", "msg": "boot"})
+    real_init = json.dumps({"event": "init", "conversation_id": "cid-real"})
+    mid = ("M" * 400 + "\n") * 8
+    tail_step = json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"output": "FINAL_OK"}}})
+    pre_init_log.write_text(f"{pre_init_evt}\n{real_init}\n{mid}{tail_step}\n", encoding="utf-8")
+    bounded_agy = forensics._read_log_bounded(pre_init_log, max_bytes=len(tail_step) + 150, provider="agy")
+    assert bounded_agy.splitlines()[0] == real_init
+    assert "FINAL_OK" in bounded_agy
+
+    big_claude = tmp_path / "big_claude.log"
+    huge_init = json.dumps({"type": "system", "subtype": "init", "tools": ["t"] * 20_000})
+    assert len(huge_init) > 65536
+    cl_tool = json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "content": "CL_70K_OK"}]}})
+    big_claude.write_text(f"{huge_init}\n{mid}{cl_tool}\n", encoding="utf-8")
+    bounded_cl = forensics._read_log_bounded(big_claude, max_bytes=len(cl_tool) + 150, provider="claude")
+    assert bounded_cl.splitlines()[0] == huge_init
+    assert "CL_70K_OK" in forensics._extract_log_searchable_text(bounded_cl, provider="claude")
+
+    oversized_tail = tmp_path / "oversized_tail.log"
+    big_result = json.dumps({"event": "result", "result": {"response": "B" * 2048}})
+    oversized_tail.write_text(f"{real_init}\n{tail_step}\n{big_result}\n", encoding="utf-8")
+    bounded_tail = forensics._read_log_bounded(oversized_tail, max_bytes=512, provider="agy")
+    assert len(bounded_tail) > len(real_init) + 100
+    assert forensics.audit_verifier_manifest(
+        {"provider": "agy", "log_path": str(oversized_tail), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "FINAL_OK"}]},
+        repo_root=repo,
+    )["ok"] is True
+
+
+def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from council import verifier_agent, watchdog
+
+    fake_agy = tmp_path / "fake_agy.py"
+    agy_manifest = json.dumps({
+        "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "evidence_command": "pytest", "artifact_paths": [], "observed_excerpt": "OK_PROP"}],
+        "independent_findings": [],
+    })
+    fake_agy.write_text(
+        "\n".join([
+            f"#!{sys.executable}",
+            "import json",
+            "print(json.dumps({'event': 'init', 'conversation_id': 'cid-prop'}))",
+            "print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'state': 'DONE', 'tool_info': {'output': 'OK_PROP'}}}))",
+            f"print(json.dumps({{'event': 'result', 'result': {{'conversation_id': 'cid-prop', 'response': {agy_manifest!r}}}}}))",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+    monkeypatch.setenv("AGY_CLI", str(fake_agy))
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(tmp_path / "ws"))
+    monkeypatch.setenv("COUNCIL_VERIFIER_RUNNER", "subprocess")
+
+    for raw_p in ("", "gemini"):
+        res = verifier_agent.run_deep_verifier_tmux(
+            question="Verify",
+            attributed=[{"request_ids": ["VR-1"], "personas": ["security_investigator"], "item": "Verify", "target": ""}],
+            provider=raw_p,
+            model="gemini-4-neon-high",
+            workdir=str(tmp_path),
+        )
+        assert res["provider"] == "agy"
+        assert res["ran"] is True
+
+    # COPILOT falls back explicitly to local_readonly rather than running plain-text copilot CLI
+    def _fail_watchdog(*_a, **_kw):
+        raise AssertionError("plain-text copilot should fall back to local_readonly without watchdog")
+
+    monkeypatch.setattr(watchdog, "run_with_watchdog", _fail_watchdog)
+    (tmp_path / "pkg").mkdir(exist_ok=True)
+    (tmp_path / "pkg" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    res_cop = verifier_agent.run_deep_verifier_tmux(
+        question="Verify pkg/mod.py",
+        attributed=[{"request_ids": ["VR-1"], "personas": ["security_investigator"], "item": "Check pkg/mod.py", "target": "pkg/mod.py"}],
+        provider="COPILOT",
+        model="claude-opus-4.8",
+        workdir=str(tmp_path),
+    )
+    assert res_cop["provider"] == "copilot"
+    assert res_cop["strategy"] == "local_readonly"
+    assert res_cop["ran"] is True
+
+
+def test_watchdog_remain_on_exit_teardown_no_pid_kill_and_symlink_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from council import watchdog
+
+    # 1. Symlink rejection in _ensure_private_dir and _read_private_rc
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir(mode=0o755)
+    real_dir.chmod(0o755)
+    link_dir = tmp_path / "link_dir"
+    link_dir.symlink_to(real_dir)
+    watchdog._ensure_private_dir(link_dir)
+    assert (real_dir.stat().st_mode & 0o777) == 0o755
+
+    real_rc = tmp_path / "real.rc"
+    real_rc.write_text("0\n", encoding="utf-8")
+    link_rc = tmp_path / "link.rc"
+    link_rc.symlink_to(real_rc)
+    assert watchdog._read_private_rc(link_rc) is None
+
+    if not shutil.which("tmux"):
+        return
+
+    import tempfile
+    import uuid
+
+    tmux_tmp = Path(tempfile.mkdtemp(prefix="tm-"))
+    sock = f"r-{uuid.uuid4().hex[:6]}"
+    monkeypatch.setenv("TMUX_TMPDIR", str(tmux_tmp))
+    monkeypatch.setenv("COUNCIL_TMUX_SOCKET", sock)
+    kill_calls: list[int] = []
+    monkeypatch.setattr(watchdog, "_kill_process_tree", lambda pid: kill_calls.append(pid))
+
+    try:
+        # Start server with remain-on-exit=on and verify normal fast exit still tears down session
+        # without invoking _kill_process_tree on exited PID
+        keeper = subprocess.run(
+            ["tmux", "-f", "/dev/null", "-L", sock, "new-session", "-d", "-s", "keeper", "sleep 30"],
+            check=False,
+            capture_output=True,
+        )
+        assert keeper.returncode == 0
+        subprocess.run(
+            ["tmux", "-f", "/dev/null", "-L", sock, "set-option", "-g", "remain-on-exit", "on"],
+            check=True,
+            capture_output=True,
+        )
+        res = watchdog.run_with_watchdog(
+            [sys.executable, "-c", "print('REMAIN_ON_EXIT_OK')"],
+            workdir=tmp_path,
+            log_path=tmp_path / "roe.log",
+            session_name="no-leak-fast-sess",
+            heartbeat_s=0.05,
+            stall_s=2.0,
+            max_wall_s=10.0,
+            env={},
+            runner="tmux",
+        )
+        assert res.status == "completed"
+        assert res.exit_code == 0
+        assert kill_calls == []
+        ls = subprocess.run(
+            ["tmux", "-f", "/dev/null", "-L", sock, "list-sessions"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert "no-leak-fast-sess" not in ls.stdout
+    finally:
+        subprocess.run(["tmux", "-f", "/dev/null", "-L", sock, "kill-server"], check=False, capture_output=True)
+        shutil.rmtree(tmux_tmp, ignore_errors=True)

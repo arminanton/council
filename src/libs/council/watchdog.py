@@ -97,7 +97,7 @@ def _kill_process_tree(pid: int) -> None:
 
 def _tmux_base_cmd() -> list[str]:
     sock = os.environ.get("COUNCIL_TMUX_SOCKET", "").strip()
-    return ["tmux", "-L", sock] if sock else ["tmux"]
+    return ["tmux", "-f", "/dev/null", "-L", sock] if sock else ["tmux", "-f", "/dev/null"]
 
 
 def _ensure_private_dir(path: Path) -> None:
@@ -121,18 +121,16 @@ def _ensure_private_dir(path: Path) -> None:
 def _read_private_rc(path: Path) -> int | None:
     try:
         fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        return None
     except OSError:
-        return 1
+        return None
     try:
         st = os.fstat(fd)
     except OSError:
         os.close(fd)
-        return 1
+        return None
     if st.st_uid != os.geteuid() or not stat.S_ISREG(st.st_mode):
         os.close(fd)
-        return 1
+        return None
     try:
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
             text = fh.read()
@@ -421,7 +419,8 @@ def _run_tmux_watchdog(
     ]) + "\n"
 
     pane_pid = 0
-    cleanup_needed = False
+    session_started = False
+    kill_tree_needed = False
     try:
         # Store cmd/env in an atomic 0o600 payload file and immediately unlink both
         # payload and shim inside the Python exec shim before spawning the target
@@ -467,7 +466,8 @@ def _run_tmux_watchdog(
                 cancel_check=cancel_check,
             )
 
-        cleanup_needed = True
+        session_started = True
+        kill_tree_needed = True
         pane_pid = _tmux_pane_pid(session)
         last_progress = time.monotonic()
         last_pane_hash = ""
@@ -482,7 +482,7 @@ def _run_tmux_watchdog(
                 cancel_check()
             rc = _read_private_rc(rc_file)
             if rc is not None:
-                cleanup_needed = False
+                kill_tree_needed = False
                 stdout = _read_tail(log_path)
                 pane_tail = _tmux_capture_pane(session, 200)
                 if not pane_tail.strip():
@@ -504,7 +504,8 @@ def _run_tmux_watchdog(
                 if pane_pid > 0:
                     _kill_process_tree(pane_pid)
                 _tmux_kill_session(session)
-                cleanup_needed = False
+                kill_tree_needed = False
+                session_started = False
                 stdout = _read_tail(log_path)
                 if not pane_tail.strip():
                     pane_tail = "\n".join(stdout.splitlines()[-200:])
@@ -544,9 +545,10 @@ def _run_tmux_watchdog(
                     repeat_tail_hash = tail_sig
                     repeat_count = 1
 
-            if not _tmux_session_alive(session) and not rc_file.exists():
+            if not _tmux_session_alive(session) and _read_private_rc(rc_file) is None:
                 # Session exited unexpectedly before writing rc_file
-                cleanup_needed = False
+                kill_tree_needed = False
+                session_started = False
                 stdout = _read_tail(log_path)
                 pane_tail = pane_txt if pane_txt.strip() else "\n".join(stdout.splitlines()[-200:])
                 return WatchdogResult(
@@ -566,7 +568,8 @@ def _run_tmux_watchdog(
                 if pane_pid > 0:
                     _kill_process_tree(pane_pid)
                 _tmux_kill_session(session)
-                cleanup_needed = False
+                kill_tree_needed = False
+                session_started = False
                 stdout = _read_tail(log_path)
                 if not pane_tail.strip():
                     pane_tail = "\n".join(stdout.splitlines()[-200:])
@@ -585,9 +588,9 @@ def _run_tmux_watchdog(
             time.sleep(heartbeat_s)
             heartbeats += 1
     finally:
-        if cleanup_needed:
-            if pane_pid > 0:
-                _kill_process_tree(pane_pid)
+        if kill_tree_needed and pane_pid > 0:
+            _kill_process_tree(pane_pid)
+        if session_started:
             _tmux_kill_session(session)
         payload_file.unlink(missing_ok=True)
         shim_file.unlink(missing_ok=True)

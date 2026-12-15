@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -244,8 +245,15 @@ _TOOL_OUTPUT_KEYS = frozenset({
     "aggregated_output",
 })
 _AGY_COMPLETED_STATES = frozenset({"DONE", "COMPLETED", "SUCCESS"})
-_PLAIN_TEXT_VERIFIER_PROVIDERS = frozenset({"copilot", "copilot-cli", "gemini", "gemini-cli"})
-_STREAM_HEADER_HINTS = ('"event":', '"type": "thread.started"', '"type":"thread.started"', '"type": "system"', '"type":"system"')
+_STRUCTURED_PROVIDER_MAP: dict[str, str] = {
+    "agy": "agy",
+    "antigravity": "agy",
+    "codex": "codex",
+    "codex-cli": "codex",
+    "claude": "claude",
+    "claude-cli": "claude",
+    "claude-code": "claude",
+}
 
 
 def _collect_tool_output_fields(mapping: dict[str, Any], out: list[str]) -> None:
@@ -258,73 +266,126 @@ def _is_agy_init_record(o: dict[str, Any]) -> bool:
     return str(o.get("event") or "") == "init" and ("conversation_id" in o or "init" in o)
 
 
-def _read_log_bounded(path: Path, max_bytes: int = 32 * 1024 * 1024) -> str:
+def _is_codex_header_record(o: dict[str, Any]) -> bool:
+    return str(o.get("type") or "") == "thread.started" and bool(str(o.get("thread_id") or "").strip())
+
+
+def _is_claude_header_record(o: dict[str, Any]) -> bool:
+    return str(o.get("type") or "") == "system" and (
+        str(o.get("subtype") or "") == "init" or bool(str(o.get("session_id") or "").strip())
+    )
+
+
+def _detect_header_family(o: dict[str, Any], *, allowed_family: str = "") -> str:
+    if allowed_family in {"", "agy"} and _is_agy_init_record(o):
+        return "agy"
+    if allowed_family in {"", "codex"} and _is_codex_header_record(o):
+        return "codex"
+    if allowed_family in {"", "claude"} and _is_claude_header_record(o):
+        return "claude"
+    return ""
+
+
+def _read_log_bounded(
+    path: Path,
+    max_bytes: int = 32 * 1024 * 1024,
+    *,
+    provider: str = "",
+) -> str:
+    norm_p = provider.strip().lower()
+    allowed_family = _STRUCTURED_PROVIDER_MAP.get(norm_p, "") if norm_p else ""
     try:
         size = path.stat().st_size
         with path.open("rb") as fh:
             if size <= max_bytes:
-                return fh.read().decode("utf-8", errors="replace")
-            head_chunk = fh.read(min(65536, max_bytes)).decode("utf-8", errors="replace")
+                return fh.read(max_bytes).decode("utf-8", errors="replace")
+
             header_line = ""
-            for ln in head_chunk.splitlines():
-                s = ln.strip()
-                if s.startswith("{") and any(h in s for h in _STREAM_HEADER_HINTS):
-                    header_line = s
-                    break
-            fh.seek(size - max_bytes)
-            fh.readline()  # discard truncated partial first line after seek
-            tail = fh.read(max_bytes).decode("utf-8", errors="replace")
-            return f"{header_line}\n{tail}" if header_line else tail
+            if not (norm_p and not allowed_family):
+                head_scan_limit = min(max(max_bytes, 1024 * 1024), 4 * 1024 * 1024)
+                scanned = 0
+                while scanned < head_scan_limit:
+                    raw_line = fh.readline(head_scan_limit - scanned)
+                    if not raw_line:
+                        break
+                    scanned += len(raw_line)
+                    if not raw_line.endswith(b"\n") and scanned >= head_scan_limit:
+                        break
+                    s = raw_line.decode("utf-8", errors="replace").strip()
+                    if not s.startswith("{"):
+                        continue
+                    try:
+                        obj = json.loads(s)
+                    except (ValueError, TypeError):
+                        continue
+                    if isinstance(obj, dict) and _detect_header_family(obj, allowed_family=allowed_family):
+                        header_line = s
+                        break
+
+            fh.seek(max(0, size - max_bytes))
+            raw_tail = fh.read(max_bytes)
+            nl_idx = raw_tail.find(b"\n")
+            if nl_idx != -1 and nl_idx + 1 < len(raw_tail):
+                raw_tail = raw_tail[nl_idx + 1 :]
+            tail = raw_tail.decode("utf-8", errors="replace")
+            if header_line and header_line not in tail[: len(header_line) + 16]:
+                return f"{header_line}\n{tail}"
+            return tail
     except OSError:
         return ""
 
 
-def _extract_log_searchable_text(log_text: str, *, provider: str = "") -> str:
-    if not log_text:
-        return ""
-    if provider.strip().lower() in _PLAIN_TEXT_VERIFIER_PROVIDERS:
-        return ""
-    parsed_objs: list[dict[str, Any]] = []
-    for line in log_text.splitlines():
+def _extract_searchable_from_lines(
+    lines: Iterable[str],
+    *,
+    provider: str = "",
+    max_chars: int = 32 * 1024 * 1024,
+) -> str:
+    norm_p = provider.strip().lower()
+    if norm_p:
+        bound_family = _STRUCTURED_PROVIDER_MAP.get(norm_p)
+        if bound_family is None:
+            return ""
+    else:
+        bound_family = ""
+
+    active_family = ""
+    tool_parts: list[str] = []
+    total_chars = 0
+
+    for line in lines:
         s = line.strip()
         if not s.startswith("{"):
             continue
         try:
-            obj = json.loads(s)
+            o = json.loads(s)
         except (ValueError, TypeError):
             continue
-        if isinstance(obj, dict):
-            parsed_objs.append(obj)
+        if not isinstance(o, dict):
+            continue
 
-    if any(_is_agy_init_record(o) for o in parsed_objs):
-        # Exclude the verifier's own final result/init/error/agent_response/prompt events,
-        # unexecuted/omitted-state steps, and command parameters so observed_excerpt must
-        # be corroborated by completed tool-output payloads.
-        tool_parts: list[str] = []
-        for o in parsed_objs:
-            if str(o.get("event") or "") != "step_update":
-                continue
-            su = o.get("step_update")
-            if isinstance(su, dict) and str(su.get("step_type") or "") == "tool":
-                st_val = str(su.get("state") or "").strip().upper()
-                if st_val not in _AGY_COMPLETED_STATES:
-                    continue
-                ti = su.get("tool_info")
-                if isinstance(ti, dict):
-                    _collect_tool_output_fields(ti, tool_parts)
-                _collect_tool_output_fields(
-                    {k: v for k, v in su.items() if k != "tool_info"},
-                    tool_parts,
-                )
-        return "\n".join(tool_parts)
+        if not active_family:
+            detected = _detect_header_family(o, allowed_family=bound_family)
+            if detected:
+                active_family = detected
+            continue
 
-    has_codex_header = any(str(o.get("type") or "") == "thread.started" for o in parsed_objs)
-    has_claude_header = any(str(o.get("type") or "") == "system" for o in parsed_objs)
-    if has_codex_header or has_claude_header:
-        tool_parts = []
-        for o in parsed_objs:
-            t = str(o.get("type") or "")
-            if has_codex_header and t == "item.completed":
+        before_len = len(tool_parts)
+        if active_family == "agy":
+            if str(o.get("event") or "") == "step_update":
+                su = o.get("step_update")
+                if isinstance(su, dict) and str(su.get("step_type") or "") == "tool":
+                    st_val = str(su.get("state") or "").strip().upper()
+                    if st_val in _AGY_COMPLETED_STATES:
+                        ti = su.get("tool_info")
+                        if isinstance(ti, dict):
+                            _collect_tool_output_fields(ti, tool_parts)
+                        _collect_tool_output_fields(
+                            {k: v for k, v in su.items() if k != "tool_info"},
+                            tool_parts,
+                        )
+        elif active_family == "codex":
+            if str(o.get("type") or "") == "item.completed":
                 item = o.get("item")
                 if isinstance(item, dict) and str(item.get("type") or "") in {
                     "command_execution",
@@ -335,17 +396,53 @@ def _extract_log_searchable_text(log_text: str, *, provider: str = "") -> str:
                     res_obj = item.get("result")
                     if isinstance(res_obj, dict):
                         _collect_tool_output_fields(res_obj, tool_parts)
-            elif has_claude_header and t == "user":
-                msg = o.get("message")
-                if isinstance(msg, dict) and isinstance(msg.get("content"), list):
-                    for blk in msg["content"]:
-                        if isinstance(blk, dict) and str(blk.get("type") or "") == "tool_result":
-                            _collect_tool_output_fields(blk, tool_parts)
-        return "\n".join(tool_parts)
+        elif active_family == "claude" and str(o.get("type") or "") == "user":
+            msg = o.get("message")
+            if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+                for blk in msg["content"]:
+                    if isinstance(blk, dict) and str(blk.get("type") or "") == "tool_result":
+                        _collect_tool_output_fields(blk, tool_parts)
 
-    # Fail closed when no recognized structured tool-output stream header is present
-    # so plain-text prose, stderr-prefixed JSON, or fenced manifests cannot self-attest.
-    return ""
+        for added in tool_parts[before_len:]:
+            total_chars += len(added)
+        if total_chars >= max_chars:
+            break
+
+    return "\n".join(tool_parts)
+
+
+def _extract_searchable_from_file(
+    path: Path,
+    *,
+    provider: str = "",
+    max_line_bytes: int = 8 * 1024 * 1024,
+    max_chars: int = 32 * 1024 * 1024,
+) -> str:
+    def _iter_bounded_lines() -> Iterable[str]:
+        try:
+            with path.open("rb") as fh:
+                while True:
+                    raw = fh.readline(max_line_bytes + 1)
+                    if not raw:
+                        break
+                    if len(raw) > max_line_bytes:
+                        while not raw.endswith(b"\n"):
+                            more = fh.readline(max_line_bytes + 1)
+                            if not more:
+                                break
+                            raw = more
+                        continue
+                    yield raw.decode("utf-8", errors="replace")
+        except OSError:
+            return
+
+    return _extract_searchable_from_lines(_iter_bounded_lines(), provider=provider, max_chars=max_chars)
+
+
+def _extract_log_searchable_text(log_text: str, *, provider: str = "") -> str:
+    if not log_text:
+        return ""
+    return _extract_searchable_from_lines(log_text.splitlines(), provider=provider)
 
 
 def audit_verifier_manifest(
@@ -357,18 +454,14 @@ def audit_verifier_manifest(
     """Verify Stage 2 Verifier manifest claims against real log and artifact files."""
     if not verifier_result:
         return {"ok": True, "issues": [], "verified_entries": 0}
-    log_text = ""
     lp = Path(verifier_log_path) if verifier_log_path else (
         Path(verifier_result["log_path"]) if verifier_result.get("log_path") else None
     )
-    if lp and lp.is_file():
-        log_text = _read_log_bounded(lp)
     provider = str(verifier_result.get("provider") or "")
-    searchable_log = (
-        _normalize_ws(_extract_log_searchable_text(log_text, provider=provider))
-        if log_text
-        else ""
-    )
+    searchable_log = ""
+    if lp and lp.is_file():
+        extracted = _extract_searchable_from_file(lp, provider=provider)
+        searchable_log = _normalize_ws(extracted) if extracted else ""
     manifest = verifier_result.get("manifest") or []
     issues: list[str] = []
     verified = 0
