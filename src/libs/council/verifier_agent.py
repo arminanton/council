@@ -295,8 +295,8 @@ def _agent_command(provider: str, model: str, prompt: str) -> list[str] | None:
         return cmd
     if p in {"codex", "codex-cli"}:
         binary = os.environ.get("CODEX_CLI", "codex")
-        # codex read-only sandbox already permits reads; no wide-open write.
-        return [binary, "exec", "--skip-git-repo-check", "--sandbox", "read-only",
+        # codex read-only sandbox already permits reads; --json emits structured JSONL tool records.
+        return [binary, "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only",
                 "--ephemeral", "--model", model, prompt]
     if p in {"agy", "antigravity"}:
         from .config import resolve_budget_profile_models
@@ -1003,6 +1003,8 @@ def run_verification(
             text = extracted_text
         elif ephem_cid or '"event":' in text:
             text = ""
+    elif provider.strip().lower() in {"codex", "codex-cli"}:
+        text = _extract_codex_json_response(text)
 
     if rc == 124:
         result["error"] = f"verifier timed out after {timeout:.0f}s"
@@ -1170,15 +1172,36 @@ def parse_verification_manifest(text: str, expected_request_ids: list[str] | Non
     return manifest, independent, missing_ids
 
 
-def _read_log_bounded(path: Path, max_bytes: int = 32 * 1024 * 1024) -> str:
-    try:
-        size = path.stat().st_size
-        with path.open("rb") as fh:
-            if size > max_bytes:
-                fh.seek(size - max_bytes)
-            return fh.read().decode("utf-8", errors="replace")
-    except OSError:
+def _extract_codex_json_response(raw_text: str) -> str:
+    if not raw_text:
         return ""
+    saw_codex_jsonl = False
+    for line in reversed(raw_text.splitlines()):
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        t = str(obj.get("type") or "")
+        if t in {"thread.started", "turn.started", "turn.completed", "item.started", "item.updated", "item.completed"}:
+            saw_codex_jsonl = True
+        if t == "item.completed":
+            item = obj.get("item")
+            if isinstance(item, dict) and str(item.get("type") or "") == "agent_message":
+                txt = str(item.get("text") or "").strip()
+                if txt:
+                    return txt
+    return "" if saw_codex_jsonl else raw_text
+
+
+def _read_log_bounded(path: Path, max_bytes: int = 32 * 1024 * 1024) -> str:
+    from .forensics import _read_log_bounded as _bounded_read
+
+    return _bounded_read(path, max_bytes=max_bytes)
 
 
 def run_deep_verifier_tmux(
@@ -1281,6 +1304,8 @@ def run_deep_verifier_tmux(
             raw_text = extracted_text
         elif ephem_cid or '"event":' in raw_text:
             raw_text = ""
+    elif eff_provider in {"codex", "codex-cli"}:
+        raw_text = _extract_codex_json_response(raw_text)
 
     if wres.status in ("VERIFIER_STALLED", "max_wall_exceeded", "error"):
         out["stall_status"] = wres.status

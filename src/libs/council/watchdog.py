@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -102,14 +103,17 @@ def _tmux_base_cmd() -> list[str]:
 def _ensure_private_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            return
         resolved = path.resolve()
         if resolved in {Path("/"), Path("/tmp"), Path("/var/tmp"), Path.home().resolve()}:
             return
-        if st.st_uid == os.geteuid():
-            os.chmod(path, 0o700)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0)
+        fd = os.open(str(path), flags)
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid():
+                os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
     except OSError as exc:
         logger.debug("watchdog: chmod private dir skipped for %s: %s", path, exc)
 
@@ -344,9 +348,10 @@ def _run_tmux_watchdog(
     cancel_check=None,
 ) -> WatchdogResult:
     started = time.monotonic()
-    token = uuid.uuid4().hex[:8]
-    rc_file = log_path.with_name(f"{log_path.name}.{token}.rc")
-    rc_tmp = log_path.with_name(f"{log_path.name}.{token}.rc.tmp")
+    token = secrets.token_hex(16)
+    rc_token = secrets.token_hex(16)
+    rc_file = log_path.with_name(f"{log_path.name}.{rc_token}.rc")
+    rc_tmp = log_path.with_name(f"{log_path.name}.{rc_token}.rc.tmp")
     payload_file = log_path.with_name(f"{log_path.name}.{token}.env.json")
     shim_file = log_path.with_name(f"{log_path.name}.{token}.run.py")
     rc_file.unlink(missing_ok=True)
@@ -416,7 +421,7 @@ def _run_tmux_watchdog(
     ]) + "\n"
 
     pane_pid = 0
-    session_started = False
+    cleanup_needed = False
     try:
         # Store cmd/env in an atomic 0o600 payload file and immediately unlink both
         # payload and shim inside the Python exec shim before spawning the target
@@ -462,7 +467,7 @@ def _run_tmux_watchdog(
                 cancel_check=cancel_check,
             )
 
-        session_started = True
+        cleanup_needed = True
         pane_pid = _tmux_pane_pid(session)
         last_progress = time.monotonic()
         last_pane_hash = ""
@@ -477,6 +482,7 @@ def _run_tmux_watchdog(
                 cancel_check()
             rc = _read_private_rc(rc_file)
             if rc is not None:
+                cleanup_needed = False
                 stdout = _read_tail(log_path)
                 pane_tail = _tmux_capture_pane(session, 200)
                 if not pane_tail.strip():
@@ -495,8 +501,10 @@ def _run_tmux_watchdog(
             now = time.monotonic()
             if (now - started) >= max_wall_s:
                 pane_tail = _tmux_capture_pane(session, 200)
-                _kill_process_tree(pane_pid)
+                if pane_pid > 0:
+                    _kill_process_tree(pane_pid)
                 _tmux_kill_session(session)
+                cleanup_needed = False
                 stdout = _read_tail(log_path)
                 if not pane_tail.strip():
                     pane_tail = "\n".join(stdout.splitlines()[-200:])
@@ -538,6 +546,7 @@ def _run_tmux_watchdog(
 
             if not _tmux_session_alive(session) and not rc_file.exists():
                 # Session exited unexpectedly before writing rc_file
+                cleanup_needed = False
                 stdout = _read_tail(log_path)
                 pane_tail = pane_txt if pane_txt.strip() else "\n".join(stdout.splitlines()[-200:])
                 return WatchdogResult(
@@ -554,8 +563,10 @@ def _run_tmux_watchdog(
 
             if (now - last_progress) >= stall_s:
                 pane_tail = _tmux_capture_pane(session, 200)
-                _kill_process_tree(pane_pid)
+                if pane_pid > 0:
+                    _kill_process_tree(pane_pid)
                 _tmux_kill_session(session)
+                cleanup_needed = False
                 stdout = _read_tail(log_path)
                 if not pane_tail.strip():
                     pane_tail = "\n".join(stdout.splitlines()[-200:])
@@ -574,7 +585,7 @@ def _run_tmux_watchdog(
             time.sleep(heartbeat_s)
             heartbeats += 1
     finally:
-        if session_started:
+        if cleanup_needed:
             if pane_pid > 0:
                 _kill_process_tree(pane_pid)
             _tmux_kill_session(session)

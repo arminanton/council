@@ -75,7 +75,7 @@ def _normalize_code_ws(text: str) -> str:
                 escaped = False
             elif ch == "\\":
                 escaped = True
-            elif len(quote) == 3 and text.startswith(quote, i) and len(buf) >= 6:
+            elif len(quote) == 3 and text.startswith(quote, i):
                 buf.append(text[i + 1 : i + 3])
                 i += 2
                 parts.append("".join(buf))
@@ -243,22 +243,9 @@ _TOOL_OUTPUT_KEYS = frozenset({
     "content",
     "aggregated_output",
 })
-_MANIFEST_SELF_KEYS = frozenset({"manifest", "verification_manifest", "response", "result"})
 _AGY_COMPLETED_STATES = frozenset({"DONE", "COMPLETED", "SUCCESS"})
-_CODEX_CLAUDE_TYPES = frozenset({
-    "system",
-    "assistant",
-    "user",
-    "result",
-    "thread.started",
-    "turn.started",
-    "turn.completed",
-    "item.started",
-    "item.updated",
-    "item.completed",
-    "tool_result",
-    "tool_output",
-})
+_PLAIN_TEXT_VERIFIER_PROVIDERS = frozenset({"copilot", "copilot-cli", "gemini", "gemini-cli"})
+_STREAM_HEADER_HINTS = ('"event":', '"type": "thread.started"', '"type":"thread.started"', '"type": "system"', '"type":"system"')
 
 
 def _collect_tool_output_fields(mapping: dict[str, Any], out: list[str]) -> None:
@@ -267,21 +254,35 @@ def _collect_tool_output_fields(mapping: dict[str, Any], out: list[str]) -> None
             _collect_json_strings(val, out)
 
 
-def _is_agy_stream_record(o: dict[str, Any]) -> bool:
-    ev = str(o.get("event") or "")
-    if ev == "init":
-        return "conversation_id" in o or "init" in o
-    if ev == "step_update":
-        return isinstance(o.get("step_update"), dict)
-    if ev == "result":
-        return isinstance(o.get("result"), dict)
-    if ev == "error":
-        return "error" in o
-    return ev in {"tool_output", "tool_result"}
+def _is_agy_init_record(o: dict[str, Any]) -> bool:
+    return str(o.get("event") or "") == "init" and ("conversation_id" in o or "init" in o)
 
 
-def _extract_log_searchable_text(log_text: str) -> str:
+def _read_log_bounded(path: Path, max_bytes: int = 32 * 1024 * 1024) -> str:
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size <= max_bytes:
+                return fh.read().decode("utf-8", errors="replace")
+            head_chunk = fh.read(min(65536, max_bytes)).decode("utf-8", errors="replace")
+            header_line = ""
+            for ln in head_chunk.splitlines():
+                s = ln.strip()
+                if s.startswith("{") and any(h in s for h in _STREAM_HEADER_HINTS):
+                    header_line = s
+                    break
+            fh.seek(size - max_bytes)
+            fh.readline()  # discard truncated partial first line after seek
+            tail = fh.read(max_bytes).decode("utf-8", errors="replace")
+            return f"{header_line}\n{tail}" if header_line else tail
+    except OSError:
+        return ""
+
+
+def _extract_log_searchable_text(log_text: str, *, provider: str = "") -> str:
     if not log_text:
+        return ""
+    if provider.strip().lower() in _PLAIN_TEXT_VERIFIER_PROVIDERS:
         return ""
     parsed_objs: list[dict[str, Any]] = []
     for line in log_text.splitlines():
@@ -295,59 +296,46 @@ def _extract_log_searchable_text(log_text: str) -> str:
         if isinstance(obj, dict):
             parsed_objs.append(obj)
 
-    if any(_is_agy_stream_record(o) for o in parsed_objs):
-        # Exclude the verifier's own final result/init/error/agent_response/prompt events
-        # and unexecuted ACTIVE steps / command parameters so observed_excerpt must be
-        # corroborated by completed tool-output payloads.
+    if any(_is_agy_init_record(o) for o in parsed_objs):
+        # Exclude the verifier's own final result/init/error/agent_response/prompt events,
+        # unexecuted/omitted-state steps, and command parameters so observed_excerpt must
+        # be corroborated by completed tool-output payloads.
         tool_parts: list[str] = []
         for o in parsed_objs:
-            ev = str(o.get("event") or "")
-            if ev in {"init", "result", "error"}:
+            if str(o.get("event") or "") != "step_update":
                 continue
-            if ev == "step_update":
-                su = o.get("step_update")
-                if isinstance(su, dict) and str(su.get("step_type") or "") == "tool":
-                    st_val = str(su.get("state") or "").strip().upper()
-                    if st_val and st_val not in _AGY_COMPLETED_STATES:
-                        continue
-                    ti = su.get("tool_info")
-                    if isinstance(ti, dict):
-                        _collect_tool_output_fields(ti, tool_parts)
-                    _collect_tool_output_fields(
-                        {k: v for k, v in su.items() if k != "tool_info"},
-                        tool_parts,
-                    )
-                continue
-            if ev in {"tool_output", "tool_result"}:
-                ti = o.get("tool_info")
+            su = o.get("step_update")
+            if isinstance(su, dict) and str(su.get("step_type") or "") == "tool":
+                st_val = str(su.get("state") or "").strip().upper()
+                if st_val not in _AGY_COMPLETED_STATES:
+                    continue
+                ti = su.get("tool_info")
                 if isinstance(ti, dict):
                     _collect_tool_output_fields(ti, tool_parts)
                 _collect_tool_output_fields(
-                    {k: v for k, v in o.items() if k != "tool_info"},
+                    {k: v for k, v in su.items() if k != "tool_info"},
                     tool_parts,
                 )
         return "\n".join(tool_parts)
 
-    if any(str(o.get("type") or "") in _CODEX_CLAUDE_TYPES for o in parsed_objs):
+    has_codex_header = any(str(o.get("type") or "") == "thread.started" for o in parsed_objs)
+    has_claude_header = any(str(o.get("type") or "") == "system" for o in parsed_objs)
+    if has_codex_header or has_claude_header:
         tool_parts = []
         for o in parsed_objs:
             t = str(o.get("type") or "")
-            if t == "item.completed":
+            if has_codex_header and t == "item.completed":
                 item = o.get("item")
                 if isinstance(item, dict) and str(item.get("type") or "") in {
                     "command_execution",
                     "mcp_tool_call",
-                    "tool_result",
-                    "tool_output",
                     "file_change",
                 }:
                     _collect_tool_output_fields(item, tool_parts)
                     res_obj = item.get("result")
                     if isinstance(res_obj, dict):
                         _collect_tool_output_fields(res_obj, tool_parts)
-            elif t in {"tool_result", "tool_output"}:
-                _collect_tool_output_fields(o, tool_parts)
-            elif t == "user":
+            elif has_claude_header and t == "user":
                 msg = o.get("message")
                 if isinstance(msg, dict) and isinstance(msg.get("content"), list):
                     for blk in msg["content"]:
@@ -355,32 +343,9 @@ def _extract_log_searchable_text(log_text: str) -> str:
                             _collect_tool_output_fields(blk, tool_parts)
         return "\n".join(tool_parts)
 
-    # Non-stream fallback: block zero-tool bare JSON / Gemini JSON self-attestation
-    stripped = log_text.strip()
-    if stripped.startswith("{"):
-        try:
-            whole_obj = json.loads(stripped)
-        except (ValueError, TypeError):
-            whole_obj = None
-        if isinstance(whole_obj, dict) and any(k in whole_obj for k in _MANIFEST_SELF_KEYS):
-            return ""
-
-    parts: list[str] = []
-    for line in log_text.splitlines():
-        s = line.strip()
-        if s.startswith("{"):
-            try:
-                obj = json.loads(s)
-            except (ValueError, TypeError):
-                obj = None
-            if isinstance(obj, dict):
-                if any(k in obj for k in _MANIFEST_SELF_KEYS):
-                    continue
-                parts.append(line)
-                _collect_json_strings(obj, parts)
-                continue
-        parts.append(line)
-    return "\n".join(parts)
+    # Fail closed when no recognized structured tool-output stream header is present
+    # so plain-text prose, stderr-prefixed JSON, or fenced manifests cannot self-attest.
+    return ""
 
 
 def audit_verifier_manifest(
@@ -397,11 +362,13 @@ def audit_verifier_manifest(
         Path(verifier_result["log_path"]) if verifier_result.get("log_path") else None
     )
     if lp and lp.is_file():
-        try:
-            log_text = lp.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            log_text = ""
-    searchable_log = _normalize_ws(_extract_log_searchable_text(log_text)) if log_text else ""
+        log_text = _read_log_bounded(lp)
+    provider = str(verifier_result.get("provider") or "")
+    searchable_log = (
+        _normalize_ws(_extract_log_searchable_text(log_text, provider=provider))
+        if log_text
+        else ""
+    )
     manifest = verifier_result.get("manifest") or []
     issues: list[str] = []
     verified = 0
