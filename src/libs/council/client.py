@@ -722,14 +722,44 @@ def _extract_agy_json_response(
     if not stripped:
         return "", ""
 
-    saw_stream_event = False
+    if strict_stream_result:
+        strict_cid = ""
+        strict_resp: str | None = None
+        for line in reversed(stripped.splitlines()):
+            s = line.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                obj = json.loads(s)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+            cid = str(
+                obj.get("conversation_id")
+                or obj.get("conversationId")
+                or obj.get("session_id")
+                or ""
+            ).strip()
+            if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+                inner = obj["result"]
+                inner_cid = str(
+                    inner.get("conversation_id")
+                    or inner.get("conversationId")
+                    or inner.get("session_id")
+                    or cid
+                ).strip()
+                if inner_cid and not strict_cid:
+                    strict_cid = inner_cid
+                if strict_resp is None and isinstance(inner.get("response"), str):
+                    strict_resp = inner["response"].strip()
+            elif cid and not strict_cid:
+                strict_cid = cid
+        return ("" if strict_resp is None else strict_resp), strict_cid
 
     def _unpack(obj: object) -> tuple[bool, str, str]:
-        nonlocal saw_stream_event
         if not isinstance(obj, dict):
             return False, "", ""
-        if obj.get("event") in {"init", "step_update", "error", "result"}:
-            saw_stream_event = True
         if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
             inner = obj["result"]
             cid = str(
@@ -821,8 +851,6 @@ def _extract_agy_json_response(
         done = _consume(obj)
         if done is not None:
             return done
-    if strict_stream_result and saw_stream_event:
-        return "", fallback_cid
     return stripped, fallback_cid
 
 

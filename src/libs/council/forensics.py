@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 from collections import deque
 from collections.abc import Iterable
 from pathlib import Path
@@ -287,51 +288,77 @@ def _detect_header_family(o: dict[str, Any], *, allowed_family: str = "") -> str
     return ""
 
 
+def _open_private_log(path: Path):
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+        os.close(fd)
+        return None
+    return os.fdopen(fd, "rb")
+
+
 def _read_tail_complete_lines(
     fh,
     size: int,
     max_bytes: int,
 ) -> bytes:
     """Read up to ``max_bytes`` bytes of complete newline-delimited lines ending near EOF."""
-    seek_pos = max(0, size - max_bytes)
-    fh.seek(seek_pos)
-    raw_tail = fh.read(max_bytes)
-    if seek_pos == 0:
-        return raw_tail
-
-    nl_idx = raw_tail.find(b"\n")
-    if nl_idx != -1 and nl_idx + 1 < len(raw_tail):
-        return raw_tail[nl_idx + 1 :]
-
-    # Tail seek landed inside an oversized final line (e.g. >max_bytes result line).
-    # Walk backward from seek_pos in bounded chunks to recover preceding complete lines
-    # without emitting a broken mid-line JSON fragment.
-    walk_limit = min(seek_pos, max(max_bytes * 2, 1024 * 1024))
-    chunk_size = 65536
-    pos = seek_pos
-    found_end = -1
-    min_pos = seek_pos - walk_limit
-    while pos > min_pos:
-        read_start = max(min_pos, pos - chunk_size)
-        fh.seek(read_start)
-        chunk = fh.read(pos - read_start)
-        rel = chunk.rfind(b"\n")
-        if rel != -1:
-            found_end = read_start + rel + 1
-            break
-        pos = read_start
-
-    if found_end <= 0:
+    if max_bytes <= 0 or size <= 0:
         return b""
-    read_start = max(0, found_end - max_bytes)
-    fh.seek(read_start)
-    recovered = fh.read(found_end - read_start)
-    if read_start > 0:
-        first_nl = recovered.find(b"\n")
-        if first_nl == -1:
+    seek_pos = max(0, size - max_bytes)
+    if seek_pos == 0:
+        fh.seek(0)
+        return fh.read(max_bytes)
+
+    fh.seek(seek_pos - 1)
+    raw_tail = fh.read(max_bytes + 1)
+    if raw_tail[:1] == b"\n":
+        return raw_tail[1:]
+    raw_body = raw_tail[1:]
+    nl_idx = raw_body.find(b"\n")
+    if nl_idx != -1 and nl_idx + 1 < len(raw_body):
+        return raw_body[nl_idx + 1 :]
+
+    # Tail seek landed inside an oversized final line (>max_bytes).
+    # Walk backward from seek_pos in bounded chunks past consecutive >max_bytes lines
+    # to recover complete lines <= max_bytes.
+    walk_limit = min(seek_pos, max(max_bytes * 4, 1024 * 1024))
+    chunk_size = 65536
+    end_off = seek_pos
+    min_pos = seek_pos - walk_limit
+    while end_off > min_pos:
+        pos = end_off
+        line_end = -1
+        while pos > min_pos:
+            read_start = max(min_pos, pos - chunk_size)
+            fh.seek(read_start)
+            chunk = fh.read(pos - read_start)
+            rel = chunk.rfind(b"\n")
+            if rel != -1:
+                line_end = read_start + rel + 1
+                break
+            pos = read_start
+        if line_end <= 0:
             return b""
-        recovered = recovered[first_nl + 1 :]
-    return recovered
+        read_start = max(0, line_end - max_bytes - 1)
+        fh.seek(read_start)
+        candidate = fh.read(line_end - read_start)
+        if read_start == 0:
+            return candidate[-max_bytes:] if len(candidate) > max_bytes else candidate
+        if candidate[:1] == b"\n":
+            return candidate[1:]
+        first_nl = candidate.find(b"\n")
+        if first_nl != -1 and first_nl + 1 < len(candidate):
+            return candidate[first_nl + 1 :]
+        end_off = line_end - 1
+    return b""
 
 
 def _read_log_bounded(
@@ -345,10 +372,24 @@ def _read_log_bounded(
     if not allowed_family:
         return ""
     try:
-        size = path.stat().st_size
-        with path.open("rb") as fh:
+        fh = _open_private_log(path)
+        if fh is None:
+            return ""
+        with fh:
+            size = os.fstat(fh.fileno()).st_size
             if size <= max_bytes:
-                return fh.read(max_bytes).decode("utf-8", errors="replace")
+                text = fh.read(max_bytes).decode("utf-8", errors="replace")
+                for ln in text.splitlines():
+                    s = ln.strip()
+                    if not s.startswith("{"):
+                        continue
+                    try:
+                        obj = json.loads(s)
+                    except (ValueError, TypeError):
+                        continue
+                    if isinstance(obj, dict) and _detect_header_family(obj, allowed_family=allowed_family) == allowed_family:
+                        return text
+                return ""
 
             header_line = ""
             head_scan_limit = min(max(max_bytes, 1024 * 1024), 4 * 1024 * 1024)
@@ -367,7 +408,7 @@ def _read_log_bounded(
                     obj = json.loads(s)
                 except (ValueError, TypeError):
                     continue
-                if isinstance(obj, dict) and _detect_header_family(obj, allowed_family=allowed_family):
+                if isinstance(obj, dict) and _detect_header_family(obj, allowed_family=allowed_family) == allowed_family:
                     header_line = s
                     break
 
@@ -450,11 +491,12 @@ def _extract_searchable_from_lines(
                 continue
             tool_parts.append(added)
             total_chars += len(added)
-        while len(tool_parts) > 1 and total_chars > max_chars:
+        while len(tool_parts) > 1 and total_chars - len(tool_parts[0]) >= max_chars:
             total_chars -= len(tool_parts.popleft())
-        if len(tool_parts) == 1 and total_chars > max_chars:
-            tool_parts[0] = tool_parts[0][-max_chars:]
-            total_chars = len(tool_parts[0])
+        if tool_parts and total_chars > max_chars:
+            overflow = total_chars - max_chars
+            tool_parts[0] = tool_parts[0][overflow:]
+            total_chars = max_chars
 
     return "\n".join(tool_parts)
 
@@ -471,8 +513,11 @@ def _extract_searchable_from_file(
     if not bound_family:
         return ""
     try:
-        size = path.stat().st_size
-        with path.open("rb") as fh:
+        fh = _open_private_log(path)
+        if fh is None:
+            return ""
+        with fh:
+            size = os.fstat(fh.fileno()).st_size
             if size <= max_bytes:
                 lines: list[str] = []
                 read_bytes = 0
@@ -516,7 +561,11 @@ def _extract_searchable_from_file(
             if not header_line:
                 return ""
             raw_tail = _read_tail_complete_lines(fh, size, max_bytes)
-            tail_lines = raw_tail.decode("utf-8", errors="replace").splitlines()
+            tail_lines = [
+                ln
+                for ln in raw_tail.decode("utf-8", errors="replace").splitlines()
+                if len(ln.encode("utf-8", errors="replace")) <= max_line_bytes
+            ]
             return _extract_searchable_from_lines(
                 [header_line, *tail_lines],
                 provider=provider,
@@ -539,8 +588,35 @@ def audit_verifier_manifest(
     repo_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Verify Stage 2 Verifier manifest claims against real log and artifact files."""
-    if not verifier_result:
+    if verifier_result is None:
         return {"ok": True, "issues": [], "verified_entries": 0}
+    if not isinstance(verifier_result, dict) or not verifier_result:
+        return {"ok": False, "issues": ["Verifier result is empty"], "verified_entries": 0}
+
+    issues: list[str] = []
+    verified = 0
+    err_str = str(verifier_result.get("error") or "").strip()
+    if verifier_result.get("verification_incomplete"):
+        issues.append(err_str or "Verifier marked verification_incomplete")
+    elif err_str:
+        issues.append(err_str)
+
+    missing_ids = verifier_result.get("missing_request_ids") or []
+    if missing_ids:
+        issues.append(f"Verifier missing request_ids: {', '.join(str(x) for x in missing_ids)}")
+
+    stall_status = str(verifier_result.get("stall_status") or "").strip()
+    wd_status = str((verifier_result.get("watchdog") or {}).get("status") or "").strip()
+    fail_statuses = {"VERIFIER_STALLED", "max_wall_exceeded", "error", "failed"}
+    if stall_status in fail_statuses or wd_status in fail_statuses:
+        reason = str(
+            verifier_result.get("stall_reason")
+            or (verifier_result.get("watchdog") or {}).get("stall_reason")
+            or stall_status
+            or wd_status
+        ).strip()
+        issues.append(f"Verifier execution failed ({stall_status or wd_status}): {reason}")
+
     lp = Path(verifier_log_path) if verifier_log_path else (
         Path(verifier_result["log_path"]) if verifier_result.get("log_path") else None
     )
@@ -550,12 +626,14 @@ def audit_verifier_manifest(
         extracted = _extract_searchable_from_file(lp, provider=provider)
         searchable_log = _normalize_ws(extracted) if extracted else ""
     manifest = verifier_result.get("manifest") or []
-    issues: list[str] = []
-    verified = 0
+    strategy = str(verifier_result.get("strategy") or "").strip().lower()
+    if not manifest and strategy not in {"local_readonly", "search"}:
+        issues.append("Verifier manifest is empty")
     root = Path(repo_root).expanduser().resolve() if repo_root else None
 
     for item in manifest:
         if not isinstance(item, dict):
+            issues.append("Verifier manifest contains non-dict entry")
             continue
         rid = str(item.get("request_id") or item.get("id") or "?")
         st = str(item.get("status") or "").strip().upper()
@@ -578,9 +656,15 @@ def audit_verifier_manifest(
                 issues.append(f"Verifier {rid}: observed_excerpt not found in verifier log")
             else:
                 verified += 1
+        elif st == "UNVERIFIABLE_WITH_REASON":
+            reason_txt = str(
+                item.get("observed_excerpt") or item.get("reason") or item.get("detail") or ""
+            ).strip()
+            if not reason_txt:
+                issues.append(f"Verifier {rid}: UNVERIFIABLE_WITH_REASON missing reason/excerpt")
+        else:
+            issues.append(f"Verifier {rid}: unrecognized status {st!r}")
 
-    if verifier_result.get("stall_status") == "VERIFIER_STALLED":
-        issues.append(f"Verifier stalled: {verifier_result.get('stall_reason', '')}")
     return {"ok": len(issues) == 0, "issues": issues, "verified_entries": verified}
 
 

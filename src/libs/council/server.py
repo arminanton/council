@@ -282,6 +282,7 @@ def _tool_schemas_canonical() -> list[dict[str, Any]]:
                 "record_ledger": bool_prop,
                 "ui_url": text_prop,
                 "session_id": text_prop,
+                "verifier_result": {"type": "object"},
             },
             ["git_state_hash", "stage0_report", "critic_verdicts", "arbiter_verdict"],
         ),
@@ -441,6 +442,7 @@ def _call_tool_inprocess(name: str, args: dict[str, Any]) -> dict[str, Any]:
             record_ledger=kw.get("record_ledger", True),
             session_id=(kw.get("session_id") or "").strip(),
             ui_url=(kw.get("ui_url") or "").strip(),
+            verifier_result=kw.get("verifier_result"),
         ),
     }
     canonical = _normalize_tool_name(name)
@@ -709,6 +711,7 @@ def _register_tools(mcp) -> None:
         record_ledger: bool = True,
         ui_url: str = "",
         session_id: str = "",
+        verifier_result: dict[str, Any] | None = None,
     ) -> str:
         return json.dumps(call_tool("adjudicate_verdicts", locals()), ensure_ascii=False)
 

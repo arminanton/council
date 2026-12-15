@@ -59,8 +59,8 @@ logger = logging.getLogger(__name__)
 
 
 # Providers whose agent CLI can actually run tools for verification.
-_AGENT_PROVIDERS = {"copilot", "copilot-cli", "codex", "codex-cli", "agy", "antigravity"}
-_STRUCTURED_DEEP_PROVIDERS = {"agy", "antigravity", "codex", "codex-cli", "claude", "claude-cli", "claude-code"}
+_AGENT_PROVIDERS = {"codex", "codex-cli", "agy", "antigravity"}
+_STRUCTURED_DEEP_PROVIDERS = {"agy", "antigravity", "codex", "codex-cli"}
 _PLAIN_TEXT_DEEP_PROVIDERS = {"copilot", "copilot-cli"}
 
 
@@ -1318,7 +1318,9 @@ def run_deep_verifier_tmux(
         lp = Path(wres.log_path)
         if lp.is_file():
             raw_text = _read_log_bounded(lp, provider=eff_provider)
-    if not raw_text:
+        else:
+            raw_text = wres.stdout
+    else:
         raw_text = wres.stdout
     if eff_provider in {"agy", "antigravity"}:
         extracted_text, ephem_cid = _extract_agy_json_response(raw_text, strict_stream_result=True)

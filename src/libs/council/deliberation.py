@@ -3255,15 +3255,22 @@ def adjudicate_verdicts(
                 forensic_error = f"Incomplete critic_session_audits: missing audit(s) for {', '.join(missing_audits)}"
             elif flagged_audits:
                 forensic_error = f"Critic session forensic audit flagged unreliable/failed session(s): {', '.join(flagged_audits)}"
-        if not forensic_error and verifier_result is not None:
-            v_audit = (
-                auto_verifier_audit
-                if auto_verifier_audit is not None
-                else forensics.audit_verifier_manifest(verifier_result, repo_root=eff_repo)
+        if not forensic_error:
+            has_ver_reqs = any(
+                isinstance(d, dict) and bool(d.get("verification_requests"))
+                for d in deliberations
             )
-            if not v_audit.get("ok"):
-                issues = "; ".join(str(x) for x in (v_audit.get("issues") or [])[:4])
-                forensic_error = f"Stage 2 verifier forensic audit failed: {issues or 'unverified manifest'}"
+            if verifier_result is None and has_ver_reqs:
+                forensic_error = "Missing mandatory Stage 2 verifier_result when critics emitted verification_requests"
+            elif verifier_result is not None:
+                v_audit = (
+                    auto_verifier_audit
+                    if auto_verifier_audit is not None
+                    else forensics.audit_verifier_manifest(verifier_result, repo_root=eff_repo)
+                )
+                if not v_audit.get("ok"):
+                    issues = "; ".join(str(x) for x in (v_audit.get("issues") or [])[:4])
+                    forensic_error = f"Stage 2 verifier forensic audit failed: {issues or 'unverified manifest'}"
 
     ceo_verdict, ceo_override_reason = _enforce_ceo_verdict(
         arbiter,

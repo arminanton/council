@@ -513,9 +513,11 @@ def _run_tmux_watchdog(
             )
 
         session_started = True
-        kill_tree_needed = True
         pane_pid = _tmux_pane_pid(session, socket_name=sock)
         pane_start_time = _proc_start_time(pane_pid)
+        kill_tree_needed = pane_pid > 0 and (
+            pane_start_time is not None or not os.path.isdir("/proc")
+        )
         last_progress = time.monotonic()
         last_pane_hash = ""
         last_log_size = -1
@@ -653,7 +655,9 @@ def _run_tmux_watchdog(
             heartbeats += 1
     finally:
         if kill_tree_needed and pane_pid > 0:
-            _kill_process_tree(pane_pid, expected_start_time=pane_start_time)
+            rc_final_status, _ = _read_private_rc_checked(rc_file)
+            if rc_final_status != "ok":
+                _kill_process_tree(pane_pid, expected_start_time=pane_start_time)
         if session_started:
             _tmux_kill_session(session, socket_name=sock)
         if auto_sock:

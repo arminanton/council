@@ -1385,9 +1385,9 @@ def test_verifier_agent_codex_json_failed_receipt_raw_ndjson_clear_and_bounded_l
             "manifest": [{"request_id": "VR-F1", "status": "CONFIRMED_PASS", "observed_excerpt": "DECOY"}],
         }
         lp.write_text(
-            json.dumps({"event": "init", "conversation_id": "cid-fail-raw"})
+            json.dumps(decoy_manifest)
             + "\n"
-            + json.dumps(decoy_manifest)
+            + json.dumps({"event": "init", "conversation_id": "cid-fail-raw"})
             + "\n",
             encoding="utf-8",
         )
@@ -1417,6 +1417,28 @@ def test_verifier_agent_codex_json_failed_receipt_raw_ndjson_clear_and_bounded_l
     assert "exited with code 2" in res_fail["error"]
     assert res_fail["receipts"] and res_fail["receipts"][0]["criterion_id"] == "verifier_watchdog"
     assert res_fail["receipts"][0]["status"] == "error"
+
+    # 3b. Direct unit tests for client._extract_agy_json_response(..., strict_stream_result=True)
+    from council import client as _client
+
+    assert _client._extract_agy_json_response(
+        json.dumps({"manifest": [{"request_id": "X"}]}), strict_stream_result=True
+    ) == ("", "")
+    assert _client._extract_agy_json_response(
+        json.dumps({"event": "init", "conversation_id": "c-s1"})
+        + "\n"
+        + json.dumps({"event": "step_update", "step_update": {"tool_info": {"response": "FAKE_NESTED"}}}),
+        strict_stream_result=True,
+    ) == ("", "c-s1")
+    assert _client._extract_agy_json_response(
+        'WARN {"response": "FAKE_INLINE"}', strict_stream_result=True
+    ) == ("", "")
+    assert _client._extract_agy_json_response(
+        json.dumps({"event": "init", "conversation_id": "c-s2"})
+        + "\n"
+        + json.dumps({"event": "result", "result": {"conversation_id": "c-s2", "response": '{"ok": true}'}}),
+        strict_stream_result=True,
+    ) == ('{"ok": true}', "c-s2")
 
     # 4. _read_log_bounded preserves leading init line and discards truncated partial first line
     big_log = tmp_path / "big.log"
@@ -1568,7 +1590,7 @@ def test_forensics_provider_bound_allowlist_and_bounded_log_edge_cases(tmp_path:
 def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from council import deliberation, verifier_agent, watchdog
+    from council import deliberation, forensics, verifier_agent, watchdog
 
     monkeypatch.setenv("COUNCIL_VERIFIER_HEARTBEAT_S", "0.05")
     fake_agy = tmp_path / "fake_agy.py"
@@ -1645,18 +1667,42 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
     )
     assert res_missing_cli["strategy"] == "local_readonly"
 
-    # claude is routed explicitly (not coerced to 'agy')
-    res_claude = verifier_agent.run_deep_verifier_tmux(
-        question="Verify pkg/mod.py",
-        attributed=[{"request_ids": ["VR-1"], "personas": ["security_investigator"], "item": "Check pkg/mod.py", "target": "pkg/mod.py"}],
-        provider="claude",
-        model="claude-opus-4.8",
-        workdir=str(tmp_path),
-    )
-    assert res_claude["provider"] == "claude"
-    assert res_claude["strategy"] == "local_readonly"
+    # audit_verifier_manifest fail-closed cases + clean local_readonly allow
+    for bad_vr in (
+        {},
+        {"provider": "agy", "strategy": "deep_tmux", "manifest": []},
+        {"provider": "agy", "verification_incomplete": True, "error": "timed out", "manifest": []},
+        {"provider": "agy", "missing_request_ids": ["VR-9"], "manifest": []},
+        {"provider": "agy", "error": "crash", "manifest": []},
+        {"provider": "agy", "stall_status": "max_wall_exceeded", "manifest": []},
+        {"provider": "agy", "manifest": [{"request_id": "VR-1", "status": "BOGUS_STATUS"}]},
+    ):
+        assert forensics.audit_verifier_manifest(bad_vr, repo_root=tmp_path)["ok"] is False
+    assert forensics.audit_verifier_manifest({"provider": "agy", "strategy": "local_readonly", "manifest": []}, repo_root=tmp_path)["ok"] is True
 
-    # adjudicate_verdicts enforces verifier_result forensics in true_ceo mode
+    # _read_tail_complete_lines exact max_bytes (512-byte) line & two consecutive >max_bytes lines
+    exact_log = tmp_path / "exact_512.log"
+    init_e = json.dumps({"event": "init", "conversation_id": "c-512"})
+    step_prefix = '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_info":{"output":"EXACT_'
+    step_suffix = '"}}}'
+    pad_len = 511 - len(step_prefix) - len(step_suffix)
+    exact_step = step_prefix + ("A" * pad_len) + step_suffix
+    assert len(exact_step.encode("utf-8")) + 1 == 512
+    exact_log.write_text(f"{init_e}\n{exact_step}\n", encoding="utf-8")
+    bounded_exact = forensics._read_log_bounded(exact_log, max_bytes=512, provider="agy")
+    assert ("EXACT_" + ("A" * pad_len)) in bounded_exact
+
+    consec_log = tmp_path / "consec_1024.log"
+    good_step = json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"output": "RECOVERED_PRE_1024"}}})
+    big_1 = json.dumps({"event": "result", "result": {"response": "X" * 1024}})
+    big_2 = json.dumps({"event": "result", "result": {"response": "Y" * 1024}})
+    consec_log.write_text(f"{init_e}\n{good_step}\n{big_1}\n{big_2}\n", encoding="utf-8")
+    bounded_consec = forensics._read_log_bounded(consec_log, max_bytes=512, provider="agy")
+    assert "RECOVERED_PRE_1024" in forensics._extract_log_searchable_text(bounded_consec, provider="agy")
+
+    # MCP server.call_tool("adjudicate_verdicts", ..., verifier_result=...) wiring & true_ceo ver_reqs gate
+    from council import server as _server
+
     repo_d = tmp_path / "delib_repo"
     repo_d.mkdir()
     _init_git(repo_d)
@@ -1672,20 +1718,42 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
         for p in env_d["personas"]
     ]
     audits_d = [{"persona": p, "status": "CLEAN", "reliability": "high", "session_ok": True, "flaws": []} for p in env_d["personas"]]
-    adj_d = deliberation.adjudicate_verdicts(
+    adj_mcp = _server.call_tool(
+        "adjudicate_verdicts",
+        {
+            "repo_path": str(repo_d),
+            "git_state_hash": env_d["git_state_hash"],
+            "stage0_report": env_d["stage0_report"],
+            "critic_verdicts": critics_d,
+            "arbiter_verdict": {"verdict": "allow", "confidence": 0.9, "finding_dispositions": []},
+            "critic_session_audits": audits_d,
+            "panel": "ceo_gate",
+            "arbiter_profile": "true_ceo",
+            "record_ledger": False,
+            "verifier_result": {"provider": "agy", "log_path": str(fake_vlog), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "FAKE"}]},
+        },
+    )
+    assert adj_mcp["verdict"] == "deny"
+    assert "verifier forensic audit failed" in (adj_mcp["meta"].get("forensic_error") or "")
+
+    critics_with_req = [
+        {**c, **({"verification_requests": [{"id": "VR-1", "instruction": "Check a.py"}]} if idx == 0 else {})}
+        for idx, c in enumerate(critics_d)
+    ]
+    adj_missing_vr = deliberation.adjudicate_verdicts(
         repo_path=str(repo_d),
         git_state_hash=env_d["git_state_hash"],
         stage0_report=env_d["stage0_report"],
-        critic_verdicts=critics_d,
+        critic_verdicts=critics_with_req,
         arbiter_verdict={"verdict": "allow", "confidence": 0.9, "finding_dispositions": []},
         critic_session_audits=audits_d,
         panel="ceo_gate",
         arbiter_profile="true_ceo",
         record_ledger=False,
-        verifier_result={"provider": "agy", "log_path": str(fake_vlog), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "FAKE"}]},
+        verifier_result=None,
     )
-    assert adj_d["verdict"] == "deny"
-    assert "verifier forensic audit failed" in (adj_d["meta"].get("forensic_error") or "")
+    assert adj_missing_vr["verdict"] == "deny"
+    assert "Missing mandatory Stage 2 verifier_result" in (adj_missing_vr["meta"].get("forensic_error") or "")
 
 
 def test_watchdog_remain_on_exit_teardown_no_pid_kill_and_symlink_rejection(
@@ -1716,6 +1784,39 @@ def test_watchdog_remain_on_exit_teardown_no_pid_kill_and_symlink_rejection(
     monkeypatch.setattr(watchdog.os, "kill", lambda pid, sig: killed_pids.append(pid))
     watchdog._kill_process_tree(os.getpid(), expected_start_time=-1)
     assert killed_pids == []
+    monkeypatch.undo()
+
+    # 2. End-to-end _run_tmux_watchdog invalid rc_file immediate abort
+    monkeypatch.setattr(
+        watchdog,
+        "_read_private_rc_checked",
+        lambda _p: ("invalid", None),
+    )
+    monkeypatch.setenv("COUNCIL_TMUX_SOCKET", "unused-in-test")
+    if shutil.which("tmux"):
+        import tempfile
+        import uuid
+
+        inv_tmp = Path(tempfile.mkdtemp(prefix="tm-"))
+        inv_sock = f"iv-{uuid.uuid4().hex[:6]}"
+        monkeypatch.setenv("TMUX_TMPDIR", str(inv_tmp))
+        monkeypatch.setenv("COUNCIL_TMUX_SOCKET", inv_sock)
+        try:
+            res_inv = watchdog.run_with_watchdog(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                workdir=tmp_path,
+                log_path=tmp_path / "invalid_rc.log",
+                heartbeat_s=0.05,
+                stall_s=5.0,
+                max_wall_s=10.0,
+                env={},
+                runner="tmux",
+            )
+            assert res_inv.status == "failed"
+            assert "rc_file integrity check failed" in res_inv.stall_reason
+        finally:
+            subprocess.run(["tmux", "-f", "/dev/null", "-L", inv_sock, "kill-server"], check=False, capture_output=True)
+            shutil.rmtree(inv_tmp, ignore_errors=True)
     monkeypatch.undo()
 
     if not shutil.which("tmux"):
