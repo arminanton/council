@@ -688,6 +688,7 @@ def _scrubbed_env(
         env["TMPDIR"] = ep_tmp
         env["TEMP"] = ep_tmp
         env["TMP"] = ep_tmp
+        env["TMUX_TMPDIR"] = ep_tmp
         env["XDG_CONFIG_HOME"] = str(ep / "home" / ".config")
         env["XDG_CACHE_HOME"] = str(ep / "home" / ".cache")
         env["XDG_DATA_HOME"] = str(ep / "home" / ".local" / "share")
@@ -873,7 +874,7 @@ def _build_landlock_preexec(
                 rw_entries.append((str(r), True))
         except OSError as exc:
             logger.debug("Landlock rw_dir skipped (%s): %s", rw_dir, exc)
-    for dev_node in ("/dev/null", "/dev/zero", "/dev/urandom", "/dev/random", "/dev/tty"):
+    for dev_node in ("/dev/null", "/dev/zero", "/dev/urandom", "/dev/random", "/dev/tty", "/dev/ptmx"):
         if os.path.exists(dev_node):
             rw_entries.append((dev_node, False))
 

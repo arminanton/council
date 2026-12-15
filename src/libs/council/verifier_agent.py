@@ -951,8 +951,13 @@ def run_verification(
         base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.council/workspace")
         audit_dir = Path(base) / "audit"
     try:
-        audit_dir.mkdir(parents=True, exist_ok=True)
-        (audit_dir / "_running").mkdir(parents=True, exist_ok=True)
+        audit_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.stat(audit_dir).st_uid == os.geteuid():
+            os.chmod(audit_dir, 0o700)
+        running_dir = audit_dir / "_running"
+        running_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.stat(running_dir).st_uid == os.geteuid():
+            os.chmod(running_dir, 0o700)
     except OSError as exc:
         logger.debug("verifier_agent: audit I/O error: %s", exc)
 
@@ -986,6 +991,19 @@ def run_verification(
             "stderr_tail": result["error"],
         }]
         return result
+
+    if provider.strip().lower() in {"agy", "antigravity"}:
+        from .client import (
+            _delete_ephemeral_agy_conversation,
+            _extract_agy_json_response,
+            _is_truthy_env,
+        )
+
+        extracted_text, ephem_cid = _extract_agy_json_response(text)
+        if ephem_cid and not _is_truthy_env("COUNCIL_KEEP_AGY_SESSIONS"):
+            _delete_ephemeral_agy_conversation(ephem_cid, command[0])
+        if extracted_text:
+            text = extracted_text
 
     if rc == 124:
         result["error"] = f"verifier timed out after {timeout:.0f}s"
@@ -1166,7 +1184,12 @@ def run_deep_verifier_tmux(
     result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run ONE deep tool-using Verifier in an isolated tmux session with heartbeat watchdog."""
-    from .client import _delete_ephemeral_agy_conversation, _extract_agy_json_response, _is_truthy_env, _scrubbed_cli_env
+    from .client import (
+        _delete_ephemeral_agy_conversation,
+        _extract_agy_json_response,
+        _is_truthy_env,
+        _scrubbed_cli_env,
+    )
     from .watchdog import run_with_watchdog
 
     out = result if result is not None else {
@@ -1193,7 +1216,7 @@ def run_deep_verifier_tmux(
         f"Objective:\n{question[:1500]}\n\n"
         f"Verification Requests:\n" + "\n".join(req_lines) + "\n\n"
         f"Context:\n{context[:4000]}\n\n"
-        "Respond with ONLY one JSON object:\n"
+        "Respond with ONLY one JSON object (copy each observed_excerpt verbatim as a contiguous substring from actual tool/command output; never elide with '...' or join separate outputs):\n"
         '{"manifest":[{"request_id":"...","status":"CONFIRMED_PASS|CONFIRMED_DEFECT|UNVERIFIABLE_WITH_REASON",'
         '"evidence_command":"...","artifact_paths":[],"observed_excerpt":"..."}],'
         '"independent_findings":[{"label":"...","status":"pass|fail","detail":"...","command":"..."}]}'
@@ -1206,7 +1229,12 @@ def run_deep_verifier_tmux(
     if audit_dir is None:
         base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.council/workspace")
         audit_dir = Path(base) / "audit"
-    audit_dir.mkdir(parents=True, exist_ok=True)
+    audit_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        if os.stat(audit_dir).st_uid == os.geteuid():
+            os.chmod(audit_dir, 0o700)
+    except OSError as exc:
+        logger.debug("verifier_agent: chmod audit_dir skipped: %s", exc)
     log_path = audit_dir / f"verifier-{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}.log"
 
     def _env_float(name: str, default: float) -> float:
@@ -1233,7 +1261,16 @@ def run_deep_verifier_tmux(
         "heartbeats": wres.heartbeats,
         "stall_reason": wres.stall_reason,
     }
-    raw_text = wres.stdout
+    raw_text = ""
+    if wres.log_path:
+        try:
+            lp = Path(wres.log_path)
+            if lp.is_file():
+                raw_text = lp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            raw_text = ""
+    if not raw_text:
+        raw_text = wres.stdout
     if eff_provider in {"agy", "antigravity"}:
         extracted_text, ephem_cid = _extract_agy_json_response(raw_text)
         if ephem_cid and not _is_truthy_env("COUNCIL_KEEP_AGY_SESSIONS"):

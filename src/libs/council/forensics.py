@@ -32,7 +32,46 @@ def _normalize_ws(text: str) -> str:
 
 
 def _normalize_code_ws(text: str) -> str:
-    return re.sub(r"\s*([(\[{)\]},])\s*", r"\1", _normalize_ws(text))
+    """Collapse delimiter whitespace and trailing commas outside quoted strings."""
+    norm = _normalize_ws(text)
+    if not norm:
+        return ""
+    parts: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    escaped = False
+
+    def _flush_unquoted() -> None:
+        if not buf:
+            return
+        seg = "".join(buf)
+        buf.clear()
+        seg = re.sub(r"\s*([(\[{)\]},])\s*", r"\1", seg)
+        seg = re.sub(r",([)\]}])", r"\1", seg)
+        parts.append(seg)
+
+    for ch in norm:
+        if quote is not None:
+            buf.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                parts.append("".join(buf))
+                buf.clear()
+                quote = None
+        elif ch in ("'", '"'):
+            _flush_unquoted()
+            quote = ch
+            buf.append(ch)
+        else:
+            buf.append(ch)
+    if quote is not None:
+        parts.append("".join(buf))
+    else:
+        _flush_unquoted()
+    return "".join(parts)
 
 
 def _read_file_lines(path: Path) -> list[str] | None:
@@ -123,31 +162,40 @@ def _extract_stage0_counts(stage0_report: dict[str, Any]) -> tuple[set[int], set
     return passed_nums, skipped_nums
 
 
-def _collect_json_strings(obj: Any, out: list[str], depth: int = 0) -> None:
-    if depth > 4:
+def _collect_json_strings(
+    obj: Any,
+    out: list[str],
+    *,
+    depth: int = 0,
+    parse_depth: int = 0,
+) -> None:
+    if depth > 12:
         return
     if isinstance(obj, str):
         out.append(obj)
         s = obj.strip()
-        if depth < 2 and s.startswith("{") and s.endswith("}"):
+        if (
+            parse_depth < 3
+            and ((s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")))
+        ):
             try:
                 nested = json.loads(s)
             except (ValueError, TypeError):
                 nested = None
             if nested is not None:
-                _collect_json_strings(nested, out, depth + 1)
+                _collect_json_strings(nested, out, depth=depth + 1, parse_depth=parse_depth + 1)
     elif isinstance(obj, dict):
         for v in obj.values():
-            _collect_json_strings(v, out, depth + 1)
+            _collect_json_strings(v, out, depth=depth + 1, parse_depth=parse_depth)
     elif isinstance(obj, list):
         for item in obj:
-            _collect_json_strings(item, out, depth + 1)
+            _collect_json_strings(item, out, depth=depth + 1, parse_depth=parse_depth)
 
 
 def _extract_log_searchable_text(log_text: str) -> str:
     if not log_text:
         return ""
-    parts = [log_text]
+    parsed_objs: list[dict[str, Any]] = []
     for line in log_text.splitlines():
         s = line.strip()
         if not s.startswith("{"):
@@ -156,7 +204,31 @@ def _extract_log_searchable_text(log_text: str) -> str:
             obj = json.loads(s)
         except (ValueError, TypeError):
             continue
-        _collect_json_strings(obj, parts)
+        if isinstance(obj, dict):
+            parsed_objs.append(obj)
+
+    stream_events = {"init", "step_update", "result", "error", "tool_output", "tool_result"}
+    is_stream_json = any(str(o.get("event") or "") in stream_events for o in parsed_objs)
+    if is_stream_json:
+        # Exclude the verifier's own final result/init/error/agent_response/prompt events
+        # so observed_excerpt must be corroborated by tool execution/output events.
+        tool_parts: list[str] = []
+        for o in parsed_objs:
+            ev = str(o.get("event") or "")
+            if ev in {"init", "result", "error"}:
+                continue
+            if ev == "step_update":
+                su = o.get("step_update")
+                if isinstance(su, dict) and str(su.get("step_type") or "") == "tool":
+                    _collect_json_strings(su, tool_parts)
+                continue
+            if ev in {"tool_output", "tool_result"}:
+                _collect_json_strings(o, tool_parts)
+        return "\n".join(tool_parts)
+
+    parts = [log_text]
+    for o in parsed_objs:
+        _collect_json_strings(o, parts)
     return "\n".join(parts)
 
 
@@ -200,7 +272,11 @@ def audit_verifier_manifest(
                 issues.append(f"Verifier {rid}: missing artifact_path {ap_str}")
         if st in ("CONFIRMED_PASS", "CONFIRMED_DEFECT"):
             excerpt = str(item.get("observed_excerpt") or "").strip()
-            if searchable_log and excerpt and _normalize_ws(excerpt[:80]) not in searchable_log:
+            if not excerpt:
+                issues.append(f"Verifier {rid}: missing observed_excerpt")
+            elif not searchable_log:
+                issues.append(f"Verifier {rid}: verifier log missing or contains no tool-output evidence")
+            elif _normalize_ws(excerpt[:80]) not in searchable_log:
                 issues.append(f"Verifier {rid}: observed_excerpt not found in verifier log")
             else:
                 verified += 1

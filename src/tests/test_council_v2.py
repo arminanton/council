@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import sqlite3
 import subprocess
@@ -599,7 +598,13 @@ def test_scrubbed_cli_env_agy_preserves_ssh_headless_markers_only(
 def test_verifier_stream_json_watchdog_env_i_and_forensics_multiline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from council import forensics, verifier_agent, watchdog
+    import uuid
+
+    from council import forensics, verification, verifier_agent, watchdog
+
+    assert verification._scrubbed_env(tmp_path, ephemeral_root=tmp_path)["TMUX_TMPDIR"] == str(
+        tmp_path / "tmp"
+    )
 
     # 1. Verifier agent command uses stream-json for agy
     cmd = verifier_agent._agent_command("agy", "gemini-4-neon-high", "check")
@@ -607,48 +612,71 @@ def test_verifier_stream_json_watchdog_env_i_and_forensics_multiline(
     fmt_idx = cmd.index("--output-format")
     assert cmd[fmt_idx + 1] == "stream-json"
 
-    # 2. tmux watchdog isolates env via `env -i` even if parent/tmux server env has secrets
+    # 2. tmux watchdog isolates env cleanly on an isolated tmux socket (-L) without leaking secrets in argv
     if shutil.which("tmux"):
+        import tempfile
+
+        sock = f"council-test-{uuid.uuid4().hex[:8]}"
+        tmux_tmp = Path(tempfile.mkdtemp(prefix="tm-"))
+        monkeypatch.setenv("TMUX_TMPDIR", str(tmux_tmp))
+        monkeypatch.setenv("COUNCIL_TMUX_SOCKET", sock)
         monkeypatch.setenv("COUNCIL_TEST_LEAKED_SECRET", "leak")
-        subprocess.run(
-            ["tmux", "set-environment", "-g", "COUNCIL_TEST_LEAKED_SECRET", "leak"],
-            check=False,
-            capture_output=True,
-        )
         try:
+            keeper = subprocess.run(
+                ["tmux", "-L", sock, "new-session", "-d", "-s", "keeper", "sleep 30"],
+                check=False,
+                capture_output=True,
+            )
+            assert keeper.returncode == 0
+            assert not (keeper.stderr or b"").strip()
+            set_env = subprocess.run(
+                ["tmux", "-L", sock, "set-environment", "-g", "COUNCIL_TEST_LEAKED_SECRET", "leak"],
+                check=False,
+                capture_output=True,
+            )
+            assert set_env.returncode == 0
             tmux_log = tmp_path / "tmux_env_iso.log"
             out_json = tmp_path / "tmux_env_out.json"
+            probe_script = (
+                "import json, os, pathlib; "
+                "cmdline = pathlib.Path('/proc/self/cmdline').read_bytes().decode('utf-8', 'replace'); "
+                f"open({str(out_json)!r}, 'w').write(json.dumps({{'env': dict(os.environ), 'cmdline': cmdline}}))"
+            )
             res = watchdog.run_with_watchdog(
-                [
-                    sys.executable,
-                    "-c",
-                    f"import json, os; open({str(out_json)!r}, 'w').write(json.dumps(dict(os.environ)))",
-                ],
+                [sys.executable, "-c", probe_script],
                 workdir=tmp_path,
                 log_path=tmux_log,
                 heartbeat_s=0.05,
                 stall_s=2.0,
                 max_wall_s=10.0,
-                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CUSTOM_ALLOWED": "ok"},
+                # Deliberately omit PATH to verify fallback; pass secret to verify no argv leak
+                env={"CUSTOM_ALLOWED": "ok", "OPENAI_API_KEY": "sk-secret-test-999"},
                 runner="tmux",
             )
+            assert res.runner == "tmux"
             assert res.status == "completed"
-            tmux_child_env = json.loads(out_json.read_text(encoding="utf-8"))
+            probe_data = json.loads(out_json.read_text(encoding="utf-8"))
+            tmux_child_env = probe_data["env"]
             assert tmux_child_env.get("CUSTOM_ALLOWED") == "ok"
+            assert tmux_child_env.get("OPENAI_API_KEY") == "sk-secret-test-999"
+            assert tmux_child_env.get("PATH")
             assert "COUNCIL_TEST_LEAKED_SECRET" not in tmux_child_env
+            assert "sk-secret-test-999" not in probe_data["cmdline"]
+            assert (Path(res.log_path).stat().st_mode & 0o777) == 0o600
+            for leftover in tmp_path.glob(f"{tmux_log.name}.*"):
+                assert not leftover.name.endswith((".env.json", ".run.py"))
+            assert not tmux_log.with_suffix(".rc").exists()
+            assert not tmux_log.with_suffix(".stdout").exists()
             assert not tmux_log.with_suffix(".run.sh").exists()
         finally:
-            subprocess.run(
-                ["tmux", "set-environment", "-gu", "COUNCIL_TEST_LEAKED_SECRET"],
-                check=False,
-                capture_output=True,
-            )
+            subprocess.run(["tmux", "-L", sock, "kill-server"], check=False, capture_output=True)
+            shutil.rmtree(tmux_tmp, ignore_errors=True)
 
-    # 3. forensics._check_quote_against_file tolerates multiline call collapsed to one line as minor_slip
+    # 3. forensics._check_quote_against_file tolerates multiline + trailing comma, rejects string-literal mutation
     repo = tmp_path / "forensics_multiline"
     repo.mkdir()
     (repo / "sample.py").write_text(
-        "import subprocess\n\nsubprocess.run(\n    [\"tmux\", \"new-session\"]\n)\n",
+        "import subprocess\n\nsubprocess.run(\n    [\n        \"tmux\",\n        \"new-session\",\n    ],\n)\nx = \"a(b)\"\n",
         encoding="utf-8",
     )
     status_slip, _detail_slip = forensics._check_quote_against_file(
@@ -656,18 +684,40 @@ def test_verifier_stream_json_watchdog_env_i_and_forensics_multiline(
     )
     assert status_slip == "minor_slip"
 
+    status_str_mut, _ = forensics._check_quote_against_file(
+        repo, "sample.py", 9, 'x = "a ( b )"'
+    )
+    assert status_str_mut == "fabricated"
+
     status_fab, _detail_fab = forensics._check_quote_against_file(
         repo, "sample.py", 3, 'subprocess.run(["totally", "invented"])'
     )
     assert status_fab == "fabricated"
 
-    # 4. audit_verifier_manifest matches JSON/NDJSON-escaped excerpts from stream-json logs
+    # 4. audit_verifier_manifest matches real depth-2 agy NDJSON tool output and blocks self-attestation
     ndjson_log = tmp_path / "verifier_stream.log"
-    inner_resp = json.dumps({"observed": 'line1 "quoted"\nline2 checked'})
+    inner_resp = json.dumps({
+        "manifest": [
+            {
+                "request_id": "VR-1",
+                "status": "CONFIRMED_PASS",
+                "observed_excerpt": 'line1 "quoted"\nline2 checked',
+            }
+        ]
+    })
     ndjson_log.write_text(
         json.dumps({"event": "init", "conversation_id": "cid-v"})
         + "\n"
-        + json.dumps({"event": "result", "response": inner_resp})
+        + json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": {"output": 'line1 "quoted"\nline2 checked'},
+            },
+        })
+        + "\n"
+        + json.dumps({"event": "result", "result": {"conversation_id": "cid-v", "response": inner_resp}})
         + "\n",
         encoding="utf-8",
     )
@@ -687,6 +737,52 @@ def test_verifier_stream_json_watchdog_env_i_and_forensics_multiline(
     assert ok_audit["ok"] is True
     assert ok_audit["verified_entries"] == 1
 
+    # Result-only zero-tool NDJSON cannot self-attest
+    self_only_log = tmp_path / "verifier_self_only.log"
+    self_only_log.write_text(
+        json.dumps({"event": "init", "conversation_id": "cid-self"})
+        + "\n"
+        + json.dumps({"event": "result", "result": {"conversation_id": "cid-self", "response": inner_resp}})
+        + "\n",
+        encoding="utf-8",
+    )
+    self_audit = forensics.audit_verifier_manifest(
+        {
+            "log_path": str(self_only_log),
+            "manifest": [
+                {
+                    "request_id": "VR-1",
+                    "status": "CONFIRMED_PASS",
+                    "observed_excerpt": 'line1 "quoted"\nline2 checked',
+                }
+            ],
+        },
+        repo_root=repo,
+    )
+    assert self_audit["ok"] is False
+    assert self_audit["verified_entries"] == 0
+
+    # Blank excerpt and missing log fail closed
+    blank_audit = forensics.audit_verifier_manifest(
+        {
+            "log_path": str(ndjson_log),
+            "manifest": [{"request_id": "VR-B", "status": "CONFIRMED_PASS", "observed_excerpt": ""}],
+        },
+        repo_root=repo,
+    )
+    assert blank_audit["ok"] is False
+    assert blank_audit["verified_entries"] == 0
+
+    missing_log_audit = forensics.audit_verifier_manifest(
+        {
+            "log_path": str(tmp_path / "missing.log"),
+            "manifest": [{"request_id": "VR-M", "status": "CONFIRMED_PASS", "observed_excerpt": "ok"}],
+        },
+        repo_root=repo,
+    )
+    assert missing_log_audit["ok"] is False
+    assert missing_log_audit["verified_entries"] == 0
+
     bad_audit = forensics.audit_verifier_manifest(
         {
             "log_path": str(ndjson_log),
@@ -702,3 +798,97 @@ def test_verifier_stream_json_watchdog_env_i_and_forensics_multiline(
     )
     assert bad_audit["ok"] is False
     assert any("VR-2" in issue for issue in bad_audit["issues"])
+
+
+def test_verifier_agent_run_verification_agy_and_deep_tmux_large_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from council import forensics, verifier_agent
+
+    deleted_log = tmp_path / "deleted_cids.log"
+    fake_agy = tmp_path / "fake_agy.py"
+    huge_tool_out = "TOOL_OUTPUT_ANCHOR_42 " + ("Z" * 225_000)
+    agent_findings_json = json.dumps([
+        {"label": "VR-A", "status": "pass", "detail": "verified", "command": "pytest"}
+    ])
+    deep_manifest_json = json.dumps({
+        "manifest": [
+            {
+                "request_id": "VR-1",
+                "status": "CONFIRMED_PASS",
+                "evidence_command": "pytest",
+                "artifact_paths": ["mod.py"],
+                "observed_excerpt": "TOOL_OUTPUT_ANCHOR_42",
+            }
+        ],
+        "independent_findings": [],
+    })
+    fake_agy.write_text(
+        "\n".join([
+            f"#!{sys.executable}",
+            "import json, sys",
+            f"del_log = {str(deleted_log)!r}",
+            "args = sys.argv[1:]",
+            "if args[:2] in (['conversations', 'clean'], ['conversations', 'delete']) or (args and args[0] == 'clean'):",
+            "    with open(del_log, 'a', encoding='utf-8') as fh:",
+            "        fh.write(args[-1] + '\\n')",
+            "    sys.exit(0)",
+            "prompt = args[args.index('-p') + 1] if '-p' in args else ''",
+            "if 'Stage 2 DEEP VERIFIER' in prompt:",
+            "    cid = 'cid-deep-big'",
+            "    print(json.dumps({'event': 'init', 'conversation_id': cid}))",
+            f"    print(json.dumps({{'event': 'step_update', 'step_update': {{'step_type': 'tool', 'tool_name': 'run_command', 'tool_info': {{'output': {huge_tool_out!r}}}}}}}))",
+            f"    print(json.dumps({{'event': 'result', 'result': {{'conversation_id': cid, 'response': {deep_manifest_json!r}}}}}))",
+            "else:",
+            "    cid = 'cid-agent-1'",
+            "    print(json.dumps({'event': 'init', 'conversation_id': cid}))",
+            "    print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_name': 'run_command', 'tool_info': {'output': 'pytest ok'}}}))",
+            f"    print(json.dumps({{'event': 'result', 'result': {{'conversation_id': cid, 'response': {agent_findings_json!r}}}}}))",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+    (tmp_path / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setenv("AGY_CLI", str(fake_agy))
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(tmp_path / "ws"))
+    monkeypatch.delenv("COUNCIL_KEEP_AGY_SESSIONS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+
+    # 1. run_verification(strategy='agent', provider='agy') unwraps depth-2 NDJSON & deletes session
+    monkeypatch.setenv("COUNCIL_VERIFIER_STRATEGY", "agent")
+    delibs = [
+        {
+            "persona": "security_investigator",
+            "verification_requests": [{"id": "VR-A", "instruction": "Check mod.py", "target": "mod.py"}],
+        }
+    ]
+    res_agent = verifier_agent.run_verification(
+        "Verify mod.py",
+        delibs,
+        provider="agy",
+        model="gemini-4-neon-high",
+        workdir=str(tmp_path),
+    )
+    assert res_agent["ran"] is True
+    assert res_agent["findings"] and res_agent["findings"][0]["label"] == "VR-A"
+    assert "cid-agent-1" in deleted_log.read_text(encoding="utf-8").splitlines()
+
+    # 2. run_deep_verifier_tmux reads full >220 KB log_path (not truncated 200 KB stdout tail)
+    monkeypatch.setenv("COUNCIL_VERIFIER_RUNNER", "subprocess")
+    res_deep = verifier_agent.run_deep_verifier_tmux(
+        question="Verify mod.py",
+        attributed=[{"request_ids": ["VR-1"], "personas": ["security_investigator"], "item": "Verify mod.py", "target": "mod.py"}],
+        provider="agy",
+        model="gemini-4-neon-high",
+        workdir=str(tmp_path),
+    )
+    assert res_deep["ran"] is True
+    assert res_deep["missing_request_ids"] == []
+    assert "cid-deep-big" in deleted_log.read_text(encoding="utf-8").splitlines()
+    audit = forensics.audit_verifier_manifest(
+        {"log_path": res_deep["log_path"], "manifest": res_deep["manifest"]},
+        repo_root=tmp_path,
+    )
+    assert audit["ok"] is True
+    assert audit["verified_entries"] == 1
