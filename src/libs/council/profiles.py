@@ -516,6 +516,122 @@ def install_into_copilot(copilot_home: Path, *, apply: bool = False) -> dict[str
     }
 
 
+def install_into_agy(
+    gemini_home: Path,
+    *,
+    apply: bool = False,
+    copy_plugin: bool = False,
+    council_src: Path | None = None,
+    council_workspace: Path | None = None,
+    budget_profile: str = "production",
+) -> dict[str, Any]:
+    """Install the single-source ``the-council`` plugin and MCP config into ``~/.gemini``.
+
+    Creates a symlink ``<gemini_home>/config/plugins/the-council`` pointing to
+    ``<council_src>/integrations/agy/plugin`` (or copies when ``copy_plugin=True``),
+    updates the ``"council"`` entry in ``<gemini_home>/config/mcp_config.json``, and
+    runs ``agy-bin plugin validate`` when available.
+    """
+    import json as _json
+    import shutil as _shutil
+    import subprocess as _subprocess
+    import sys as _sys
+
+    ghome = Path(gemini_home).expanduser().resolve()
+    src_root = (council_src or Path(__file__).resolve().parents[2]).resolve()
+    ws_root = (council_workspace or (src_root.parent / "workspace")).resolve()
+    plugin_src = src_root / "integrations" / "agy" / "plugin"
+    plugins_dir = ghome / "config" / "plugins"
+    plugin_dest = plugins_dir / "the-council"
+    mcp_cfg_path = ghome / "config" / "mcp_config.json"
+
+    if not plugin_src.is_dir():
+        raise FileNotFoundError(f"Canonical agy plugin directory missing: {plugin_src}")
+
+    action = "copy" if copy_plugin else "symlink"
+    validated: bool | None = None
+    validation_output = ""
+
+    if apply:
+        plugins_dir.mkdir(parents=True, exist_ok=True)
+        if plugin_dest.is_symlink():
+            if plugin_dest.resolve() != plugin_src or copy_plugin:
+                plugin_dest.unlink()
+        elif plugin_dest.exists():
+            backup = plugins_dir / f".the-council.backup.{os.getpid()}"
+            if backup.exists():
+                _shutil.rmtree(backup, ignore_errors=True)
+            _shutil.move(str(plugin_dest), str(backup))
+            _shutil.rmtree(backup, ignore_errors=True)
+
+        if not plugin_dest.exists():
+            if copy_plugin:
+                _shutil.copytree(plugin_src, plugin_dest)
+            else:
+                os.symlink(str(plugin_src), str(plugin_dest))
+
+        mcp_data: dict[str, Any] = {}
+        if mcp_cfg_path.is_file():
+            try:
+                loaded = _json.loads(mcp_cfg_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    mcp_data = loaded
+            except (ValueError, OSError):
+                mcp_data = {}
+        servers = mcp_data.setdefault("mcpServers", {})
+        if isinstance(servers, dict):
+            agy_cli = os.environ.get("AGY_CLI", "").strip() or _shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
+            servers["council"] = {
+                "command": str(Path(_sys.executable).resolve()),
+                "args": ["-m", "council.server"],
+                "env": {
+                    "PYTHONPATH": str(src_root / "libs"),
+                    "COUNCIL_SRC": str(src_root),
+                    "COUNCIL_WORKSPACE": str(ws_root),
+                    "COUNCIL_PROVIDER": "agy",
+                    "AGY_CLI": agy_cli,
+                    "COUNCIL_BUDGET_PROFILE": (budget_profile or "production").strip().lower() or "production",
+                    "COUNCIL_REASONING_EFFORT": "high",
+                    "COUNCIL_VERIFIER": "1",
+                    "COUNCIL_VERIFIER_RUNNER": "tmux",
+                    "COUNCIL_GATE_MODE": "deep",
+                    "COUNCIL_GATE_PANEL": "ceo_gate",
+                    "COUNCIL_LEGACY_TOOL_NAMES": "0",
+                },
+            }
+        mcp_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_mcp = mcp_cfg_path.with_suffix(".json.tmp")
+        tmp_mcp.write_text(_json.dumps(mcp_data, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_mcp, mcp_cfg_path)
+
+        agy_bin = _shutil.which("agy-bin")
+        if agy_bin:
+            try:
+                proc = _subprocess.run(
+                    [agy_bin, "plugin", "validate", str(plugin_dest)],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    check=False,
+                )
+                validated = proc.returncode == 0
+                validation_output = (proc.stdout or proc.stderr or "").strip()
+            except Exception as exc:
+                validated = False
+                validation_output = str(exc)
+
+    return {
+        "gemini_home": str(ghome),
+        "plugin_source": str(plugin_src),
+        "plugin_dest": str(plugin_dest),
+        "mcp_config": str(mcp_cfg_path),
+        "mode": action,
+        "applied": apply,
+        "validated": validated,
+        "validation_output": validation_output,
+    }
+
+
 
 # Back-compat alias: cli.py historically called sync_into_hermes(...).
 def sync_into_hermes(

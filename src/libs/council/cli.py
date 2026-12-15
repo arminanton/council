@@ -113,10 +113,13 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--model", help="Pin model (writes real config.yaml instead of symlink)")
     pr.add_argument("--json", action="store_true")
 
-    ins = sub.add_parser("install", help="Install council-* agent defs + profiles into a host (Hermes or Copilot CLI)")
-    ins.add_argument("--target", choices=["hermes", "copilot", "both"], help="Install target host (omit for an interactive prompt)")
+    ins = sub.add_parser("install", help="Install council into a host (Hermes, Copilot CLI, or agy)")
+    ins.add_argument("--target", choices=["hermes", "copilot", "agy", "both", "all"], help="Install target host (omit for an interactive prompt)")
     ins.add_argument("--into", help="HERMES_HOME (default $HERMES_HOME or ~/.hermes)")
     ins.add_argument("--copilot-home", help="Copilot home (default $COPILOT_HOME or ~/.copilot)")
+    ins.add_argument("--gemini-home", help="Gemini/agy home (default ~/.gemini)")
+    ins.add_argument("--copy", dest="copy_plugin", action="store_true", help="Copy agy plugin instead of symlinking")
+    ins.add_argument("--budget-profile", default="production", choices=["production", "quota_saver"], help="Default Council v2.0 budget profile (agy target)")
     ins.add_argument("--dry-run", action="store_true", help="Show the plan without writing")
     ins.add_argument("--provider", help="Pin model provider for all council profiles (hermes target)")
     ins.add_argument("--model", help="Pin model for all council profiles (hermes target)")
@@ -188,25 +191,34 @@ def main(argv: list[str] | None = None) -> int:
         target = args.target
         if not target:
             if _sys.stdin.isatty():
-                print("Install the Council personas into which host?")
+                print("Install The Council into which host?")
                 print("  1) hermes   (~/.hermes: agent defs + spawnable profiles)")
                 print("  2) copilot  (~/.copilot: agent defs)")
-                print("  3) both")
-                choice = input("Choose [1/2/3] (default 1): ").strip() or "1"
-                target = {"1": "hermes", "2": "copilot", "3": "both"}.get(choice, "hermes")
+                print("  3) agy      (~/.gemini: symlinked the-council plugin + mcp_config.json)")
+                print("  4) all")
+                choice = input("Choose [1/2/3/4] (default 1): ").strip() or "1"
+                target = {"1": "hermes", "2": "copilot", "3": "agy", "4": "all"}.get(choice, "hermes")
             else:
                 target = "hermes"
 
         apply = not args.dry_run
         results: dict[str, Any] = {}
-        if target in ("hermes", "both"):
+        if target in ("hermes", "both", "all"):
             home = args.into or _os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
             results["hermes"] = _profiles.install_into_hermes(
                 Path(home), apply=apply, provider=args.provider, model=args.model
             )
-        if target in ("copilot", "both"):
+        if target in ("copilot", "both", "all"):
             chome = args.copilot_home or _os.environ.get("COPILOT_HOME") or str(Path.home() / ".copilot")
             results["copilot"] = _profiles.install_into_copilot(Path(chome), apply=apply)
+        if target in ("agy", "all"):
+            ghome = args.gemini_home or str(Path.home() / ".gemini")
+            results["agy"] = _profiles.install_into_agy(
+                Path(ghome),
+                apply=apply,
+                copy_plugin=bool(args.copy_plugin),
+                budget_profile=args.budget_profile,
+            )
 
         if args.json:
             print(json.dumps(results, ensure_ascii=False, indent=2))
@@ -223,6 +235,12 @@ def main(argv: list[str] | None = None) -> int:
                 d = results["copilot"]
                 print(f"{verb} {d['count']} council-* agent defs into {d['copilot_home']}")
                 print(f"  agents:   {d['agents_dir']}")
+            if "agy" in results:
+                d = results["agy"]
+                print(f"{verb} agy plugin ({d['mode']}) at {d['plugin_dest']} -> {d['plugin_source']}")
+                print(f"  mcp_config: {d['mcp_config']}")
+                if d["validated"] is not None:
+                    print(f"  plugin validate: {'PASS' if d['validated'] else 'FAIL'}")
             if args.dry_run:
                 print("  (dry run - re-run without --dry-run to apply)")
         return 0

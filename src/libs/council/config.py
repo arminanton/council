@@ -50,6 +50,15 @@ PER_INVOCATION_OVERRIDE_ENV: tuple[str, ...] = (
     "COUNCIL_VERIFIER_TOOLS",
     "COUNCIL_VERIFIER_EFFORT",
     "COUNCIL_VERIFIER_CONTEXT",
+    "COUNCIL_VERIFIER_MODEL",
+    "COUNCIL_VERIFIER_RUNNER",
+    "COUNCIL_VERIFIER_HEARTBEAT_S",
+    "COUNCIL_VERIFIER_STALL_S",
+    "COUNCIL_VERIFIER_MAX_WALL_S",
+    "COUNCIL_BUDGET_PROFILE",
+    "COUNCIL_STAGE0_STATIC_CHECKS",
+    "COUNCIL_LEDGER_LAYOUT",
+    "COUNCIL_AUTO_REEXEC_STALE",
     "COUNCIL_EVIDENCE_TIMEOUT",
     "COUNCIL_EVIDENCE_MAX_URLS",
     "COUNCIL_EVIDENCE_MAX_BYTES",
@@ -118,3 +127,31 @@ def builder_model_name(config: dict[str, Any] | None = None, default_model: str 
         or str(cfg.get("builder_model", ""))
         or default_model
     ).strip()
+
+
+_BUDGET_PROFILES: dict[str, dict[str, str]] = {
+    "production": {
+        "deliberator": "gemini-4-hydrogen-high",
+        "verifier": "gemini-4-neon-high",
+        "arbiter": "gemini-4-neon-high",
+        "builder": "gemini-pro-orchestrator-neon",
+    },
+    "quota_saver": {
+        "deliberator": "gemini-4-hydrogen-medium",
+        "verifier": "gemini-4-hydrogen-xhigh",
+        "arbiter": "gemini-4-hydrogen-xhigh",
+        "builder": "gemini-pro-orchestrator-neon",
+    },
+}
+
+
+def resolve_budget_profile_models(profile: str | None = None) -> dict[str, str]:
+    """Return explicit direct model IDs for the active budget profile (zero 'inherit')."""
+    raw = (
+        (profile or "").strip().lower()
+        or os.environ.get("COUNCIL_BUDGET_PROFILE", "").strip().lower()
+        or "production"
+    )
+    if raw not in _BUDGET_PROFILES:
+        raw = "production"
+    return dict(_BUDGET_PROFILES[raw])

@@ -2,6 +2,21 @@
 
 All notable changes to Council. Newest first.
 
+## 🏛️ 2.0.0 — Single Deep Verifier, Stateless Critics, 0-Token Forensics & Per-Project Ledgers
+
+### Architecture & Quota Efficiency
+- **Ground-Truth Dossier (`dossier.py`, `autocheck.py`):** Stage 0 now builds a shared numbered dossier containing the unified diff, enclosing AST/signature bodies, direct callers, diff-scoped `ruff`/`mypy`/`cargo clippy` receipts, `slop_scan`, and prior `findings_registry` entries.
+- **Stateless Zero-Omission Critics (`prompts.py`, `schemas.py`, `parsing.py`):** Critics run as fast pure-text calls over the Ground-Truth Dossier under a production-release finality contract (`findings[]`, `verification_requests[]`, `checked_and_clear[]`), banning silent downgrading of concrete defects into `assumptions`.
+- **Single Deep Verifier in `tmux` + Heartbeat Watchdog (`watchdog.py`, `verifier_agent.py`):** Replaced the rigid 180s cutoff with an isolated `tmux` (or `herdr`/`subprocess`) session monitored by active pane/log/CPU heartbeats (`VERIFIER_STALLED` only on true freezes) and a 100% Verification Manifest completeness check.
+- **0-Token Deterministic Forensics (`forensics.py`):** Replaced 3–5 LLM forensic-auditor subagents with deterministic quote, line-range, Stage 0 receipt count, and Verifier log/artifact provenance verification.
+- **Explicit Model Lanes (`config.py`, `client.py`, `deliberation.py`):** Added `COUNCIL_BUDGET_PROFILE` (`production` | `quota_saver`), `COUNCIL_VERIFIER_MODEL`, and explicit direct model IDs while rejecting `"inherit"`.
+
+### Storage, Plumbing & Host Installation
+- **Per-Project SQLite WAL Ledgers & Findings Registry (`ledger.py`, `findings_registry.py`):** Isolated SQLite DBs per project (`~/.gemini/council/projects/<slug>/ledger.db`, `busy_timeout=15000`, `BEGIN IMMEDIATE`) + lock-free `runs/<session-id>/<datetime>-<run-id>/` artifact dirs + `index.json` + legacy `ledger.db` read fallback + autonomous 5-section Decision ADRs + cross-run `findings_registry`.
+- **Plumbing & Stale-Server Resilience (`server.py`, `deliberation.py`):** Normalized `dict` vs `list[dict]` `critic_verdicts` and `"approve"`/`"reject"` aliases, auto-invoked 0-token forensics when `critic_session_audits` is omitted, and added `_council_code_fingerprint` auto-reexec when the live stdio MCP server is stale.
+- **Single-Source `agy` Plugin & One-Command Installer (`src/integrations/agy/plugin/`, `profiles.py`, `cli.py`):** Canonical plugin assets live in-repo and install via `council install --target agy` (symlinking `~/.gemini/config/plugins/the-council`, configuring `mcp_config.json`, and validating via `agy-bin plugin validate`).
+- **P1–P4 Verification & Client Hardening (`verification.py`, `client.py`):** Added path normalization (`///etc/passwd`, bare `/`), expanded `_READ_PATH_CONFINED_VERBS`, `cargo fmt -- --check` support, multi-segment `resolve_confined_venv_command`, `run_verifications` `repo_wd`, `python3`-only venv Landlock probing, and single-line inline `{` JSON extraction.
+
 ## 🛡️ 1.2.0: True-CEO Hardening, Kernel Sandbox Isolation & Lossless Forensic Dossiers
 
 ### Security & Sandbox Hardening

@@ -1,0 +1,11 @@
+{
+  "stage0-stop-guard": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 -S ./scripts/stop_stage0.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

@@ -42,12 +42,21 @@ LLMs tend to agree with the user. Council attacks that directly:
 ```bash
 export COUNCIL_SRC=/path/to/council/src
 export COUNCIL_WORKSPACE=/path/to/council/workspace
-export COUNCIL_PROVIDER=hermes            # use the model the user configured in Hermes
-export COUNCIL_HERMES_SRC=/path/to/hermes/src   # checkout with agent/auxiliary_client.py
 
+# Antigravity (agy): symlink src/integrations/agy/plugin -> ~/.gemini/config/plugins/the-council & configure MCP
+PYTHONPATH=$COUNCIL_SRC/libs python -m council.cli install --target agy
+
+# Hermes / diagnostics / query
 $COUNCIL_SRC/bin/council doctor --json
 $COUNCIL_SRC/bin/council query "Should we auto-merge any PR that passes CI?" --mode deep --peer-review --json
 ```
+
+## 🏛️ Council v2.0 Architecture
+
+- **Stage 0 & Ground-Truth Dossier (`dossier.py`, `autocheck.py`):** Runs tests inside Landlock ABI 1..N + diff-scoped `ruff`/`mypy`/`cargo clippy` + `slop_scan` + `deception` and assembles numbered enclosing AST bodies, direct callers, and prior entries from the per-project `findings_registry`.
+- **Stateless Zero-Omission Critics (`prompts.py`, `config.py`):** 6 to 8+ `snake_case` critics run as fast pure-text calls over explicit model lanes (`COUNCIL_BUDGET_PROFILE=production|quota_saver`; `Model="inherit"` banned), emitting `findings[]` and `verification_requests[]`.
+- **Single Deep Verifier (`watchdog.py`, `verifier_agent.py`):** Runs in an isolated `tmux` session monitored by a heartbeat liveness watchdog (kills only on `VERIFIER_STALLED`), enforcing a 100% Verification Manifest.
+- **0-Token Forensics & Per-Project Ledgers (`forensics.py`, `ledger.py`, `findings_registry.py`):** Programmatically verifies quotes, line numbers, receipt counts, and Verifier logs; stores decisions and 5-section ADRs in `~/.gemini/council/projects/<slug>/ledger.db` (SQLite WAL + `BEGIN IMMEDIATE`) and lock-free `runs/<session-id>/<datetime>-<run-id>/` directories.
 
 ## 🔌 Providers (backends)
 

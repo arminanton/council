@@ -31,6 +31,8 @@ ARBITER_REQUIRED_KEYS = [
 
 DELIBERATOR_OPTIONAL_KEYS = [
     "findings",
+    "verification_requests",
+    "checked_and_clear",
     "verdict",
     "reasoning",
     "citations",
@@ -40,6 +42,7 @@ ARBITER_OPTIONAL_KEYS = [
     "forensic_audit",
     "dropped_bugs",
     "finding_dispositions",
+    "autonomous_decisions",
     "false_positives",
     "fix_plan",
     "re_plan",

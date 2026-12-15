@@ -1,0 +1,432 @@
+"""Comprehensive test suite for Council v2.0 architecture and P1-P4 hardening."""
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+
+def _init_git(repo: Path) -> None:
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "v2@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "CouncilV2"], cwd=repo, check=True, capture_output=True)
+
+
+def test_p1_to_p4_hardening_and_json_inline_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from council import client, verification
+
+    # P1: redundant slashes, dot normalization, bare '/', and expanded read/lint verbs
+    for bad in (
+        "cat ///etc/hostname",
+        "cat //etc//passwd",
+        "cat /etc/./passwd",
+        "ls /",
+        "cut -f1 /etc/hosts",
+        "shellcheck /etc/profile",
+        "git -C ///etc status",
+        "git status /",
+    ):
+        ok, reason = verification.validate_command(bad)
+        assert ok is False, f"Expected rejection for {bad!r} (got ok, reason={reason})"
+
+    # P1: git -C inside valid repo stays allowed
+    assert verification.validate_command("git -C /home/ubuntu/dev/council diff --stat")[0] is True
+
+    # P2: cargo fmt -- --check allowed while dangerous cargo flags stay blocked
+    assert verification.validate_command("cargo fmt -- --check")[0] is True
+    assert verification.validate_command("cargo fmt -- --check --color=always")[0] is True
+    assert verification.validate_command("cargo fmt -- --emit=asm")[0] is False
+    assert verification.validate_command("cargo fmt --config /tmp/c.toml -- --check")[0] is False
+    assert verification.validate_command("cargo fmt")[0] is False
+
+    # P2: multi-segment resolve_confined_venv_command + run_verifications repo_wd + python3-only Landlock
+    repo = tmp_path / "v2_repo"
+    sub = repo / "sub"
+    (repo / ".venv" / "bin").mkdir(parents=True)
+    sub.mkdir(parents=True)
+    sys_py = next((Path(d) / "python3" for d in ("/usr/bin", "/bin") if (Path(d) / "python3").is_file()), None)
+    assert sys_py is not None
+    # Intentionally ONLY python3 (no bin/python)
+    (repo / ".venv" / "bin" / "python3").symlink_to(sys_py)
+
+    multi_cmd, bound, vroot = verification.resolve_confined_venv_command(
+        "true && python3 -V", sub, repo_wd=repo
+    )
+    assert bound is True
+    assert vroot == repo
+    assert multi_cmd == "true && ../.venv/bin/python3 -V"
+
+    # Verify _build_landlock_preexec probes python3 when bin/python is absent
+    ep = tmp_path / "eph_py3"
+    ep.mkdir()
+    preexec, abi = verification._build_landlock_preexec(sub, ep, venv_root=repo)
+    if verification._detect_landlock_abi() >= 1:
+        assert abi >= 1 and preexec is not None
+        probe = subprocess.run(
+            ["../.venv/bin/python3", "-c", "print('PY3_OK')"],
+            cwd=sub,
+            preexec_fn=preexec,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert probe.returncode == 0 and "PY3_OK" in probe.stdout
+
+    # P3: single-line preamble preceding inline JSON object
+    inline_raw = 'WARNING: initializing mcp {"conversation_id": "cid-inline", "response": "READY"}'
+    t_out, cid_out = client._extract_agy_json_response(inline_raw)
+    assert t_out == "READY" and cid_out == "cid-inline"
+
+
+def test_ground_truth_dossier_ast_callers_and_priority(tmp_path: Path) -> None:
+    from council import dossier
+
+    repo = tmp_path / "dossier_repo"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "pkg" / "core.py").write_text(
+        "def helper_fn(x: int) -> int:\n"
+        "    return x + 1\n\n"
+        "def compute_total(val: int) -> int:\n"
+        "    return helper_fn(val) * 2\n",
+        encoding="utf-8",
+    )
+    (repo / "pkg" / "caller.py").write_text(
+        "from pkg.core import compute_total\n\n"
+        "def run_job() -> int:\n"
+        "    return compute_total(21)\n",
+        encoding="utf-8",
+    )
+    diff = (
+        "diff --git a/pkg/core.py b/pkg/core.py\n"
+        "+++ b/pkg/core.py\n"
+        "@@ -4,2 +4,2 @@\n"
+        " def compute_total(val: int) -> int:\n"
+        "-    return helper_fn(val)\n"
+        "+    return helper_fn(val) * 2\n"
+    )
+    res = dossier.build_ground_truth_dossier(
+        repo_root=repo,
+        diff_text=diff,
+        diff_files=["pkg/core.py"],
+        stage0_block="CHANGED FILES (1): pkg/core.py\nstage0_test: PASS",
+        prior_findings_block="[PRIOR FINDINGS & RESOLUTIONS REGISTRY]\n- [FIXED] pkg/core.py: old bug",
+        max_chars=2500,
+    )
+    txt = res["text"]
+    assert "CHANGED FILES (1): pkg/core.py" in txt
+    assert "[PRIOR FINDINGS & RESOLUTIONS REGISTRY]" in txt
+    assert "compute_total" in res["symbols"]
+    assert "pkg/caller.py:4: return compute_total(21)" in txt or "compute_total(21)" in txt
+
+
+def test_explicit_budget_profiles_and_no_inherit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from council import client, config, deliberation, personas
+
+    monkeypatch.setenv("COUNCIL_BUDGET_PROFILE", "production")
+    prod = config.resolve_budget_profile_models()
+    assert prod["deliberator"] == "gemini-4-hydrogen-high"
+    assert prod["verifier"] == "gemini-4-neon-high"
+    assert prod["arbiter"] == "gemini-4-neon-high"
+
+    monkeypatch.setenv("COUNCIL_BUDGET_PROFILE", "quota_saver")
+    qs = config.resolve_budget_profile_models()
+    assert qs["deliberator"] == "gemini-4-hydrogen-medium"
+    assert qs["verifier"] == "gemini-4-hydrogen-xhigh"
+
+    # Reject 'inherit' in both _resolve_lane and _cli_command
+    prov, mdl = deliberation._resolve_lane("security_investigator", "deliberator", {"model": "inherit"}, "agy", "inherit")
+    assert prov == "agy" and mdl != "inherit" and mdl == "gemini-4-hydrogen-medium"
+
+    cmd = client._cli_command("agy", "inherit", "hello")
+    assert "--model" in cmd and cmd[cmd.index("--model") + 1] != "inherit"
+
+    # snake_case aliases
+    roster = personas.load_effective_roster()
+    assert personas._canonicalize_persona("devilsadvocate", roster) == "devils_advocate"
+    assert personas._canonicalize_persona("securityinvestigator", roster) == "security_investigator"
+
+
+def test_watchdog_progress_and_stall_detection(tmp_path: Path) -> None:
+    from council import watchdog
+
+    # 1. Active progress survives past stall_s (runner='subprocess')
+    log_ok = tmp_path / "ok.log"
+    res_ok = watchdog.run_with_watchdog(
+        [sys.executable, "-c", "import time; [print(i, flush=True) or time.sleep(0.15) for i in range(4)]"],
+        workdir=tmp_path,
+        log_path=log_ok,
+        heartbeat_s=0.05,
+        stall_s=0.35,
+        max_wall_s=10.0,
+        runner="subprocess",
+    )
+    assert res_ok.status == "completed" and res_ok.exit_code == 0
+    assert "3" in res_ok.stdout
+
+    # 2. Truly frozen process gets terminated cleanly with VERIFIER_STALLED
+    log_stall = tmp_path / "stall.log"
+    res_stall = watchdog.run_with_watchdog(
+        [sys.executable, "-c", "import time; print('STUCK_HERE', flush=True); time.sleep(10)"],
+        workdir=tmp_path,
+        log_path=log_stall,
+        heartbeat_s=0.05,
+        stall_s=0.25,
+        max_wall_s=10.0,
+        runner="subprocess",
+    )
+    assert res_stall.status == "VERIFIER_STALLED"
+    assert "STUCK_HERE" in res_stall.pane_tail
+
+    # 3. Real tmux runner test when tmux binary is available
+    if shutil.which("tmux"):
+        log_tmux = tmp_path / "tmux.log"
+        res_tmux = watchdog.run_with_watchdog(
+            [sys.executable, "-c", "print('TMUX_HEARTBEAT_OK', flush=True)"],
+            workdir=tmp_path,
+            log_path=log_tmux,
+            heartbeat_s=0.05,
+            stall_s=2.0,
+            max_wall_s=10.0,
+            runner="tmux",
+        )
+        assert res_tmux.runner == "tmux"
+        assert res_tmux.status == "completed"
+        assert "TMUX_HEARTBEAT_OK" in res_tmux.stdout
+
+
+def test_verification_manifest_completeness_and_zero_token_forensics(tmp_path: Path) -> None:
+    from council import forensics, verifier_agent
+
+    repo = tmp_path / "for_repo"
+    repo.mkdir()
+    (repo / "mod.py").write_text(
+        "def foo():\n    return 42\n" + ("\n" * 20) + "def bar():\n    return foo()\n",
+        encoding="utf-8",
+    )
+
+    # Manifest completeness fails closed on omitted request ID
+    raw_m = json.dumps({
+        "manifest": [
+            {"request_id": "VR1", "status": "CONFIRMED_PASS", "evidence_command": "pytest", "artifact_paths": [], "observed_excerpt": "10 passed"},
+        ],
+        "independent_findings": [],
+    })
+    manifest, _ind, missing = verifier_agent.parse_verification_manifest(raw_m, expected_request_ids=["VR1", "VR2"])
+    assert len(manifest) == 1 and missing == ["VR2"]
+
+    stage0_report = {
+        "valid_receipt_ids": ["R1", "stage0_test"],
+        "diff_files": ["mod.py"],
+        "receipts": [{"criterion_id": "stage0_test", "status": "pass", "stdout_tail": "10 passed, 1 skipped in 0.1s", "trusted": True}],
+    }
+    delibs = [
+        {
+            "persona": "security_investigator",
+            "claim": "Verified 10 passed and checked mod.py.",
+            "evidence": ["mod.py:1"],
+            "grounded_citations": ["mod.py:1-2", "stage0_test"],
+            "findings": [{"id": "F1", "severity": "warning", "file": "mod.py", "line": 2, "evidence_quote": "return 42"}],
+            "parse_ok": True,
+        },
+        {
+            "persona": "devils_advocate",
+            "claim": "Whitespace slip on mod.py.",
+            "evidence": ["mod.py:4"],
+            "grounded_citations": ["mod.py:4-5"],
+            "findings": [{"id": "F2", "severity": "warning", "file": "mod.py", "line": 1, "evidence_quote": "return foo()"}],
+            "parse_ok": True,
+        },
+        {
+            "persona": "test_integrity_auditor",
+            "claim": "Saw 99 passed tests in suite.",
+            "evidence": ["99 passed"],
+            "grounded_citations": ["mod.py:1"],
+            "findings": [{"id": "F3", "severity": "blocker", "file": "mod.py", "line": 1, "evidence_quote": "NONEXISTENT_LINE_XYZ"}],
+            "parse_ok": True,
+        },
+    ]
+    vlog = tmp_path / "verifier.log"
+    vlog.write_text("Running pytest... 10 passed\n", encoding="utf-8")
+    f_res = forensics.audit_critics_and_verifier(
+        deliberations=delibs,
+        repo_root=repo,
+        stage0_report=stage0_report,
+        verifier_result={"manifest": manifest, "log_path": str(vlog)},
+        verifier_log_path=vlog,
+    )
+    by_p = {a["persona"]: a for a in f_res["critic_session_audits"]}
+    assert by_p["security_investigator"]["status"] == "CLEAN" and by_p["security_investigator"]["session_ok"] is True
+    assert by_p["devils_advocate"]["status"] == "MINOR_CITATION_SLIP" and by_p["devils_advocate"]["reliability"] == "medium"
+    assert by_p["test_integrity_auditor"]["status"] == "FABRICATED_CITATION" and by_p["test_integrity_auditor"]["session_ok"] is False
+    assert f_res["verifier_audit"]["ok"] is True
+
+
+def test_per_project_ledger_findings_registry_and_5_section_adr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from council import findings_registry, ledger
+
+    ldir = tmp_path / "council_home"
+    monkeypatch.setenv("COUNCIL_LEDGER_DIR", str(ldir))
+    repo_a = tmp_path / "repo_a"
+    repo_b = tmp_path / "repo_b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+    _init_git(repo_a)
+    _init_git(repo_b)
+    (repo_a / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (repo_b / "b.py").write_text("y = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_a, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_a, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=repo_b, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_b, check=True, capture_output=True)
+
+    run_dir = ledger.create_run_artifact_dir(str(repo_a), session_id="sess-v2", run_id="r1", ledger_dir=ldir)
+    assert run_dir.is_dir() and "runs/sess-v2/" in str(run_dir)
+
+    arb = {
+        "verdict": "allow",
+        "safest_reversible_path": "Keep per-project SQLite WAL.",
+        "most_likely_wrong_point": "Legacy path mismatch.",
+        "required_checks": [],
+        "safe_alternative": "Fallback to legacy DB.",
+        "finding_dispositions": [{"id": "F1", "persona": "security_investigator", "disposition": "CONFIRMED_WARNING", "evidence": "verified"}],
+        "autonomous_decisions": [
+            {
+                "finding_id": "F1",
+                "status": "ACCEPTED_TRADEOFF",
+                "problem_statement": "Cold CARGO_TARGET_DIR rebuilds can exceed 60s.",
+                "options_available": ["Shared target cache", "Ephemeral CARGO_TARGET_DIR with configurable timeout"],
+                "option_chosen": "Ephemeral CARGO_TARGET_DIR with configurable timeout",
+                "detailed_rationale": "Preserves strict cross-run build isolation.",
+                "why_others_rejected": "Shared cache risks cross-run build contamination.",
+            }
+        ],
+    }
+    rec_a = ledger.record_decision(
+        tool="adjudicate_verdicts",
+        objective="Test per-project storage",
+        result={
+            "verdict": "allow",
+            "confidence": 0.92,
+            "meta": {"panel": "ceo_gate"},
+            "arbiter": arb,
+            "deliberations": [{"persona": "security_investigator", "findings": [{"id": "F1", "severity": "warning", "category": "reliability", "file": "a.py", "line": 1, "claim": "Cold timeout"}]}],
+        },
+        project_root=str(repo_a),
+        git_state_hash=ledger.compute_git_state_hash(repo_a),
+        stage0_payload={"stage0_all_passed": True, "stage0_blockers": []},
+        session_id="sess-v2",
+        ledger_dir=ldir,
+    )
+    rec_b = ledger.record_decision(
+        tool="gate",
+        objective="Repo B check",
+        result={"verdict": "allow", "confidence": 0.9, "meta": {"panel": "ceo_gate"}},
+        project_root=str(repo_b),
+        git_state_hash=ledger.compute_git_state_hash(repo_b),
+        stage0_payload={"stage0_all_passed": True, "stage0_blockers": []},
+        session_id="sess-v2",
+        ledger_dir=ldir,
+    )
+    assert rec_a["db_path"] != rec_b["db_path"]
+    assert Path(rec_a["db_path"]).is_file() and Path(rec_b["db_path"]).is_file()
+    assert (ldir / "index.json").is_file()
+
+    adr_md = Path(rec_a["adr_path"]).read_text(encoding="utf-8")
+    assert "## Autonomous Decisions (5-Section ADR)" in adr_md
+    assert "Problem Statement:" in adr_md and "Why Other Options Were Rejected:" in adr_md
+
+    prior = findings_registry.query_prior_findings(Path(rec_a["db_path"]), project_root=str(repo_a))
+    assert any(p["status"] == "ACCEPTED_TRADEOFF" for p in prior)
+    block = findings_registry.format_prior_findings_block(prior)
+    assert "[PRIOR FINDINGS & RESOLUTIONS REGISTRY]" in block and "ACCEPTED_TRADEOFF" in block
+
+    # Legacy ledger.db read fallback works seamlessly
+    legacy_db = ldir / "ledger.db"
+    ledger._init_db(legacy_db)
+    with sqlite3.connect(str(legacy_db)) as conn:
+        conn.execute(
+            "INSERT INTO decisions (id, created_at, tool, project_root, objective, verdict, confidence, risk_level, mode, panel, evidence_hash, diff_hash, git_state_hash, session_id, stage0_status, ceo_override_reason, rationale, adr_path, ledger_path, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("legacy1", "2026-12-01T00:00:00+00:00", "gate", str(repo_a), "old", "allow", 0.9, "low", "deep", "ceo_gate", "eh", "dh", "oldhash", "sess-v2", "checked", "", "ok", "", "", "{}"),
+        )
+        conn.commit()
+    rows = ledger.query_ledger(project_root=str(repo_a), ledger_dir=ldir, limit=10)
+    assert {r["id"] for r in rows} >= {rec_a["decision_id"], "legacy1"}
+
+
+def test_adjudicate_verdicts_dict_critics_auto_forensics_and_install_agy(tmp_path: Path) -> None:
+    from council import cli, deliberation, profiles
+
+    repo = tmp_path / "adj_repo"
+    repo.mkdir()
+    _init_git(repo)
+    (repo / "app.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    (repo / "app.py").write_text("def ok():\n    return 2\n", encoding="utf-8")
+    gh = deliberation.compute_git_state_hash(repo)
+
+    # dict-keyed critics + 'approve' verdict + omitted critic_session_audits -> auto 0-token forensics!
+    critics_dict = {
+        p: {
+            "claim": "Checked app.py",
+            "verdict": "approve",
+            "confidence": 0.9,
+            "evidence": ["app.py:2"],
+            "assumptions": ["none beyond unit behavior"],
+            "falsifier": "if return value is wrong",
+            "user_agreement_risk": "low",
+            "best_counterargument": "caller expects 1",
+            "key_points": ["app.py:2"],
+            "grounded_citations": ["app.py:1-2"],
+            "veto": False,
+            "veto_reason": "",
+            "sources": ["app.py"],
+        }
+        for p in ("security_investigator", "slop_stub_hunter", "test_integrity_auditor", "devils_advocate", "architecture_critic", "pre_mortem_analyst")
+    }
+    res = deliberation.adjudicate_verdicts(
+        repo_path=str(repo),
+        git_state_hash=gh,
+        stage0_report={"stage0_all_passed": True, "receipt_quality": 1.0, "stage0_blockers": [], "diff_files": ["app.py"]},
+        critic_verdicts=critics_dict,
+        arbiter_verdict={
+            "what_user_seems_to_want": "Ship",
+            "what_evidence_supports": "app.py:2",
+            "safest_reversible_path": "Revert",
+            "most_likely_wrong_point": "None",
+            "fastest_uncertainty_reducing_check": "pytest",
+            "accuracy_ceiling_applied": False,
+            "accuracy_ceiling_reason": "clean",
+            "verdict": "approve",
+            "required_checks": [],
+            "safe_alternative": "revert",
+        },
+        critic_session_audits=None,
+        panel="ceo_gate",
+        record_ledger=False,
+    )
+    assert res["meta"].get("panel_error") == ""
+    assert res["meta"].get("forensic_error") == ""
+    assert len(res["meta"].get("critic_session_audits", [])) == 6
+
+    # install_into_agy dry-run + symlink apply + copy mode
+    ghome = tmp_path / "gemini_home"
+    dry = profiles.install_into_agy(ghome, apply=False)
+    assert dry["applied"] is False and not (ghome / "config/plugins/the-council").exists()
+    live = profiles.install_into_agy(ghome, apply=True)
+    pdest = ghome / "config/plugins/the-council"
+    assert live["applied"] is True and pdest.is_symlink()
+    assert pdest.resolve() == Path(live["plugin_source"]).resolve()
+    mcp_cfg = json.loads((ghome / "config/mcp_config.json").read_text(encoding="utf-8"))
+    assert "council" in mcp_cfg["mcpServers"]
+    assert mcp_cfg["mcpServers"]["council"]["env"]["COUNCIL_BUDGET_PROFILE"] == "production"
+
+    # CLI parser accepts --target agy --gemini-home
+    rc = cli.main(["install", "--target", "agy", "--gemini-home", str(ghome), "--copy", "--json"])
+    assert rc == 0 and pdest.is_dir() and not pdest.is_symlink()

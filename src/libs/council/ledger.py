@@ -30,6 +30,13 @@ from .git_state import compute_git_state_hash
 logger = logging.getLogger(__name__)
 
 
+def _ledger_layout() -> str:
+    raw = os.environ.get("COUNCIL_LEDGER_LAYOUT", "").strip().lower()
+    if raw in ("legacy", "flat"):
+        return "legacy"
+    return "per_project"
+
+
 def get_ledger_dir() -> Path:
     override = os.environ.get("COUNCIL_LEDGER_DIR", "").strip()
     if override:
@@ -42,6 +49,64 @@ def _project_slug(project_root: str) -> str:
     slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", name).strip("-") or "project"
     digest = hashlib.sha256((project_root or "global").encode("utf-8")).hexdigest()[:6]
     return f"{slug}-{digest}"
+
+
+def project_ledger_dir(project_root: str = "", *, ledger_dir: Path | None = None) -> Path:
+    base_dir = ledger_dir or get_ledger_dir()
+    if _ledger_layout() == "legacy":
+        return base_dir
+    proj = (project_root or "").strip() or ("" if os.environ.get("COUNCIL_IN_DAEMON") == "1" else os.getcwd())
+    return base_dir / "projects" / _project_slug(proj)
+
+
+def project_db_path(project_root: str = "", *, ledger_dir: Path | None = None) -> Path:
+    return project_ledger_dir(project_root, ledger_dir=ledger_dir) / "ledger.db"
+
+
+def create_run_artifact_dir(
+    project_root: str = "",
+    *,
+    session_id: str = "",
+    run_id: str = "",
+    ledger_dir: Path | None = None,
+) -> Path:
+    """Create a lock-free immutable artifact directory ``runs/<session-id>/<datetime>-<run-id>/``."""
+    pdir = project_ledger_dir(project_root, ledger_dir=ledger_dir)
+    sid = re.sub(r"[^A-Za-z0-9_.-]+", "-", _effective_session_id(session_id) or "global").strip("-") or "global"
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    rid = re.sub(r"[^A-Za-z0-9_.-]+", "-", (run_id or uuid.uuid4().hex[:8])).strip("-") or uuid.uuid4().hex[:8]
+    out = pdir / "runs" / sid / f"{ts}-{rid}"
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
+def _update_index(base_dir: Path, project_root: str, proj_dir: Path) -> None:
+    if not project_root:
+        return
+    idx_path = base_dir / "index.json"
+    idx_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = base_dir / ".index.lock"
+    with lock_path.open("a+", encoding="utf-8") as lfh:
+        if _fcntl is not None:
+            _fcntl.flock(lfh.fileno(), _fcntl.LOCK_EX)
+        try:
+            data: dict[str, Any] = {}
+            if idx_path.is_file():
+                try:
+                    loaded = json.loads(idx_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except Exception:
+                    data = {}
+            projects = data.setdefault("projects", {})
+            if isinstance(projects, dict):
+                projects[project_root] = str(proj_dir)
+            tmp = idx_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, idx_path)
+        finally:
+            if _fcntl is not None:
+                _fcntl.flock(lfh.fileno(), _fcntl.LOCK_UN)
 
 
 def _effective_session_id(session_id: str | None = None) -> str:
@@ -64,10 +129,12 @@ def _sha256_text(text: str) -> str:
 
 
 def _init_db(db_path: Path) -> None:
+    from .findings_registry import init_findings_table
+
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(str(db_path), timeout=10.0) as conn:
+    with sqlite3.connect(str(db_path), timeout=15.0) as conn:
         conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA busy_timeout=10000;")
+        conn.execute("PRAGMA busy_timeout=15000;")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS decisions (
@@ -118,6 +185,7 @@ def _init_db(db_path: Path) -> None:
         goal_cols = {row[1] for row in conn.execute("PRAGMA table_info(goals)").fetchall()}
         if "session_id" not in goal_cols:
             conn.execute("ALTER TABLE goals ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
+        init_findings_table(conn)
         conn.commit()
 
 
@@ -178,12 +246,19 @@ def record_decision(
 ) -> dict[str, str]:
     """Persist a council decision to SQLite, lossless JSON+Markdown ADR dossiers, and Goal Ledger."""
     base_dir = ledger_dir or get_ledger_dir()
-    adr_dir = base_dir / "adr"
-    goal_dir = base_dir / "ledger"
-    db_path = base_dir / "ledger.db"
+    proj = project_root or ("" if os.environ.get("COUNCIL_IN_DAEMON") == "1" else os.getcwd())
+    proj_dir = project_ledger_dir(proj, ledger_dir=base_dir)
+    adr_dir = proj_dir / "adr"
+    goal_dir = proj_dir / "ledger"
+    db_path = proj_dir / "ledger.db"
     adr_dir.mkdir(parents=True, exist_ok=True)
     goal_dir.mkdir(parents=True, exist_ok=True)
     _init_db(db_path)
+    if _ledger_layout() == "per_project":
+        try:
+            _update_index(base_dir, proj, proj_dir)
+        except OSError as exc:
+            logger.debug("ledger index update skipped: %s", exc)
 
     now = datetime.now(timezone.utc)
     ts_iso = now.isoformat()
@@ -244,13 +319,14 @@ def record_decision(
     else:
         stage0_status = "checked"
 
-    proj = project_root or ("" if os.environ.get("COUNCIL_IN_DAEMON") == "1" else os.getcwd())
     resolved_git_hash = (git_state_hash or "").strip() or compute_git_state_hash(proj)
     meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
     eff_sid = _effective_session_id(session_id or str(meta.get("session_id") or "").strip())
     slug = _project_slug(proj)
-    adr_path = adr_dir / f"ADR-{ts_slug}-{decision_id}.md"
-    dossier_json_path = adr_dir / f"ADR-{ts_slug}-{decision_id}.json"
+    sid_tag = re.sub(r"[^A-Za-z0-9_-]+", "", eff_sid)[:10]
+    adr_stem = f"ADR-{ts_slug}-{sid_tag}-{decision_id}" if sid_tag else f"ADR-{ts_slug}-{decision_id}"
+    adr_path = adr_dir / f"{adr_stem}.md"
+    dossier_json_path = adr_dir / f"{adr_stem}.json"
     ledger_path = goal_dir / f"{slug}.md"
 
     # Full lossless JSON dossier (ADR-*.json + SHA-256) + bounded SQLite summary when >50KB
@@ -435,6 +511,36 @@ def record_decision(
     else:
         fix_plan_str = str(fix_plan_val or "").strip()
 
+    auto_dec_lines: list[str] = []
+    for ad in (arb.get("autonomous_decisions") or []):
+        if not isinstance(ad, dict):
+            continue
+        fid = str(ad.get("finding_id") or "DECISION")
+        st_ad = str(ad.get("status") or "ACCEPTED_TRADEOFF").upper()
+        opts = ad.get("options_available") or []
+        opts_str = "; ".join(str(o) for o in opts) if isinstance(opts, list) else str(opts)
+        rej = ad.get("why_others_rejected") or []
+        rej_str = "; ".join(str(r) for r in rej) if isinstance(rej, list) else str(rej)
+        auto_dec_lines.extend([
+            f"### Decision `{fid}` (`{st_ad}`)",
+            f"1. **Problem Statement:** {ad.get('problem_statement') or '(not specified)'}",
+            f"2. **Options Available:** {opts_str or '(none listed)'}",
+            f"3. **Option Chosen:** {ad.get('option_chosen') or '(none specified)'}",
+            f"4. **Detailed Rationale:** {ad.get('detailed_rationale') or '(none specified)'}",
+            f"5. **Why Other Options Were Rejected:** {rej_str or '(none specified)'}",
+            "",
+        ])
+    if not auto_dec_lines:
+        auto_dec_lines = [
+            "### Overall Autonomous Decision Record",
+            f"1. **Problem Statement:** {objective.strip() or '(empty)'}",
+            f"2. **Options Available:** approve (`allow`), require fixes (`deny`), conditional (`conditional`), or safe fallback (`{arb.get('safe_alternative') or 'revert'}`)",
+            f"3. **Option Chosen:** `{verdict}` ({arb.get('safest_reversible_path') or 'see synthesis'})",
+            f"4. **Detailed Rationale:** {rationale.strip() or '(see rationale)'}",
+            f"5. **Why Other Options Were Rejected:** {arb.get('most_likely_wrong_point') or 'Evidence and Stage 0 ground truth governed the verdict.'}",
+            "",
+        ]
+
     adr_md = "\n".join([
         f"# The Council ADR-{ts_slug}-{decision_id}: {verdict.upper()} ({tool})",
         "",
@@ -488,6 +594,9 @@ def record_decision(
         "",
         *(["### Finding Dispositions", "", *disposition_lines, ""] if disposition_lines else []),
         *(["### Dropped Bugs", "", *dropped_lines, ""] if dropped_lines else []),
+        "## Autonomous Decisions (5-Section ADR)",
+        "",
+        *auto_dec_lines,
         "## Arbiter Synthesis & Fix Plan",
         "",
         f"- **Verdict:** `{verdict}` | **Confidence:** `{confidence:.2f}`",
@@ -552,9 +661,10 @@ def record_decision(
 
     committed = False
     try:
-        with sqlite3.connect(str(db_path), timeout=10.0) as conn:
+        with sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None) as conn:
             conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("PRAGMA busy_timeout=10000;")
+            conn.execute("PRAGMA busy_timeout=15000;")
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 INSERT INTO decisions (
@@ -631,6 +741,22 @@ def record_decision(
                 )
             except OSError as ledger_exc:
                 logger.warning("ledger: markdown goal ledger append failed (%s); SQLite decision %s remains committed", ledger_exc, decision_id)
+        try:
+            from .findings_registry import record_findings_from_adjudication
+
+            s0_ok = stage0_status in ("checked", "passed", "ok", "allow")
+            record_findings_from_adjudication(
+                db_path,
+                project_root=proj,
+                arbiter_verdict=arb,
+                deliberations=[d for d in (result.get("deliberations") or []) if isinstance(d, dict)],
+                decision_id=decision_id,
+                commit_sha=resolved_git_hash[:12],
+                stage0_passed=s0_ok,
+                findings_json_path=proj_dir / "findings.json",
+            )
+        except Exception as reg_exc:
+            logger.debug("findings_registry update skipped: %s", reg_exc)
     except Exception:
         if not committed:
             try:
@@ -655,17 +781,14 @@ def record_decision(
     }
 
 
-def query_ledger(
+def _query_one_db(
+    db_path: Path,
     *,
     project_root: str | None = None,
     git_state_hash: str | None = None,
     session_id: str | None = None,
     limit: int = 20,
-    ledger_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Return recent decisions from the SQLite ledger (newest first)."""
-    base_dir = ledger_dir or get_ledger_dir()
-    db_path = base_dir / "ledger.db"
     if not db_path.exists():
         return []
     _init_db(db_path)
@@ -689,10 +812,57 @@ def query_ledger(
         sql += " WHERE " + " AND ".join(clauses)
     sql += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
     params.append(max(1, int(limit)))
-    with sqlite3.connect(str(db_path), timeout=10.0) as conn:
+    with sqlite3.connect(str(db_path), timeout=15.0) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(sql, params).fetchall()
     return [dict(r) for r in rows]
+
+
+def query_ledger(
+    *,
+    project_root: str | None = None,
+    git_state_hash: str | None = None,
+    session_id: str | None = None,
+    limit: int = 20,
+    ledger_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return recent decisions from per-project SQLite ledger(s) with legacy fallback (newest first)."""
+    base_dir = ledger_dir or get_ledger_dir()
+    candidate_dbs: list[Path] = []
+    if _ledger_layout() == "per_project":
+        if project_root:
+            p_db = project_db_path(project_root, ledger_dir=base_dir)
+            if p_db.is_file():
+                candidate_dbs.append(p_db)
+        else:
+            p_root = base_dir / "projects"
+            if p_root.is_dir():
+                for sub in sorted(p_root.iterdir()):
+                    cand = sub / "ledger.db"
+                    if cand.is_file():
+                        candidate_dbs.append(cand)
+    legacy_db = base_dir / "ledger.db"
+    if legacy_db.is_file():
+        candidate_dbs.append(legacy_db)
+
+    seen_ids: set[str] = set()
+    merged: list[dict[str, Any]] = []
+    for dbp in candidate_dbs:
+        for row in _query_one_db(
+            dbp,
+            project_root=project_root,
+            git_state_hash=git_state_hash,
+            session_id=session_id,
+            limit=limit,
+        ):
+            rid = str(row.get("id") or "")
+            if rid and rid in seen_ids:
+                continue
+            if rid:
+                seen_ids.add(rid)
+            merged.append(row)
+    merged.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
+    return merged[: max(1, int(limit))]
 
 
 def _conditional_has_unresolved_conditions(row: dict[str, Any]) -> bool:

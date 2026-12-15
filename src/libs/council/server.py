@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
+import subprocess
+import sys
+from pathlib import Path
 from typing import Any, Callable
 
 from .deliberation import (
@@ -45,6 +49,57 @@ _CANONICAL: tuple[str, ...] = (
 _LEGACY_PREFIX = "council_"
 _INPROCESS_STATEFUL_TOOLS = frozenset({"prepare_blind_envelope", "adjudicate_verdicts"})
 logger = logging.getLogger(__name__)
+
+
+def _council_code_fingerprint() -> str:
+    pkg_dir = Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    for p in sorted(pkg_dir.glob("*.py")):
+        try:
+            st = p.stat()
+            h.update(f"{p.name}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
+        except OSError:
+            continue
+    return h.hexdigest()[:16]
+
+
+_SERVER_BOOT_FINGERPRINT = _council_code_fingerprint()
+
+
+def _maybe_reexec_stale(name: str, call_args: dict[str, Any]) -> dict[str, Any] | None:
+    if os.environ.get("COUNCIL_IN_REEXEC") == "1":
+        return None
+    if os.environ.get("COUNCIL_AUTO_REEXEC_STALE", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return None
+    if name not in _INPROCESS_STATEFUL_TOOLS:
+        return None
+    current_fp = _council_code_fingerprint()
+    if current_fp == _SERVER_BOOT_FINGERPRINT:
+        return None
+    env = os.environ.copy()
+    env["COUNCIL_IN_REEXEC"] = "1"
+    pkg_libs = str(Path(__file__).resolve().parents[1])
+    if pkg_libs not in env.get("PYTHONPATH", ""):
+        env["PYTHONPATH"] = f"{pkg_libs}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else pkg_libs
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "council.server", "--call-tool", name, "--args-json", json.dumps(call_args, default=str)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            parsed = json.loads(proc.stdout)
+            if isinstance(parsed, dict):
+                parsed.setdefault("meta", {})
+                if isinstance(parsed["meta"], dict):
+                    parsed["meta"]["reexeced_stale_server"] = True
+                return parsed
+    except Exception as exc:
+        logger.warning("council: stale server re-exec failed (%s); running in-process", exc)
+    return None
 
 
 def _legacy_enabled() -> bool:
@@ -465,6 +520,9 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     name = _normalize_tool_name(name)
     call_args = apply_caller_env_defaults(name, args)
     if name in _INPROCESS_STATEFUL_TOOLS:
+        reexec_res = _maybe_reexec_stale(name, call_args)
+        if reexec_res is not None:
+            return reexec_res
         return _call_tool_inprocess(name, call_args)
     if os.environ.get("COUNCIL_IN_DAEMON") != "1":
         from .daemon_client import _PER_INVOCATION_OVERRIDE_ENV, call_via_daemon
@@ -635,7 +693,7 @@ def _register_tools(mcp) -> None:
     def adjudicate_verdicts_tool(
         git_state_hash: str,
         stage0_report: dict[str, Any],
-        critic_verdicts: list[dict[str, Any]],
+        critic_verdicts: list[dict[str, Any]] | dict[str, Any],
         arbiter_verdict: dict[str, Any],
         critic_session_audits: list[dict[str, Any]] | None = None,
         repo_path: str = "",

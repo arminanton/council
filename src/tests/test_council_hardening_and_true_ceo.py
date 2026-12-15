@@ -656,8 +656,8 @@ def test_round1_critic_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
     # 5. OpenAPI 1.2.0 schema/version parity
     spec = yaml.safe_load((ROOT / "openapi.yaml").read_text(encoding="utf-8"))
-    assert __version__ == "1.2.0"
-    assert spec["info"]["version"] == "1.2.0"
+    assert __version__ == "2.0.0"
+    assert spec["info"]["version"] == "2.0.0"
     assert {"audited", "ceo"}.issubset(set(spec["components"]["schemas"]["QueryArgs"]["properties"]["preset"]["enum"]))
     assert spec["components"]["schemas"]["ReviewClaimArgs"]["properties"]["stage0"]["default"] is True
     assert spec["components"]["schemas"]["ReviewClaimArgs"]["properties"]["blind"]["default"] is True

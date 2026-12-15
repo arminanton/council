@@ -36,6 +36,13 @@ Safety posture (default-OFF; opt-in only):
   * any refusal / timeout / error is recorded as a receipt with that status — it
     never raises into the gate, and a refused/failed check NEVER counts as satisfied
     (fail-closed: only a real ``exit 0`` grounds satisfaction).
+
+Operational conventions (P4):
+  * Stage 0 verification commands should use relative paths inside ``workdir``
+    (absolute ``/home/...`` or ``/Users/...`` read paths are refused fail-closed).
+  * For Rust repositories with cold ephemeral ``CARGO_TARGET_DIR`` rebuilds
+    exceeding 60s, raise ``AUTOPILOT_VERIFICATION_TIMEOUT`` /
+    ``COUNCIL_STAGE0_CHECK_TIMEOUT`` accordingly.
 """
 
 from __future__ import annotations
@@ -43,6 +50,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -253,8 +261,17 @@ _READ_PATH_CONFINED_VERBS = frozenset({
     "cat", "head", "tail", "ls", "find", "stat", "file",
     "grep", "rg", "egrep", "fgrep", "sed", "awk", "jq",
     "wc", "sort", "uniq", "diff", "sha256sum", "md5sum", "cksum",
+    "cut", "tr", "shellcheck", "yamllint", "eslint", "flake8", "pylint",
+    "pyright", "black", "isort", "tsc", "prettier", "gofmt", "golangci-lint", "hadolint",
     "python", "python3", "node", "make", "pytest", "ruff", "mypy", "cargo",
 })
+
+
+def _normalize_path_for_check(item: str) -> str:
+    collapsed = re.sub(r"/+", "/", item)
+    if collapsed.startswith("/"):
+        return posixpath.normpath(collapsed)
+    return collapsed
 
 
 def _check_segment_path_confinement(verb: str, tokens: list[str]) -> tuple[bool, str]:
@@ -265,7 +282,13 @@ def _check_segment_path_confinement(verb: str, tokens: list[str]) -> tuple[bool,
             parts_to_check.append(tok.split("=", 1)[1])
         if tok.startswith(("-C", "-f")) and len(tok) > 2:
             parts_to_check.append(tok[2:])
+        expanded: list[str] = []
         for item in parts_to_check:
+            expanded.append(item)
+            norm = _normalize_path_for_check(item)
+            if norm != item:
+                expanded.append(norm)
+        for item in expanded:
             low_tok = item.lower()
             for sensitive in _SENSITIVE_ABS_PATHS:
                 if sensitive in low_tok:
@@ -280,12 +303,12 @@ def _check_segment_path_confinement(verb: str, tokens: list[str]) -> tuple[bool,
             if re.search(r"/(?:home|users)/[^/]+/\.[^/]", item, re.I):
                 return False, f"user hidden dotfile path not allowlisted: {tok!r}"
             if verb in _READ_PATH_CONFINED_VERBS and (
-                item in ("/home", "/Users", "/etc", "/var", "/proc", "/sys")
+                item in ("/", "/home", "/Users", "/etc", "/var", "/proc", "/sys")
                 or item.startswith(("/home/", "/Users/", "/etc/", "/var/", "/proc/", "/sys/"))
             ):
                 return False, f"outside-workdir absolute path not allowlisted for {verb}: {tok!r}"
             if verb == "git" and (
-                item in ("/etc", "/var", "/proc", "/sys")
+                item in ("/", "/etc", "/var", "/proc", "/sys")
                 or item.startswith(("/etc/", "/var/", "/proc/", "/sys/"))
             ):
                 return False, f"system path not allowlisted for git: {tok!r}"
@@ -462,7 +485,7 @@ def _segment_ok(segment: str) -> tuple[bool, str]:
                 "--config=", "--target-dir=", "--manifest-path=", "--out-dir=", "--artifact-dir=", "-Z", "--emit=",
             )):
                 return False, f"cargo flag not allowlisted: {arg}"
-        if sub == "fmt" and "--check" not in cargo_args:
+        if sub == "fmt" and "--check" not in rest_args:
             return False, "cargo fmt requires --check"
         return _check_segment_path_confinement(verb, tokens)
     allowed_subs = _SUBCOMMAND_ALLOW.get(verb)
@@ -889,13 +912,15 @@ def _build_landlock_preexec(
             bin_dir = venv_dir / "bin"
             if venv_dir.is_symlink() or bin_dir.is_symlink():
                 continue
-            py_cand = bin_dir / "python"
-            if py_cand.exists() and _venv_binary_confined(py_cand, venv_dir):
-                trusted_runtime_roots.append(venv_dir)
-                try:
-                    runtime_candidates.append(py_cand.resolve().parent.parent)
-                except OSError as exc:
-                    logger.debug("Landlock venv python resolve skipped (%s): %s", py_cand, exc)
+            for py_name in ("python", "python3", "pytest"):
+                py_cand = bin_dir / py_name
+                if py_cand.exists() and _venv_binary_confined(py_cand, venv_dir):
+                    trusted_runtime_roots.append(venv_dir)
+                    try:
+                        runtime_candidates.append(py_cand.resolve().parent.parent)
+                    except OSError as exc:
+                        logger.debug("Landlock venv %s resolve skipped (%s): %s", py_name, py_cand, exc)
+                    break
     for tr in trusted_runtime_roots:
         try:
             tr_res = tr.resolve()
@@ -1059,33 +1084,31 @@ def _venv_binary_confined(cand: Path, venv_base: Path) -> bool:
     )
 
 
-def resolve_confined_venv_command(
-    cmd: str,
-    sub_wd: str | Path,
-    *,
-    repo_wd: str | Path | None = None,
-    include_venv: bool | None = None,
+def _resolve_single_venv_segment(
+    segment: str,
+    sub_wd_path: Path,
+    root_path: Path | None,
+    include_venv: bool | None,
 ) -> tuple[str, bool, Path | None]:
-    """Rewrite a Python tool command to a confined .venv/bin/<tool> when safely present."""
-    bin_name = (cmd.strip().split() or [""])[0]
+    stripped = segment.lstrip()
+    lead_ws = segment[: len(segment) - len(stripped)]
+    bin_name = (stripped.split() or [""])[0]
     use_venv = (bin_name in _PYTHON_VENV_BINS) if include_venv is None else bool(include_venv)
     if not (use_venv and bin_name and re.fullmatch(r"[A-Za-z0-9._-]+", bin_name)):
-        return cmd, False, None
-    sub_wd_path = Path(sub_wd).expanduser()
+        return segment, False, None
     for venv_dir in (".venv", "venv"):
         venv_base = sub_wd_path / venv_dir
         if venv_base.is_symlink() or (venv_base / "bin").is_symlink():
             continue
         cand = venv_base / "bin" / bin_name
         if _venv_binary_confined(cand, venv_base):
-            exec_cmd = re.sub(
+            rewritten = re.sub(
                 r"^" + re.escape(bin_name) + r"(?=\s|$)",
                 f"./{venv_dir}/bin/{bin_name}",
-                cmd.lstrip(),
+                stripped,
                 count=1,
             )
-            return exec_cmd, True, sub_wd_path
-    root_path = Path(repo_wd).expanduser() if repo_wd is not None else None
+            return lead_ws + rewritten, True, sub_wd_path
     if root_path is not None and sub_wd_path.resolve() != root_path.resolve():
         for venv_dir in (".venv", "venv"):
             venv_base = root_path / venv_dir
@@ -1095,14 +1118,76 @@ def resolve_confined_venv_command(
             if _venv_binary_confined(cand, venv_base):
                 rel_exec = os.path.relpath(cand, sub_wd_path).replace("\\", "/")
                 if re.fullmatch(r"(?:\.\./){1,2}(?:\.venv|venv)/bin/[A-Za-z0-9._-]+", rel_exec):
-                    exec_cmd = re.sub(
+                    rewritten = re.sub(
                         r"^" + re.escape(bin_name) + r"(?=\s|$)",
                         rel_exec,
-                        cmd.lstrip(),
+                        stripped,
                         count=1,
                     )
-                    return exec_cmd, True, root_path
-    return cmd, False, None
+                    return lead_ws + rewritten, True, root_path
+    return segment, False, None
+
+
+def resolve_confined_venv_command(
+    cmd: str,
+    sub_wd: str | Path,
+    *,
+    repo_wd: str | Path | None = None,
+    include_venv: bool | None = None,
+) -> tuple[str, bool, Path | None]:
+    """Rewrite Python tool commands across pipeline segments to confined .venv/bin/<tool> when safely present."""
+    sub_wd_path = Path(sub_wd).expanduser()
+    root_path = Path(repo_wd).expanduser() if repo_wd is not None else None
+    segments = _split_shell_segments(cmd)
+    if len(segments) <= 1:
+        rewritten, bound, vroot = _resolve_single_venv_segment(cmd, sub_wd_path, root_path, include_venv)
+        return rewritten, bound, vroot
+
+    # Multi-segment pipeline: rebuild preserving original shell operators.
+    any_bound = False
+    resolved_root: Path | None = None
+    # Only rewrite segments outside quotes cleanly by matching _split_shell_segments when unquoted
+    out_parts: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    seg_start = 0
+    i = 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if escaped:
+            escaped = False
+        elif ch == "\\" and not in_single:
+            escaped = True
+        elif ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single and not in_double:
+            op = None
+            if cmd.startswith(("&&", "||"), i):
+                op = cmd[i : i + 2]
+            elif ch in ("|", ";"):
+                op = ch
+            if op is not None:
+                seg_text = cmd[seg_start:i]
+                rw, bound, vroot = _resolve_single_venv_segment(seg_text, sub_wd_path, root_path, include_venv)
+                if bound:
+                    any_bound = True
+                    resolved_root = resolved_root or vroot
+                out_parts.append(rw)
+                out_parts.append(op)
+                i += len(op)
+                seg_start = i
+                continue
+        i += 1
+    tail_seg = cmd[seg_start:]
+    rw_tail, bound_tail, vroot_tail = _resolve_single_venv_segment(tail_seg, sub_wd_path, root_path, include_venv)
+    if bound_tail:
+        any_bound = True
+        resolved_root = resolved_root or vroot_tail
+    out_parts.append(rw_tail)
+    return ("".join(out_parts) if any_bound else cmd), any_bound, resolved_root
 
 
 def _run_one(
@@ -1196,6 +1281,9 @@ def run_verifications(agent: Any, contract: Any) -> VerificationReport:
         per_cmd = _per_cmd_timeout(agent)
         budget = _total_budget(agent)
         workdir = _workdir(agent)
+        from .git_state import resolve_git_root as _resolve_git_root
+
+        repo_wd = _resolve_git_root(workdir)
         cap = _output_cap()
         spent = 0.0
         for c in verifiable:
@@ -1207,7 +1295,9 @@ def run_verifications(agent: Any, contract: Any) -> VerificationReport:
                 ))
                 continue
             remaining = max(1.0, min(per_cmd, budget - spent))
-            exec_cmd, venv_bound, venv_root = resolve_confined_venv_command(c.verify_cmd, workdir)
+            exec_cmd, venv_bound, venv_root = resolve_confined_venv_command(
+                c.verify_cmd, workdir, repo_wd=repo_wd
+            )
             r = _run_one(
                 c.id,
                 exec_cmd,

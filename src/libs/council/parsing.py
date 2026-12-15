@@ -153,6 +153,33 @@ _DEFAULT_USER_AGREEMENT_RISK = "Agreement is not evidence; weigh correctness abo
 _DEFAULT_COUNTERARGUMENT = "The opposite recommendation may hold if a load-bearing assumption is wrong."
 
 
+def _coerce_verification_requests(raw: Any) -> list[dict[str, str]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, str]] = []
+    for idx, item in enumerate(raw):
+        if isinstance(item, dict):
+            instr = as_text(item.get("instruction") or item.get("check") or item.get("claim"), default="")
+            if not instr:
+                continue
+            out.append({
+                "id": as_text(item.get("id"), default=f"VR{idx + 1}"),
+                "target": as_text(item.get("target") or item.get("file"), default=""),
+                "check_type": as_text(item.get("check_type") or item.get("type"), default="runtime"),
+                "instruction": instr,
+                "falsifies": as_text(item.get("falsifies"), default=""),
+            })
+        elif isinstance(item, str) and item.strip():
+            out.append({
+                "id": f"VR{idx + 1}",
+                "target": "",
+                "check_type": "runtime",
+                "instruction": item.strip(),
+                "falsifies": "",
+            })
+    return out
+
+
 def _coerce_findings(raw: Any) -> list[dict[str, Any]]:
     """Normalize structured critic findings without dropping valid evidence entries."""
     if not isinstance(raw, list):
@@ -251,6 +278,8 @@ def coerce_deliberator(
         "key_points": as_list(p.get("key_points")) or ([lens] if lens else []),
         "sources": as_list(p.get("sources")),
         "findings": _coerce_findings(p.get("findings")),
+        "verification_requests": _coerce_verification_requests(p.get("verification_requests")),
+        "checked_and_clear": as_list(p.get("checked_and_clear")),
         "grounded_citations": valid_citations,
         "fabricated_citations": fabricated_citations,
         "veto": veto_raw,

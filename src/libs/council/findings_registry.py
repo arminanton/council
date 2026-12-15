@@ -1,0 +1,333 @@
+"""Persistent per-project Findings & Resolutions Registry for Council v2.0.
+
+Stores every finding ever surfaced per repository in that project's SQLite
+``ledger.db`` (and exports a human-readable ``findings.json`` mirror) so
+subsequent Council runs know which issues are ``FIXED``, ``ACCEPTED_TRADEOFF``,
+``NOT_APPLICABLE``, or ``DEFERRED_NON_BLOCKING`` and do not re-flag resolved
+items unless current code or tests prove persistence or regression.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+
+def init_findings_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS findings_registry (
+            id TEXT PRIMARY KEY,
+            project_root TEXT NOT NULL,
+            finding_key TEXT NOT NULL,
+            title TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            status TEXT NOT NULL,
+            file_path TEXT NOT NULL DEFAULT '',
+            symbol_or_category TEXT NOT NULL DEFAULT '',
+            decision_adr_id TEXT NOT NULL DEFAULT '',
+            commit_sha TEXT NOT NULL DEFAULT '',
+            regression_test TEXT NOT NULL DEFAULT '',
+            resolution_summary TEXT NOT NULL DEFAULT '',
+            autonomous_decision_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_findings_project_key "
+        "ON findings_registry(project_root, finding_key)"
+    )
+
+
+def compute_finding_key(
+    *,
+    file_path: str = "",
+    symbol_or_category: str = "",
+    title: str = "",
+    explicit_id: str = "",
+) -> str:
+    norm_file = (file_path or "").strip().replace("\\", "/")
+    norm_cat = re.sub(r"[^a-z0-9_]+", "_", (symbol_or_category or "").strip().lower()).strip("_")
+    norm_title = re.sub(r"\s+", " ", (title or "").strip().lower())[:140]
+    seed = f"{norm_file}|{norm_cat}|{norm_title or explicit_id}"
+    return hashlib.sha256(seed.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+_VALID_STATUSES = frozenset({
+    "OPEN",
+    "FIXED",
+    "ACCEPTED_TRADEOFF",
+    "NOT_APPLICABLE",
+    "DEFERRED_NON_BLOCKING",
+})
+
+
+def upsert_finding_resolution(
+    db_path: Path,
+    *,
+    project_root: str,
+    finding_key: str,
+    title: str,
+    severity: str = "warning",
+    status: str = "OPEN",
+    file_path: str = "",
+    symbol_or_category: str = "",
+    decision_adr_id: str = "",
+    commit_sha: str = "",
+    regression_test: str = "",
+    resolution_summary: str = "",
+    autonomous_decision: dict[str, Any] | None = None,
+    findings_json_path: Path | None = None,
+) -> dict[str, Any]:
+    norm_status = str(status or "OPEN").strip().upper()
+    if norm_status not in _VALID_STATUSES:
+        norm_status = "OPEN"
+    now_iso = datetime.now(UTC).isoformat()
+    row_id = hashlib.sha256(f"{project_root}\0{finding_key}".encode()).hexdigest()[:12]
+    dec_json = json.dumps(autonomous_decision or {}, ensure_ascii=False, sort_keys=True)
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None) as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=15000;")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            init_findings_table(conn)
+            conn.execute(
+                """
+                INSERT INTO findings_registry (
+                    id, project_root, finding_key, title, severity, status,
+                    file_path, symbol_or_category, decision_adr_id, commit_sha,
+                    regression_test, resolution_summary, autonomous_decision_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_root, finding_key) DO UPDATE SET
+                    title=excluded.title,
+                    severity=excluded.severity,
+                    status=excluded.status,
+                    file_path=CASE WHEN excluded.file_path != '' THEN excluded.file_path ELSE findings_registry.file_path END,
+                    symbol_or_category=CASE WHEN excluded.symbol_or_category != '' THEN excluded.symbol_or_category ELSE findings_registry.symbol_or_category END,
+                    decision_adr_id=CASE WHEN excluded.decision_adr_id != '' THEN excluded.decision_adr_id ELSE findings_registry.decision_adr_id END,
+                    commit_sha=CASE WHEN excluded.commit_sha != '' THEN excluded.commit_sha ELSE findings_registry.commit_sha END,
+                    regression_test=CASE WHEN excluded.regression_test != '' THEN excluded.regression_test ELSE findings_registry.regression_test END,
+                    resolution_summary=CASE WHEN excluded.resolution_summary != '' THEN excluded.resolution_summary ELSE findings_registry.resolution_summary END,
+                    autonomous_decision_json=CASE WHEN excluded.autonomous_decision_json != '{}' THEN excluded.autonomous_decision_json ELSE findings_registry.autonomous_decision_json END,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    row_id,
+                    project_root,
+                    finding_key,
+                    title[:400],
+                    str(severity or "warning").lower(),
+                    norm_status,
+                    file_path[:300],
+                    symbol_or_category[:120],
+                    decision_adr_id[:64],
+                    commit_sha[:64],
+                    regression_test[:300],
+                    resolution_summary[:1000],
+                    dec_json,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    if findings_json_path is not None:
+        export_findings_json(db_path, project_root=project_root, out_path=findings_json_path)
+    return {"id": row_id, "finding_key": finding_key, "status": norm_status}
+
+
+def record_findings_from_adjudication(
+    db_path: Path,
+    *,
+    project_root: str,
+    arbiter_verdict: dict[str, Any],
+    deliberations: list[dict[str, Any]],
+    decision_id: str,
+    commit_sha: str = "",
+    stage0_passed: bool = False,
+    findings_json_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Persist critic findings and autonomous Arbiter dispositions into the registry."""
+    # Map finding ID -> critic finding metadata
+    by_id: dict[str, dict[str, Any]] = {}
+    for d in deliberations:
+        if not isinstance(d, dict):
+            continue
+        for f in d.get("findings") or []:
+            if isinstance(f, dict) and f.get("id"):
+                by_id[str(f["id"])] = f
+
+    auto_by_id: dict[str, dict[str, Any]] = {}
+    for ad in arbiter_verdict.get("autonomous_decisions") or []:
+        if isinstance(ad, dict) and ad.get("finding_id"):
+            auto_by_id[str(ad["finding_id"])] = ad
+
+    recorded: list[dict[str, Any]] = []
+    # Reconcile finding_dispositions
+    for fd in arbiter_verdict.get("finding_dispositions") or []:
+        if not isinstance(fd, dict):
+            continue
+        fid = str(fd.get("id") or "").strip()
+        disp = str(fd.get("disposition") or "").strip().upper()
+        meta = by_id.get(fid, {})
+        auto = auto_by_id.get(fid, {})
+        auto_status = str(auto.get("status") or "").strip().upper()
+        if auto_status in _VALID_STATUSES:
+            status = auto_status
+        elif disp == "CONFIRMED_BLOCKER":
+            status = "FIXED" if (stage0_passed and str(arbiter_verdict.get("verdict") or "").lower() == "allow") else "OPEN"
+        elif disp == "CONFIRMED_WARNING":
+            status = "DEFERRED_NON_BLOCKING"
+        elif disp == "FALSE_POSITIVE_WITH_EVIDENCE":
+            status = "NOT_APPLICABLE"
+        else:
+            status = "DEFERRED_NON_BLOCKING"
+
+        title = str(meta.get("claim") or fd.get("evidence") or fid)[:300]
+        fkey = compute_finding_key(
+            file_path=str(meta.get("file") or ""),
+            symbol_or_category=str(meta.get("category") or fid),
+            title=title,
+            explicit_id=fid,
+        )
+        recorded.append(
+            upsert_finding_resolution(
+                db_path,
+                project_root=project_root,
+                finding_key=fkey,
+                title=title,
+                severity=str(meta.get("severity") or ("blocker" if disp == "CONFIRMED_BLOCKER" else "warning")),
+                status=status,
+                file_path=str(meta.get("file") or ""),
+                symbol_or_category=str(meta.get("category") or fid),
+                decision_adr_id=decision_id,
+                commit_sha=commit_sha,
+                regression_test=str(meta.get("verified_by") or ""),
+                resolution_summary=str(auto.get("detailed_rationale") or fd.get("evidence") or "")[:800],
+                autonomous_decision=auto,
+                findings_json_path=None,
+            )
+        )
+
+    # Also persist any standalone autonomous_decisions not in finding_dispositions
+    for fid, auto in auto_by_id.items():
+        if any(r.get("finding_key") == compute_finding_key(explicit_id=fid) for r in recorded):
+            continue
+        meta = by_id.get(fid, {})
+        title = str(auto.get("problem_statement") or meta.get("claim") or fid)[:300]
+        fkey = compute_finding_key(
+            file_path=str(meta.get("file") or ""),
+            symbol_or_category=str(meta.get("category") or fid),
+            title=title,
+            explicit_id=fid,
+        )
+        recorded.append(
+            upsert_finding_resolution(
+                db_path,
+                project_root=project_root,
+                finding_key=fkey,
+                title=title,
+                severity=str(meta.get("severity") or "warning"),
+                status=str(auto.get("status") or "DEFERRED_NON_BLOCKING"),
+                file_path=str(meta.get("file") or ""),
+                symbol_or_category=str(meta.get("category") or fid),
+                decision_adr_id=decision_id,
+                commit_sha=commit_sha,
+                regression_test=str(meta.get("verified_by") or ""),
+                resolution_summary=str(auto.get("detailed_rationale") or "")[:800],
+                autonomous_decision=auto,
+                findings_json_path=None,
+            )
+        )
+
+    # If final verdict is allow and Stage 0 passed, mark any previously OPEN findings for touched files FIXED
+    if stage0_passed and str(arbiter_verdict.get("verdict") or "").strip().lower() == "allow":
+        with sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None) as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=15000;")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                init_findings_table(conn)
+                conn.execute(
+                    "UPDATE findings_registry SET status='FIXED', decision_adr_id=?, commit_sha=?, updated_at=? "
+                    "WHERE project_root=? AND status='OPEN'",
+                    (decision_id, commit_sha[:64], datetime.now(UTC).isoformat(), project_root),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    if findings_json_path is not None:
+        export_findings_json(db_path, project_root=project_root, out_path=findings_json_path)
+    return recorded
+
+
+def query_prior_findings(
+    db_path: Path,
+    *,
+    project_root: str,
+    files: list[str] | None = None,
+    limit: int = 40,
+) -> list[dict[str, Any]]:
+    if not db_path.is_file():
+        return []
+    with sqlite3.connect(str(db_path), timeout=15.0) as conn:
+        conn.row_factory = sqlite3.Row
+        init_findings_table(conn)
+        rows = conn.execute(
+            "SELECT id, project_root, finding_key, title, severity, status, file_path, "
+            "symbol_or_category, decision_adr_id, commit_sha, regression_test, resolution_summary, updated_at "
+            "FROM findings_registry WHERE project_root = ? ORDER BY updated_at DESC LIMIT ?",
+            (project_root, max(1, int(limit))),
+        ).fetchall()
+    items = [dict(r) for r in rows]
+    if files:
+        fset = {f.strip().replace("\\", "/") for f in files if f}
+        # Prioritize matching-file findings first, then recent project-wide decisions
+        matched = [it for it in items if it.get("file_path") in fset]
+        other = [it for it in items if it.get("file_path") not in fset]
+        items = matched + other[: max(0, limit - len(matched))]
+    return items[:limit]
+
+
+def export_findings_json(db_path: Path, *, project_root: str, out_path: Path) -> None:
+    items = query_prior_findings(db_path, project_root=project_root, limit=500)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"project_root": project_root, "findings": items}, indent=2), encoding="utf-8")
+    os.replace(tmp, out_path)
+
+
+def format_prior_findings_block(findings: list[dict[str, Any]]) -> str:
+    if not findings:
+        return ""
+    lines = [
+        "[PRIOR FINDINGS & RESOLUTIONS REGISTRY]",
+        (
+            "Rule: Do NOT re-report FIXED, ACCEPTED_TRADEOFF, or NOT_APPLICABLE entries UNLESS "
+            "current code or tests in the dossier prove the defect still persists or regressed "
+            "(in which case cite the exact current file:line proving persistence)."
+        ),
+    ]
+    for it in findings[:25]:
+        loc = it.get("file_path") or "(repo)"
+        lines.append(
+            f"- [{it.get('status')}] {loc} ({it.get('symbol_or_category') or it.get('id')}): "
+            f"{it.get('title')} — resolution: {it.get('resolution_summary') or 'recorded'} "
+            f"(ADR={it.get('decision_adr_id') or '-'}, commit={it.get('commit_sha') or '-'})"
+        )
+    return "\n".join(lines)

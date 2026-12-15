@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Council REST API
-  version: "1.2.0"
+  version: "2.0.0"
   description: |
     Durable, adversarial preflight and decision review for autonomous agents.
     Every `/v1/council/{tool}` call delegates to the durable Council daemon

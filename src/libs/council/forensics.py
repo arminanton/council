@@ -1,0 +1,292 @@
+"""Deterministic 0-token Provenance & Citation/Quote Forensic Verifier (Council v2.0).
+
+Replaces the 3 to 5 LLM forensic-auditor subagents completely:
+  - Programmatically validates every ``file:line`` and ``file:start-end`` citation
+    in ``grounded_citations[]`` and ``findings[]`` against the files on disk.
+  - Verifies ``evidence_quote`` substrings against the cited lines (distinguishing
+    exact verbatim match, whitespace-only ``MINOR_CITATION_SLIP``, and invented
+    ``FABRICATED_CITATION``).
+  - Cross-checks Stage 0 counts mentioned in critic claims/evidence against
+    ``stage0_report`` receipts (preventing hallucinated test counts).
+  - Validates Stage 2 Verifier manifest entries (``CONFIRMED_PASS`` / ``CONFIRMED_DEFECT``)
+    against the Verifier's ``tmux``/tool log and artifact paths on disk.
+  - Emits ``critic_session_audits`` entries ready for ``adjudicate_verdicts``.
+"""
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from .parsing import validate_grounded_citations
+
+_LINE_REF_RE = re.compile(r"^([^\s:]+):(\d+)(?:-(\d+))?$")
+_TEST_COUNT_RE = re.compile(r"\b(\d+)\s+passed\b", re.IGNORECASE)
+_SKIP_COUNT_RE = re.compile(r"\b(\d+)\s+skipped\b", re.IGNORECASE)
+
+
+def _normalize_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip())
+
+
+def _read_file_lines(path: Path) -> list[str] | None:
+    if not path.is_file():
+        return None
+    try:
+        raw = path.read_bytes()
+        if b"\x00" in raw[:4096]:
+            return None
+        return raw.decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+
+def _check_quote_against_file(
+    repo: Path,
+    rel_file: str,
+    line_spec: int | str,
+    quote: str,
+) -> tuple[str, str]:
+    """Return ``(status, detail)`` where status in ``{'ok', 'minor_slip', 'fabricated', 'unchecked'}``."""
+    if not rel_file:
+        return "unchecked", ""
+    target = (repo / rel_file) if not os.path.isabs(rel_file) else Path(rel_file)
+    try:
+        target = target.resolve()
+        repo_res = repo.resolve()
+        if not target.is_relative_to(repo_res):
+            return "fabricated", f"path outside repo: {rel_file}"
+    except (OSError, ValueError):
+        return "fabricated", f"invalid path: {rel_file}"
+
+    lines = _read_file_lines(target)
+    if lines is None:
+        return "fabricated", f"missing or unreadable file: {rel_file}"
+    total = len(lines)
+
+    start_ln = 1
+    end_ln = total
+    if isinstance(line_spec, int) and line_spec > 0:
+        if line_spec > total:
+            return "fabricated", f"line {line_spec} out of bounds for {rel_file} ({total} lines)"
+        start_ln = max(1, line_spec - 3)
+        end_ln = min(total, line_spec + 12)
+    elif isinstance(line_spec, str) and line_spec.strip():
+        m = re.match(r"^(\d+)(?:-(\d+))?$", line_spec.strip())
+        if m:
+            s = int(m.group(1))
+            e = int(m.group(2) or s)
+            if s < 1 or e < s or e > total:
+                return "fabricated", f"line range {line_spec} out of bounds for {rel_file} ({total} lines)"
+            start_ln = max(1, s - 3)
+            end_ln = min(total, e + 12)
+
+    q = (quote or "").strip()
+    if not q or len(q) < 4:
+        return "ok", ""
+
+    window = "\n".join(lines[start_ln - 1 : end_ln])
+    if q in window:
+        return "ok", ""
+    if _normalize_ws(q) in _normalize_ws(window):
+        return "minor_slip", f"whitespace normalization slip at {rel_file}:{line_spec}"
+
+    # Check whole file for off-by-N line-number slip vs truly invented quote
+    full_text = "\n".join(lines)
+    if q in full_text or _normalize_ws(q) in _normalize_ws(full_text):
+        return "minor_slip", f"quote found elsewhere in {rel_file} (line-number off-by-N slip vs {line_spec})"
+
+    return "fabricated", f"quote not found in {rel_file}: {q[:80]!r}"
+
+
+def _extract_stage0_counts(stage0_report: dict[str, Any]) -> tuple[set[int], set[int]]:
+    passed_nums: set[int] = set()
+    skipped_nums: set[int] = set()
+    for r in stage0_report.get("receipts") or []:
+        if not isinstance(r, dict):
+            continue
+        blob = f"{r.get('stdout_tail', '')}\n{r.get('stderr_tail', '')}"
+        for m in _TEST_COUNT_RE.finditer(blob):
+            passed_nums.add(int(m.group(1)))
+        for m in _SKIP_COUNT_RE.finditer(blob):
+            skipped_nums.add(int(m.group(1)))
+    return passed_nums, skipped_nums
+
+
+def audit_verifier_manifest(
+    verifier_result: dict[str, Any] | None,
+    *,
+    verifier_log_path: str | Path | None = None,
+    repo_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Verify Stage 2 Verifier manifest claims against real log and artifact files."""
+    if not verifier_result:
+        return {"ok": True, "issues": [], "verified_entries": 0}
+    log_text = ""
+    lp = Path(verifier_log_path) if verifier_log_path else (
+        Path(verifier_result["log_path"]) if verifier_result.get("log_path") else None
+    )
+    if lp and lp.is_file():
+        try:
+            log_text = lp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            log_text = ""
+    manifest = verifier_result.get("manifest") or []
+    issues: list[str] = []
+    verified = 0
+    root = Path(repo_root).expanduser().resolve() if repo_root else None
+
+    for item in manifest:
+        if not isinstance(item, dict):
+            continue
+        rid = str(item.get("request_id") or item.get("id") or "?")
+        st = str(item.get("status") or "").strip().upper()
+        for ap in item.get("artifact_paths") or []:
+            ap_str = str(ap or "").strip()
+            if not ap_str:
+                continue
+            cand = Path(ap_str)
+            if not cand.is_absolute() and root is not None:
+                cand = root / cand
+            if not cand.exists():
+                issues.append(f"Verifier {rid}: missing artifact_path {ap_str}")
+        if st in ("CONFIRMED_PASS", "CONFIRMED_DEFECT"):
+            excerpt = str(item.get("observed_excerpt") or "").strip()
+            if log_text and excerpt and _normalize_ws(excerpt[:80]) not in _normalize_ws(log_text):
+                issues.append(f"Verifier {rid}: observed_excerpt not found in verifier log")
+            else:
+                verified += 1
+
+    if verifier_result.get("stall_status") == "VERIFIER_STALLED":
+        issues.append(f"Verifier stalled: {verifier_result.get('stall_reason', '')}")
+    return {"ok": len(issues) == 0, "issues": issues, "verified_entries": verified}
+
+
+def audit_critics_and_verifier(
+    *,
+    deliberations: list[dict[str, Any]],
+    repo_root: str | Path,
+    stage0_report: dict[str, Any] | None = None,
+    verifier_result: dict[str, Any] | None = None,
+    verifier_log_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run deterministic 0-token forensics over all critics and Stage 2 Verifier."""
+    repo = Path(repo_root).expanduser().resolve()
+    s0 = stage0_report or {}
+    valid_receipt_ids = {str(r) for r in (s0.get("valid_receipt_ids") or []) if str(r).strip()}
+    diff_files = {str(f) for f in (s0.get("diff_files") or []) if str(f).strip()}
+    expected_passed, expected_skipped = _extract_stage0_counts(s0)
+
+    audits: list[dict[str, Any]] = []
+    for d in deliberations:
+        if not isinstance(d, dict):
+            continue
+        persona = str(d.get("persona") or d.get("role") or "critic")
+        flaws: list[str] = []
+        status = "CLEAN"
+        reliability = "high"
+        session_ok = True
+
+        if d.get("error"):
+            err = str(d.get("error"))
+            if "timed out" in err.lower() or "timeout" in err.lower():
+                status = "TIMED_OUT"
+            else:
+                status = "TOOL_ERROR"
+            reliability = "low"
+            session_ok = False
+            flaws.append(f"critic execution error: {err[:160]}")
+
+        elif not d.get("parse_ok", True):
+            status = "TOOL_ERROR"
+            reliability = "low"
+            session_ok = False
+            flaws.append("critic returned schema-invalid or unparseable JSON")
+
+        # Validate grounded_citations against files on disk
+        raw_cits = [str(c) for c in (d.get("grounded_citations") or []) if str(c).strip()]
+        if raw_cits:
+            _valid, fab = validate_grounded_citations(
+                raw_cits,
+                valid_receipt_ids=valid_receipt_ids,
+                diff_files=diff_files,
+                repo_root=str(repo),
+            )
+            if fab:
+                status = "FABRICATED_CITATION"
+                reliability = "low"
+                session_ok = False
+                flaws.append(f"invalid/out-of-bounds grounded_citations: {', '.join(fab[:4])}")
+        if d.get("fabricated_citations"):
+            status = "FABRICATED_CITATION"
+            reliability = "low"
+            session_ok = False
+            flaws.append(f"pre-detected fabricated_citations: {', '.join(str(x) for x in d['fabricated_citations'][:4])}")
+
+        # Validate structured findings' file/line/evidence_quote against disk
+        for f in d.get("findings") or []:
+            if not isinstance(f, dict):
+                continue
+            fpath = str(f.get("file") or "").strip()
+            fline = f.get("line", "")
+            fquote = str(f.get("evidence_quote") or "").strip()
+            fsev = str(f.get("severity") or "warning").strip().lower()
+            if fpath:
+                q_stat, q_detail = _check_quote_against_file(repo, fpath, fline, fquote)
+                if q_stat == "fabricated":
+                    if fsev == "blocker" or status == "CLEAN":
+                        status = "FABRICATED_CITATION"
+                        reliability = "low"
+                        session_ok = False
+                    flaws.append(f"{f.get('id', '?')}: {q_detail}")
+                elif q_stat == "minor_slip":
+                    if status == "CLEAN":
+                        status = "MINOR_CITATION_SLIP"
+                        reliability = "medium"
+                    flaws.append(f"{f.get('id', '?')}: {q_detail}")
+
+        # Cross-check cited pytest counts against Stage 0 receipts
+        if expected_passed:
+            text_blob = "\n".join([
+                str(d.get("claim") or ""),
+                *(str(x) for x in (d.get("evidence") or [])),
+            ])
+            for m in _TEST_COUNT_RE.finditer(text_blob):
+                cnt = int(m.group(1))
+                if cnt not in expected_passed:
+                    status = "FABRICATED_CITATION"
+                    reliability = "low"
+                    session_ok = False
+                    flaws.append(
+                        f"cited {cnt} passed tests, contradicting Stage 0 receipts {sorted(expected_passed)}"
+                    )
+            if expected_skipped:
+                for m in _SKIP_COUNT_RE.finditer(text_blob):
+                    scnt = int(m.group(1))
+                    if scnt not in expected_skipped:
+                        status = "FABRICATED_CITATION"
+                        reliability = "low"
+                        session_ok = False
+                        flaws.append(
+                            f"cited {scnt} skipped tests, contradicting Stage 0 receipts {sorted(expected_skipped)}"
+                        )
+
+        audits.append({
+            "persona": persona,
+            "reliability": reliability,
+            "status": status,
+            "session_ok": session_ok,
+            "flaws": flaws,
+        })
+
+    verifier_audit = audit_verifier_manifest(
+        verifier_result,
+        verifier_log_path=verifier_log_path,
+        repo_root=repo,
+    )
+    return {
+        "critic_session_audits": audits,
+        "verifier_audit": verifier_audit,
+        "all_clean": all(a["session_ok"] for a in audits) and verifier_audit["ok"],
+    }

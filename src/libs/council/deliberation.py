@@ -18,9 +18,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import deception, ledger, parsing, prompts, slop_scan
+from . import deception, dossier, findings_registry, forensics, ledger, parsing, prompts, slop_scan
 from .client import call_model
-from .config import builder_model_name, load_config, model_family, runtime_provider
+from .config import builder_model_name, load_config, model_family, resolve_budget_profile_models, runtime_provider
 from .git_state import (
     _git,
     compute_git_state_hash,
@@ -390,10 +390,14 @@ def _resolve_lane(persona: str, kind: str, meta: dict[str, Any], default_provide
     kind_key = "ARBITER" if kind == "arbiter" else "DELIBERATOR"
     prov = prov or _os.environ.get(f"COUNCIL_{kind_key}_PROVIDER", "").strip() or None
     mdl = mdl or _os.environ.get(f"COUNCIL_{kind_key}_MODEL", "").strip() or None
-    placeholders = {"", "offline", "offline-same-model", "default", "same-model", "auto"}
+    placeholders = {"", "offline", "offline-same-model", "default", "same-model", "auto", "inherit"}
     if mdl and mdl.lower() in placeholders:
         mdl = None
-    return (prov or default_provider, mdl or default_model)
+    eff_prov = prov or default_provider
+    eff_default_mdl = default_model
+    if (not eff_default_mdl or eff_default_mdl.strip().lower() in placeholders) and eff_prov != "offline":
+        eff_default_mdl = resolve_budget_profile_models()["arbiter" if kind == "arbiter" else "deliberator"]
+    return (eff_prov, mdl or eff_default_mdl)
 
 
 def _deliberator_output(
@@ -1131,6 +1135,23 @@ def run_stage0_ground_truth(
             rec_dict["trusted"] = True
             receipts.append(rec_dict)
 
+    # 4b. Diff-scoped static checks (ruff, mypy, cargo clippy) at 0 LLM tokens
+    static_checks_enabled = os.environ.get("COUNCIL_STAGE0_STATIC_CHECKS", "1").strip().lower() not in {"0", "false", "no", "off"}
+    static_notes: list[str] = []
+    if run_autocheck and autocheck_enabled and static_checks_enabled and wd is not None and wd.is_dir() and (effective_diff or diff_files_list):
+        try:
+            from .autocheck import run_diff_scoped_static_checks
+
+            static_res = run_diff_scoped_static_checks(str(wd), effective_diff, diff_files_list)
+            for srec in static_res.get("receipts") or []:
+                receipts.append(srec)
+            for derr in static_res.get("diff_errors") or []:
+                if derr not in stage0_blockers:
+                    stage0_blockers.append(derr)
+            static_notes = list(static_res.get("preexisting_notes") or [])
+        except Exception as exc:
+            logger.debug("stage0 diff-scoped static checks skipped: %s", exc)
+
     # 5. Browser probe when UI files changed and COUNCIL_UI_URL or ui_url is configured.
     ui_changed = slop_scan.is_ui_diff(effective_diff, diff_files_list)
     eff_ui_url = (ui_url or "").strip() or os.environ.get("COUNCIL_UI_URL", "").strip()
@@ -1215,6 +1236,7 @@ def run_stage0_ground_truth(
         "required_categories": required_categories,
         "ui_changed": ui_changed,
         "ui_unverified": ui_unverified,
+        "static_notes": static_notes,
         "stage0_blockers": stage0_blockers,
         "stage0_all_passed": stage0_all_passed,
     }
@@ -2695,6 +2717,8 @@ def prepare_blind_envelope(
         stage0_sections.append(f"FULL UNTRUNCATED DIFF FILE: {stage0_data['full_diff_path']}")
     if receipt_block:
         stage0_sections.append(receipt_block)
+    for sn in (stage0_data.get("static_notes") or []):
+        stage0_sections.append(f"STATIC ANALYSIS NOTE: {sn}")
     if not stage0_data.get("ui_changed") and any(
         "skipped" in str(r.get("stdout_tail") or "").lower()
         for r in (stage0_data.get("receipts") or [])
@@ -2715,10 +2739,31 @@ def prepare_blind_envelope(
     else:
         envelope_diff = raw_real_diff
 
+    prior_findings_block = ""
+    try:
+        prior_items = findings_registry.query_prior_findings(
+            ledger.project_db_path(eff_repo),
+            project_root=eff_repo,
+            files=list(stage0_data.get("diff_files") or []),
+            limit=30,
+        )
+        prior_findings_block = findings_registry.format_prior_findings_block(prior_items)
+    except Exception as exc:
+        logger.debug("prior findings lookup skipped: %s", exc)
+
+    dossier_info = dossier.build_ground_truth_dossier(
+        repo_root=eff_repo,
+        diff_text=envelope_diff,
+        diff_files=list(stage0_data.get("diff_files") or []),
+        stage0_block=stage0_block,
+        prior_findings_block=prior_findings_block,
+    )
+    combined_stage0_block = dossier_info["text"] or stage0_block
+
     deliberator_context = prompts.build_blind_envelope(
         objective_or_spec=eff_spec,
         real_diff=envelope_diff,
-        stage0_block=stage0_block,
+        stage0_block=combined_stage0_block,
         builder_claim=context,
         blind=blind,
         full_diff_path=str(stage0_data.get("full_diff_path") or ""),
@@ -2924,19 +2969,33 @@ def adjudicate_verdicts(
     roster = load_effective_roster()
     panels = load_effective_panels()
 
+    if isinstance(critic_verdicts, dict):
+        normalized_critics: list[Any] = [
+            {"persona": k, **v} if isinstance(v, dict) else v
+            for k, v in critic_verdicts.items()
+        ]
+    else:
+        normalized_critics = list(critic_verdicts or [])
+
     deliberations: list[dict[str, Any]] = []
-    for idx, item in enumerate(critic_verdicts or []):
+    for idx, item in enumerate(normalized_critics):
         if isinstance(item, dict):
             raw_text = json.dumps(item, ensure_ascii=False, default=str)
-            parsed = item
-            raw_persona = str(item.get("persona") or f"critic_{idx + 1}")
+            parsed = dict(item)
+            if isinstance(parsed.get("verdict"), str):
+                v_map = {"approve": "allow", "reject": "deny", "revise": "conditional"}
+                parsed["verdict"] = v_map.get(parsed["verdict"].strip().lower(), parsed["verdict"])
+            raw_persona = str(parsed.get("persona") or f"critic_{idx + 1}")
             persona = _canonicalize_persona(raw_persona, roster)
-            role = str(item.get("role") or persona.title())
-            lens = str(item.get("lens") or "")
-            model = str(item.get("model") or "subagent")
+            role = str(parsed.get("role") or persona.title())
+            lens = str(parsed.get("lens") or "")
+            model = str(parsed.get("model") or "subagent")
         else:
             raw_text = str(item)
             parsed = parsing.extract_json_object(raw_text)
+            if isinstance(parsed, dict) and isinstance(parsed.get("verdict"), str):
+                v_map = {"approve": "allow", "reject": "deny", "revise": "conditional"}
+                parsed["verdict"] = v_map.get(parsed["verdict"].strip().lower(), parsed["verdict"])
             p_dict = parsed if isinstance(parsed, dict) else {}
             raw_persona = str(p_dict.get("persona") or f"critic_{idx + 1}")
             persona = _canonicalize_persona(raw_persona, roster)
@@ -3139,6 +3198,15 @@ def adjudicate_verdicts(
     if arbiter_profile != "true_ceo" and (norm_panel.lower() == "auto" or resolved_panel_name in {"ceo_gate", "ship_gate", "ship_gate_audited", "auto"}):
         forensic_error = f"Gate panel '{resolved_panel_name}' requires arbiter_profile='true_ceo' (got '{arbiter_profile}')"
     elif arbiter_profile == "true_ceo":
+        auto_forensics_used = False
+        if critic_session_audits is None:
+            auto_res = forensics.audit_critics_and_verifier(
+                deliberations=deliberations,
+                repo_root=eff_repo,
+                stage0_report=stage0_data,
+            )
+            critic_session_audits = auto_res["critic_session_audits"]
+            auto_forensics_used = True
         if not critic_session_audits:
             forensic_error = "Missing mandatory critic_session_audits for true_ceo adjudication"
         else:

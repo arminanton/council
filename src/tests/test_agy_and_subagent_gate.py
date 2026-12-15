@@ -2698,7 +2698,7 @@ def test_daemon_session_isolation_runstore_and_stop_hook(tmp_path, monkeypatch):
         session_id="sess-b",
         ledger_dir=ledger_dir,
     )
-    with sqlite3.connect(str(ledger_dir / "ledger.db")) as conn:
+    with sqlite3.connect(str(ledger.project_db_path(str(tmp_path), ledger_dir=ledger_dir))) as conn:
         goal_rows = conn.execute("SELECT session_id, last_verdict FROM goals ORDER BY session_id").fetchall()
     assert goal_rows == [("sess-a", "allow"), ("sess-b", "deny")]
 
@@ -3241,7 +3241,7 @@ def test_batch_1q_quorum_hardening_ledger_json_browser_ssrf_and_desktop_trap(tmp
 
     # 4. ledger.record_decision never produces invalid truncated JSON when >50KB
     big_diff = "x" * 70000
-    ledger.record_decision(
+    rec_1q = ledger.record_decision(
         tool="gate",
         objective="Large payload check",
         result={
@@ -3255,7 +3255,7 @@ def test_batch_1q_quorum_hardening_ledger_json_browser_ssrf_and_desktop_trap(tmp
         git_state_hash="h-big",
         session_id="sess-1q",
     )
-    conn = sqlite3.connect(str(ledger.get_ledger_dir() / "ledger.db"))
+    conn = sqlite3.connect(rec_1q["db_path"])
     row = conn.execute("SELECT payload_json FROM decisions ORDER BY created_at DESC LIMIT 1").fetchone()
     conn.close()
     parsed_payload = json.loads(row[0])
@@ -3527,7 +3527,7 @@ def test_batch_1r_forensic_arbiter_stop_hook_subagent_and_veto_fixes(tmp_path, m
     assert adj["meta"].get("critic_session_audits") == audits
     adr_path = Path(adj["meta"]["ledger"]["adr_path"])
     assert "## Critic Session Forensic Audits" in adr_path.read_text()
-    conn = sqlite3.connect(str(ledger.get_ledger_dir() / "ledger.db"))
+    conn = sqlite3.connect(adj["meta"]["ledger"]["db_path"])
     wal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
     conn.close()
     assert str(wal_mode).lower() == "wal"
@@ -5042,7 +5042,7 @@ def test_batch_1y_remediation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     )
     assert Path(rec["adr_path"]).is_file()
     assert ledger.has_fresh_verdict(gh, project_root=str(r_dir)) is not None
-    with _sq.connect(ledger.get_ledger_dir() / "ledger.db") as _c:
+    with _sq.connect(rec["db_path"]) as _c:
         _c.execute("UPDATE decisions SET created_at = '2020-01-01T00:00:00+00:00'")
         _c.commit()
     assert ledger.has_fresh_verdict(gh, project_root=str(r_dir), max_age_seconds=3600) is None
@@ -5436,7 +5436,7 @@ def test_batch_1aa_remediation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
         session_id="sess-1aa",
     )
     assert rec_big["decision_id"]
-    with _sq.connect(str(ledger.get_ledger_dir() / "ledger.db")) as conn:
+    with _sq.connect(rec_big["db_path"]) as conn:
         raw_p = conn.execute("SELECT payload_json FROM decisions WHERE id=?", (rec_big["decision_id"],)).fetchone()[0]
     parsed_p = _json.loads(raw_p)
     assert parsed_p["truncated"] is True

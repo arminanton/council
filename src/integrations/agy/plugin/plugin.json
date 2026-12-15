@@ -1,0 +1,7 @@
+{
+  "name": "the-council",
+  "version": "2.0.0",
+  "displayName": "The Council",
+  "description": "Council v2.0: Stage 0 Ground-Truth Dossier, stateless zero-omission critics, 1 deep tmux+watchdog Verifier, 0-token deterministic forensics, autonomous Findings Registry & 5-section Decision ADRs, and per-project SQLite WAL ledgers.",
+  "logo": "./assets/logo.svg"
+}

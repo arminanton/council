@@ -59,7 +59,7 @@ logger = logging.getLogger(__name__)
 
 
 # Providers whose agent CLI can actually run tools for verification.
-_AGENT_PROVIDERS = {"copilot", "copilot-cli", "codex", "codex-cli"}
+_AGENT_PROVIDERS = {"copilot", "copilot-cli", "codex", "codex-cli", "agy", "antigravity"}
 
 
 def verification_enabled(provider: str | None, mode: str | None = None) -> bool:
@@ -86,29 +86,31 @@ def verification_enabled(provider: str | None, mode: str | None = None) -> bool:
 
 
 def choose_strategy(provider: str | None, *, workdir: str | None = None) -> str:
-    """Pick the verification strategy for a provider: 'agent', 'local_readonly', or 'search'.
+    """Pick the verification strategy for a provider: 'agent', 'deep_tmux', 'local_readonly', or 'search'.
 
-    - Explicit ``COUNCIL_VERIFIER_STRATEGY`` (e.g. ``local_readonly``) wins if set.
-    - 'agent' when the provider names a tool-capable CLI we can drive (copilot/
-      codex) AND that CLI is on PATH.
-    - 'local_readonly' for ``agy`` / ``antigravity`` or when an explicit local
-      ``workdir`` is supplied for single-provider local verification.
-    - otherwise 'search' (universal web-evidence verification of open items).
+    - Explicit ``COUNCIL_VERIFIER_STRATEGY`` wins if set ('agent', 'deep_tmux', 'local_readonly', 'search').
+    - 'agent' when the provider names copilot/codex AND that CLI is on PATH.
+    - 'local_readonly' for ``agy`` / ``antigravity`` (preserving deterministic Stage 2 baseline) or explicit local ``workdir``.
+    - otherwise 'search'.
     """
     forced = os.environ.get("COUNCIL_VERIFIER_STRATEGY", "").strip().lower()
-    if forced in {"agent", "local_readonly", "search"}:
+    if forced in {"agent", "deep_tmux", "local_readonly", "search"}:
         if forced == "agent":
             p = (provider or os.environ.get("COUNCIL_PROVIDER", "")).strip().lower()
             if p in _AGENT_PROVIDERS:
-                binary = os.environ.get("COPILOT_CLI", "copilot") if p.startswith("copilot") \
-                    else os.environ.get("CODEX_CLI", "codex")
+                if p in {"agy", "antigravity"}:
+                    binary = os.environ.get("AGY_CLI", "agy")
+                elif p.startswith("copilot"):
+                    binary = os.environ.get("COPILOT_CLI", "copilot")
+                else:
+                    binary = os.environ.get("CODEX_CLI", "codex")
                 if shutil.which(binary):
                     return "agent"
             return "local_readonly" if workdir else "search"
         return forced
 
     p = (provider or os.environ.get("COUNCIL_PROVIDER", "")).strip().lower()
-    if p in _AGENT_PROVIDERS:
+    if p in {"copilot", "copilot-cli", "codex", "codex-cli"}:
         binary = os.environ.get("COPILOT_CLI", "copilot") if p.startswith("copilot") \
             else os.environ.get("CODEX_CLI", "codex")
         if shutil.which(binary):
@@ -174,19 +176,48 @@ def build_brief_attributed(
     order: list[str] = []
     by_item: dict[str, dict[str, Any]] = {}
 
-    def _add(text: Any, persona: str, kind: str) -> None:
+    def _add(text: Any, persona: str, kind: str, *, req_id: str = "", target: str = "", check_type: str = "", falsifies: str = "") -> None:
         s = str(text or "").strip()
         if not s or len(s) < 8:
             return
         key = s.lower()[:120]
         if key not in by_item:
-            by_item[key] = {"item": s, "personas": [], "kinds": []}
+            by_item[key] = {
+                "item": s,
+                "personas": [],
+                "kinds": [],
+                "request_ids": [],
+                "target": target,
+                "check_type": check_type,
+                "falsifies": falsifies,
+            }
             order.append(key)
         rec = by_item[key]
         if persona and persona not in rec["personas"]:
             rec["personas"].append(persona)
         if kind not in rec["kinds"]:
             rec["kinds"].append(kind)
+        if req_id and req_id not in rec["request_ids"]:
+            rec["request_ids"].append(req_id)
+
+    # 1. Stage 1 explicit verification_requests[] take highest priority
+    for d in deliberations or []:
+        pid = str(d.get("persona") or d.get("role") or "critic")
+        for vr in (d.get("verification_requests") or []):
+            if isinstance(vr, dict):
+                instr = str(vr.get("instruction") or vr.get("check") or "").strip()
+                if instr:
+                    _add(
+                        instr,
+                        pid,
+                        "verification_request",
+                        req_id=str(vr.get("id") or "").strip(),
+                        target=str(vr.get("target") or "").strip(),
+                        check_type=str(vr.get("check_type") or "").strip(),
+                        falsifies=str(vr.get("falsifies") or "").strip(),
+                    )
+            elif isinstance(vr, str) and vr.strip():
+                _add(vr.strip(), pid, "verification_request")
 
     for d in deliberations or []:
         pid = str(d.get("persona") or d.get("role") or "critic")
@@ -267,6 +298,35 @@ def _agent_command(provider: str, model: str, prompt: str) -> list[str] | None:
         # codex read-only sandbox already permits reads; no wide-open write.
         return [binary, "exec", "--skip-git-repo-check", "--sandbox", "read-only",
                 "--ephemeral", "--model", model, prompt]
+    if p in {"agy", "antigravity"}:
+        from .config import resolve_budget_profile_models
+
+        binary = (
+            os.environ.get("AGY_CLI", "").strip()
+            or shutil.which("agy")
+            or ("/home/ubuntu/.local/bin/agy" if os.path.exists("/home/ubuntu/.local/bin/agy") else None)
+            or shutil.which("agy-bin")
+            or "agy"
+        )
+        eff_model = (
+            os.environ.get("COUNCIL_VERIFIER_MODEL", "").strip()
+            or (model if model and model.lower() not in {"default", "auto", "offline", "offline-same-model", "inherit"} else "")
+            or resolve_budget_profile_models()["verifier"]
+        )
+        cmd = [
+            binary,
+            "--disable-slash-commands",
+            "--output-format",
+            "json",
+            "--model",
+            eff_model,
+        ]
+        if not eff_model.startswith("gemini-pro-orchestrator"):
+            effort = (os.environ.get("COUNCIL_VERIFIER_EFFORT") or "high").strip()
+            if effort:
+                cmd += ["--effort", effort]
+        cmd += ["-p", prompt]
+        return cmd
     return None
 
 
@@ -856,6 +916,20 @@ def run_verification(
         out = _run_local_readonly_verification(question, brief, context, workdir, result)
         _attribute_findings(out, attributed)
         return out
+    if strategy == "deep_tmux":
+        out = run_deep_verifier_tmux(
+            question,
+            attributed,
+            provider=provider,
+            model=model,
+            context=context,
+            audit_dir=audit_dir,
+            workdir=workdir,
+            cancel_check=cancel_check,
+            result=result,
+        )
+        _attribute_findings(out, attributed)
+        return out
     if strategy == "search":
         out = _run_search_verification(question, brief, result)
         _attribute_findings(out, attributed)
@@ -1038,3 +1112,183 @@ def _run_in_thread(fn, *, cancel_check=None):
     if "e" in box:
         raise box["e"]
     return box["r"]
+
+
+def parse_verification_manifest(text: str, expected_request_ids: list[str] | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Parse Stage 2 Verifier manifest JSON and check 100% request ID completeness."""
+    from .parsing import extract_json_object
+
+    parsed = extract_json_object(text)
+    manifest: list[dict[str, Any]] = []
+    independent: list[dict[str, Any]] = []
+    if isinstance(parsed, dict):
+        raw_m = parsed.get("manifest") or parsed.get("verification_manifest") or []
+        if isinstance(raw_m, list):
+            for it in raw_m:
+                if isinstance(it, dict):
+                    manifest.append({
+                        "request_id": str(it.get("request_id") or it.get("id") or "").strip(),
+                        "status": str(it.get("status") or "UNVERIFIABLE_WITH_REASON").strip().upper(),
+                        "evidence_command": str(it.get("evidence_command") or it.get("command") or "").strip(),
+                        "artifact_paths": [str(a) for a in (it.get("artifact_paths") or []) if str(a).strip()],
+                        "observed_excerpt": str(it.get("observed_excerpt") or it.get("detail") or "").strip()[:1500],
+                    })
+        raw_ind = parsed.get("independent_findings") or []
+        if isinstance(raw_ind, list):
+            independent = [it for it in raw_ind if isinstance(it, dict)]
+    elif not manifest:
+        for f in _parse_findings(text):
+            st_raw = str(f.get("status") or "").lower()
+            mapped = "CONFIRMED_PASS" if st_raw == "pass" else ("CONFIRMED_DEFECT" if st_raw == "fail" else "UNVERIFIABLE_WITH_REASON")
+            manifest.append({
+                "request_id": str(f.get("label") or "").strip()[:60],
+                "status": mapped,
+                "evidence_command": str(f.get("command") or "").strip(),
+                "artifact_paths": [],
+                "observed_excerpt": str(f.get("detail") or "").strip()[:1500],
+            })
+
+    seen_ids = {m["request_id"] for m in manifest if m.get("request_id")}
+    missing_ids = [rid for rid in (expected_request_ids or []) if rid and rid not in seen_ids]
+    return manifest, independent, missing_ids
+
+
+def run_deep_verifier_tmux(
+    question: str,
+    attributed: list[dict[str, Any]],
+    *,
+    provider: str,
+    model: str,
+    context: str = "",
+    audit_dir: Path | None = None,
+    workdir: str | None = None,
+    cancel_check=None,
+    result: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run ONE deep tool-using Verifier in an isolated tmux session with heartbeat watchdog."""
+    from .client import _delete_ephemeral_agy_conversation, _extract_agy_json_response, _is_truthy_env, _scrubbed_cli_env
+    from .watchdog import run_with_watchdog
+
+    out = result if result is not None else {
+        "ran": False, "provider": provider, "strategy": "deep_tmux",
+        "brief": [a["item"] for a in attributed], "attributed": attributed,
+        "findings": [], "receipts": [], "manifest": [], "independent_findings": [],
+        "verification_incomplete": False, "error": "",
+    }
+    wd = str(Path(workdir).expanduser().resolve()) if workdir else os.getcwd()
+    req_lines: list[str] = []
+    expected_ids: list[str] = []
+    for idx, entry in enumerate(attributed, 1):
+        rids = entry.get("request_ids") or [f"REQ-{idx}"]
+        rid = str(rids[0])
+        expected_ids.append(rid)
+        req_lines.append(
+            f"- [{rid}] (personas={entry.get('personas', [])}, target={entry.get('target') or '-'}): {entry.get('item')}"
+        )
+
+    prompt = (
+        "You are Council Stage 2 DEEP VERIFIER. Answer EVERY verification request below AND perform "
+        "an independent deep audit (trace callers, test edge inputs, verify Playwright/Camoufox UI or desktop/TUI "
+        "visual alignment if applicable, and run vacuity checks on new tests).\n\n"
+        f"Objective:\n{question[:1500]}\n\n"
+        f"Verification Requests:\n" + "\n".join(req_lines) + "\n\n"
+        f"Context:\n{context[:4000]}\n\n"
+        "Respond with ONLY one JSON object:\n"
+        '{"manifest":[{"request_id":"...","status":"CONFIRMED_PASS|CONFIRMED_DEFECT|UNVERIFIABLE_WITH_REASON",'
+        '"evidence_command":"...","artifact_paths":[],"observed_excerpt":"..."}],'
+        '"independent_findings":[{"label":"...","status":"pass|fail","detail":"...","command":"..."}]}'
+    )
+    eff_provider = provider if provider in _AGENT_PROVIDERS else "agy"
+    command = _agent_command(eff_provider, model, prompt)
+    if not command or not shutil.which(command[0]):
+        return _run_local_readonly_verification(question, [a["item"] for a in attributed], context, wd, out)
+
+    if audit_dir is None:
+        base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.council/workspace")
+        audit_dir = Path(base) / "audit"
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    log_path = audit_dir / f"verifier-{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}.log"
+
+    def _env_float(name: str, default: float) -> float:
+        try:
+            return max(0.05, float(os.environ.get(name, str(default))))
+        except (TypeError, ValueError):
+            return default
+
+    wres = run_with_watchdog(
+        command,
+        workdir=wd,
+        log_path=log_path,
+        heartbeat_s=_env_float("COUNCIL_VERIFIER_HEARTBEAT_S", 20.0),
+        stall_s=_env_float("COUNCIL_VERIFIER_STALL_S", 120.0),
+        max_wall_s=_env_float("COUNCIL_VERIFIER_MAX_WALL_S", 3600.0),
+        env=_scrubbed_cli_env(eff_provider),
+        cancel_check=cancel_check,
+    )
+    out["log_path"] = wres.log_path
+    out["watchdog"] = {
+        "status": wres.status,
+        "runner": wres.runner,
+        "duration_s": wres.duration_s,
+        "heartbeats": wres.heartbeats,
+        "stall_reason": wres.stall_reason,
+    }
+    raw_text = wres.stdout
+    if eff_provider in {"agy", "antigravity"}:
+        extracted_text, ephem_cid = _extract_agy_json_response(raw_text)
+        if ephem_cid and not _is_truthy_env("COUNCIL_KEEP_AGY_SESSIONS"):
+            _delete_ephemeral_agy_conversation(ephem_cid, command[0])
+        if extracted_text:
+            raw_text = extracted_text
+
+    if wres.status in ("VERIFIER_STALLED", "max_wall_exceeded", "error"):
+        out["stall_status"] = wres.status
+        out["stall_reason"] = wres.stall_reason
+        out["verification_incomplete"] = True
+        out["error"] = wres.stall_reason or wres.status
+        out["receipts"] = [{
+            "criterion_id": "verifier_watchdog",
+            "command": " ".join(command[:4]),
+            "status": "timeout" if wres.status in ("VERIFIER_STALLED", "max_wall_exceeded") else "error",
+            "exit_code": wres.exit_code,
+            "stderr_tail": (wres.stall_reason + "\n" + wres.pane_tail[-500:]).strip(),
+        }]
+        return out
+
+    manifest, independent, missing_ids = parse_verification_manifest(raw_text, expected_request_ids=expected_ids)
+    out["manifest"] = manifest
+    out["independent_findings"] = independent
+    out["missing_request_ids"] = missing_ids
+    findings: list[dict[str, Any]] = []
+    receipts: list[dict[str, Any]] = []
+    for m in manifest:
+        st_m = m["status"]
+        r_st = "pass" if st_m == "CONFIRMED_PASS" else ("fail" if st_m == "CONFIRMED_DEFECT" else "unverified")
+        findings.append({
+            "label": m["request_id"],
+            "status": r_st,
+            "detail": m["observed_excerpt"],
+            "command": m["evidence_command"],
+        })
+        rec = {
+            "criterion_id": m["request_id"][:80] or "verifier",
+            "command": m["evidence_command"],
+            "status": r_st,
+            "exit_code": 0 if r_st == "pass" else (1 if r_st == "fail" else None),
+            ("stdout_tail" if r_st == "pass" else "stderr_tail"): m["observed_excerpt"],
+        }
+        receipts.append(rec)
+    for ind in independent:
+        findings.append({
+            "label": str(ind.get("label") or "independent_check")[:200],
+            "status": str(ind.get("status") or "unverified").lower(),
+            "detail": str(ind.get("detail") or "")[:1500],
+            "command": str(ind.get("command") or "")[:400],
+        })
+    out["findings"] = findings
+    out["receipts"] = receipts
+    out["ran"] = bool(manifest or independent)
+    if missing_ids:
+        out["verification_incomplete"] = True
+        out["error"] = f"Verifier omitted request ID(s): {', '.join(missing_ids)}"
+    return out

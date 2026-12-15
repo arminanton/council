@@ -418,7 +418,7 @@ def hermes_native_call(system: str, prompt: str, *, model: str | None = None, ma
     return ModelResponse(text=content, tokens=tokens)
 
 
-def _cli_command(provider: str, model: str, prompt: str) -> list[str]:
+def _cli_command(provider: str, model: str, prompt: str, *, stateless: bool = True) -> list[str]:
     if provider in ("codex-cli", "codex"):
         binary = os.environ.get("CODEX_CLI", "codex")
         return [
@@ -474,19 +474,24 @@ def _cli_command(provider: str, model: str, prompt: str) -> list[str]:
             or shutil.which("agy-bin")
             or "agy"
         )
+        raw_model = (model or "").strip()
+        if raw_model.lower() == "inherit":
+            from .config import resolve_budget_profile_models
+
+            raw_model = resolve_budget_profile_models()["deliberator"]
+        effective_model = (
+            raw_model
+            if (raw_model and raw_model.lower() not in {"offline-same-model", "default", "auto", "offline"})
+            else "gemini-pro-orchestrator-neon"
+        )
         cmd = [
             binary,
             "--disable-slash-commands",
             "--output-format",
             "text",
             "--settings",
-            _agy_isolation_settings_json(),
+            _agy_isolation_settings_json(stateless=stateless),
         ]
-        effective_model = (
-            model
-            if (model and model.lower() not in {"offline-same-model", "default", "auto", "offline"})
-            else "gemini-pro-orchestrator-neon"
-        )
         cmd += ["--model", effective_model]
         effort = os.environ.get("COUNCIL_REASONING_EFFORT", "high").strip() or "high"
         # agy-bin rejects --effort on gemini-pro-orchestrator-* models; pass it for effort-capable models.
@@ -497,8 +502,9 @@ def _cli_command(provider: str, model: str, prompt: str) -> list[str]:
     raise ValueError(f"Unsupported Council provider: {provider}")
 
 
-def _agy_isolation_settings_json() -> str:
+def _agy_isolation_settings_json(*, stateless: bool = True) -> str:
     """Return valid inline --settings JSON isolating agy-bin critic subprocesses."""
+    del stateless
     payload = {
         "disableSlashCommands": True,
         "allowNonWorkspaceAccess": False,
@@ -731,6 +737,24 @@ def _extract_agy_json_response(raw_text: str) -> tuple[str, str]:
         pos += len(line)
     ordered_indented = [off for _, off in sorted(indented_offsets, key=lambda pair: (pair[0], -pair[1]))]
     for start in (*reversed(top_offsets), *ordered_indented):
+        try:
+            obj, _ = decoder.raw_decode(stripped, start)
+        except (ValueError, TypeError):
+            continue
+        unpacked = _unpack(obj)
+        if unpacked is not None:
+            return unpacked
+
+    # Fallback: single-line preamble preceding an inline JSON object (e.g. `WARN: ready {"response": ...}`)
+    inline_offsets: list[int] = []
+    pos = 0
+    for line in stripped.splitlines(keepends=True):
+        brace_idx = line.find("{")
+        while brace_idx != -1:
+            inline_offsets.append(pos + brace_idx)
+            brace_idx = line.find("{", brace_idx + 1)
+        pos += len(line)
+    for start in reversed(inline_offsets):
         try:
             obj, _ = decoder.raw_decode(stripped, start)
         except (ValueError, TypeError):

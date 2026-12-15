@@ -530,6 +530,164 @@ def _synth_text(goal_text: str, primary: str) -> str:
     return f"The work for «{g}» is complete and the project's checks pass ({primary})"
 
 
+def run_diff_scoped_static_checks(
+    root: str,
+    diff_text: str,
+    diff_files: list[str] | None = None,
+    *,
+    timeout: float = 45.0,
+) -> dict[str, Any]:
+    """Run installed static analyzers (ruff, mypy, cargo clippy --offline) scoped
+    to changed files and separate errors on modified lines from pre-existing debt.
+
+    Returns ``{"ran": [...], "diff_errors": [...], "preexisting_notes": [...], "receipts": [...]}``.
+    """
+    import shutil
+    import subprocess
+    import sys
+
+    from .dossier import parse_diff_hunks
+
+    hunks = parse_diff_hunks(diff_text)
+    changed = [f for f in (diff_files or list(hunks.keys())) if f]
+    py_files = [f for f in changed if f.endswith(".py") and os.path.isfile(os.path.join(root, f))]
+    has_cargo = os.path.isfile(os.path.join(root, "Cargo.toml"))
+    rs_changed = any(f.endswith(".rs") or os.path.basename(f) == "Cargo.toml" for f in changed)
+
+    def _in_hunk(rel: str, lineno: int) -> bool:
+        ranges = hunks.get(rel) or []
+        if not ranges:
+            return True
+        return any((s - 1) <= lineno <= (e + 1) for s, e in ranges)
+
+    def _find_tool(name: str) -> str | None:
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        for cand in (
+            os.path.join(root, ".venv", "bin", name),
+            os.path.join(root, "venv", "bin", name),
+            os.path.join(exe_dir, name),
+        ):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+        return shutil.which(name)
+
+    ran: list[str] = []
+    diff_errors: list[str] = []
+    preexisting_notes: list[str] = []
+    receipts: list[dict[str, Any]] = []
+
+    if py_files:
+        ruff_bin = _find_tool("ruff")
+        if ruff_bin:
+            ran.append("ruff")
+            try:
+                pyproject_txt = _read(root, "pyproject.toml")
+                ruff_configured = "[tool.ruff" in pyproject_txt or _exists(root, "ruff.toml", ".ruff.toml")
+                ruff_cmd = [ruff_bin, "check", "--output-format", "concise"]
+                if not ruff_configured:
+                    ruff_cmd.extend(["--isolated", "--select", "E9,F63,F7,F82"])
+                ruff_cmd.extend(py_files[:30])
+                proc = subprocess.run(
+                    ruff_cmd,
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+                in_diff: list[str] = []
+                pre_cnt = 0
+                for line in (proc.stdout or "").splitlines():
+                    m = re.match(r"^([^:\s]+):(\d+):\d+:\s*(.+)$", line.strip())
+                    if not m:
+                        continue
+                    rel_f, ln_s, msg = m.group(1), int(m.group(2)), m.group(3)
+                    if _in_hunk(rel_f, ln_s):
+                        in_diff.append(f"ruff:{rel_f}:{ln_s}: {msg[:120]}")
+                    else:
+                        pre_cnt += 1
+                diff_errors.extend(in_diff)
+                if pre_cnt:
+                    preexisting_notes.append(f"ruff: {pre_cnt} pre-existing lint note(s) outside diff hunks")
+                receipts.append({
+                    "criterion_id": "stage0_ruff_diff",
+                    "command": f"ruff check {' '.join(py_files[:5])}",
+                    "status": "fail" if in_diff else "pass",
+                    "exit_code": 1 if in_diff else 0,
+                    "stdout_tail": "\n".join(in_diff[:10]) or f"0 diff-hunk errors ({pre_cnt} pre-existing outside diff)",
+                    "stderr_tail": "",
+                    "trusted": True,
+                })
+            except Exception as exc:
+                preexisting_notes.append(f"ruff skipped: {exc}")
+
+        mypy_bin = _find_tool("mypy")
+        if mypy_bin:
+            ran.append("mypy")
+            try:
+                proc = subprocess.run(
+                    [mypy_bin, "--ignore-missing-imports", "--follow-imports=silent", "--no-error-summary", *py_files[:30]],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+                in_diff_m: list[str] = []
+                pre_m = 0
+                for line in (proc.stdout or "").splitlines():
+                    m = re.match(r"^([^:\s]+):(\d+):\s*error:\s*(.+)$", line.strip())
+                    if not m:
+                        continue
+                    rel_f, ln_s, msg = m.group(1), int(m.group(2)), m.group(3)
+                    if _in_hunk(rel_f, ln_s):
+                        in_diff_m.append(f"mypy:{rel_f}:{ln_s}: {msg[:120]}")
+                    else:
+                        pre_m += 1
+                diff_errors.extend(in_diff_m)
+                if pre_m:
+                    preexisting_notes.append(f"mypy: {pre_m} pre-existing type note(s) outside diff hunks")
+                receipts.append({
+                    "criterion_id": "stage0_mypy_diff",
+                    "command": f"mypy {' '.join(py_files[:5])}",
+                    "status": "fail" if in_diff_m else "pass",
+                    "exit_code": 1 if in_diff_m else 0,
+                    "stdout_tail": "\n".join(in_diff_m[:10]) or f"0 diff-hunk errors ({pre_m} pre-existing outside diff)",
+                    "stderr_tail": "",
+                    "trusted": True,
+                })
+            except Exception as exc:
+                preexisting_notes.append(f"mypy skipped: {exc}")
+
+    if has_cargo and rs_changed:
+        cargo_bin = _find_tool("cargo")
+        if cargo_bin:
+            ran.append("clippy")
+            try:
+                clippy_cmd = "cargo clippy --offline --all-targets -- -D warnings"
+                rec = _verification._run_one(
+                    "stage0_clippy",
+                    clippy_cmd,
+                    timeout=max(timeout, 60.0),
+                    workdir=root,
+                    output_cap=4000,
+                )
+                rd = rec.to_dict()
+                rd["trusted"] = True
+                receipts.append(rd)
+                if rec.status == "fail":
+                    diff_errors.append(f"clippy: exit {rec.exit_code}")
+            except Exception as exc:
+                preexisting_notes.append(f"clippy skipped: {exc}")
+
+    return {
+        "ran": ran,
+        "diff_errors": diff_errors,
+        "preexisting_notes": preexisting_notes,
+        "receipts": receipts,
+    }
+
+
 def _refrozen(contract: AcceptanceContract, goal_text: str) -> AcceptanceContract:
     import hashlib
 

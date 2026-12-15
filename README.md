@@ -14,7 +14,7 @@ not another confident chain-of-thought.**
 <br/>
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-8b5cf6.svg?style=flat-square)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.2.0-2dd4bf.svg?style=flat-square)](src/CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.0.0-2dd4bf.svg?style=flat-square)](src/CHANGELOG.md)
 [![Tests](https://img.shields.io/badge/tests-offline%20verified-22c55e.svg?style=flat-square)](src/tests)
 [![Personas](https://img.shields.io/badge/personas-30-f59e0b.svg?style=flat-square)](#-the-personas)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%C2%B7%20HTTP%20%C2%B7%20SSE-6366f1.svg?style=flat-square)](#-tools)
@@ -76,7 +76,8 @@ expensive, you convene the Council.
 | 🎭 | **Adversarial deliberation** | 30 lenses across 10 curated panels expose disagreement; the Arbiter synthesizes a calibrated verdict instead of an essay. |
 | 🗳️ | **Anonymous peer review** | Personas rank each other's anonymized outputs (Borda); the Arbiter receives the aggregate ranking and a disagreement map. |
 | ♻️ | **Durable & re-attachable** | Runs are owned by a long-lived daemon, so a dropped connection never orphans work; an identical re-issue re-attaches or reuses the cached verdict. |
-| 🔎 | **Tool-using verification** | Personas surface what they cannot confirm; one unbiased verifier agent checks it with *real* tools (or web search); personas re-decide on the findings. |
+| 🔎 | **Tool-using verification** | Stateless critics emit `verification_requests[]` over the Ground-Truth Dossier; **ONE** deep Verifier in an isolated `tmux` session with a progress heartbeat watchdog checks everything with real tools (tests, Playwright/Camoufox UI, desktop/TUI screenshots); 0-token `forensics.py` verifies every quote/line/log claim; critics re-decide on their own concerns. |
+| 💾 | **Per-project Ledger & Findings Registry** | Each repository stores its own SQLite WAL `ledger.db`, immutable 5-section ADRs, lock-free `runs/<session-id>/` artifacts, and `findings_registry` (preventing re-flagging of `FIXED` / `ACCEPTED_TRADEOFF` / `NOT_APPLICABLE` items unless regression is proven). |
 | 🧩 | **Persona profiles** | Every persona is also a spawnable `council-*` profile + agent definition for Kanban / task orchestration. |
 
 </div>
@@ -273,43 +274,36 @@ Panels keep runs **bounded** — `standard` council never accidentally invokes a
 
 ---
 
-## 🔎 Tool-using verification (two/three-pass)
+## 🔎 Tool-using verification (Council v2.0 4-Stage Pipeline)
 
-Council personas are **text reasoners** — they can argue, but they cannot open a
-file, run a command, or fetch a URL to *check* a claim. So a persona can only say
-"this is unverified," never go and verify it. Council closes that gap with a
-bounded, engine-run verification pass that turns a debate into a **checked** verdict:
+Council personas are **stateless text reasoners** — they do not burn quota running parallel tool loops. Instead, Stage 0 assembles a shared **Ground-Truth Dossier** (`dossier.py`: diff, enclosing AST bodies, callers, tests, diff-scoped `ruff`/`mypy`/`clippy`, `slop_scan`, and prior `findings_registry` entries), critics emit `findings[]` and `verification_requests[]`, and **ONE** deep Verifier executes live checks in an isolated `tmux` session guarded by a progress heartbeat watchdog:
 
 ```mermaid
 flowchart LR
-    subgraph P1["① Pass 1 · Deliberate"]
+    subgraph S0["⓪ Stage 0 · Ground-Truth Dossier (0 tokens)"]
         direction TB
-        A["🎭 Personas argue"] --> B["🚩 Each surfaces its<br/>falsifier + assumptions<br/>(what it can't confirm)"]
+        S0A["🧪 pytest/cargo + diff-scoped ruff/mypy/clippy<br/>+ slop_scan + deception + probes"] --> S0B["📄 Numbered enclosing AST bodies<br/>+ direct callers + Findings Registry"]
     end
-    subgraph V["② Verify · ONE unbiased agent"]
+    subgraph P1["① Stage 1 · Stateless Critics (6–8+ lenses)"]
         direction TB
-        C["🧾 Engine aggregates<br/>open items into one brief"] --> D{provider?}
-        D -->|copilot / codex| E["🛠️ Real tool-using agent<br/>read files · run read-only shell · fetch URLs<br/><i>bounded allowlist + hard timeout</i>"]
-        D -->|hermes / any text| F["🌐 SSRF-guarded<br/>web-search verification<br/><i>zero host tooling needed</i>"]
+        A["🎭 Production-release zero-omission contract"] --> B["🚩 Emit findings[] +<br/>verification_requests[]"]
     end
-    subgraph P2["③ Pass 2 · Re-decide"]
+    subgraph V["② Stage 2 · ONE Deep Verifier (tmux + Watchdog)"]
         direction TB
-        G["🎭 Personas run again<br/>with findings as evidence"] --> H["✅ Each sees findings for<br/>ITS OWN concerns first<br/>(no cross-lens contamination)"]
+        C["🧾 build_brief_attributed<br/>100% request ID manifest"] --> D{runner?}
+        D -->|tmux / agy / agent| E["🛠️ Isolated tmux + Heartbeat Watchdog<br/>tests · Playwright/Camoufox UI · desktop/TUI screenshots<br/><i>kills ONLY on true stall (VERIFIER_STALLED)</i>"]
+        D -->|local_readonly / search| F["🔒 Landlock local_readonly /<br/>SSRF-guarded search"]
     end
-    P1 ==> V ==> P2 ==> R["📊 Verdict<br/>ceiling relaxed like<br/>a verified citation"]
+    subgraph FP["③ 0-Token Forensics & Stage 3 Synthesis"]
+        direction TB
+        G["🔍 forensics.py: check every file:line,<br/>quote, Stage 0 count & tmux log"] --> H["⚖️ Attributed re-decision +<br/>True-CEO Arbiter (5-section ADR + per-project DB)"]
+    end
+    S0 ==> P1 ==> V ==> FP
 
+    style S0 fill:#0f172a,stroke:#64748b,stroke-width:2px,color:#e2e8f0
     style P1 fill:#1e293b,stroke:#38bdf8,stroke-width:2px,color:#e2e8f0
     style V fill:#292524,stroke:#f59e0b,stroke-width:2px,color:#e2e8f0
-    style P2 fill:#14532d,stroke:#22c55e,stroke-width:2px,color:#e2e8f0
-    style R fill:#3b0764,stroke:#a855f7,stroke-width:2px,color:#e2e8f0
-    style A fill:#0f172a,stroke:#38bdf8,color:#e2e8f0
-    style B fill:#0f172a,stroke:#38bdf8,color:#e2e8f0
-    style C fill:#1c1917,stroke:#f59e0b,color:#e2e8f0
-    style D fill:#1c1917,stroke:#fbbf24,color:#fde68a
-    style E fill:#1c1917,stroke:#f59e0b,color:#e2e8f0
-    style F fill:#1c1917,stroke:#f59e0b,color:#e2e8f0
-    style G fill:#052e16,stroke:#22c55e,color:#e2e8f0
-    style H fill:#052e16,stroke:#22c55e,color:#e2e8f0
+    style FP fill:#14532d,stroke:#22c55e,stroke-width:2px,color:#e2e8f0
 ```
 
 The findings are surfaced in the result (`result["verification"]` with `strategy`,
@@ -368,14 +362,21 @@ systemctl --user enable --now council-daemon.service    # or as a user service
 council/src/bin/council-server --daemon-status          # status
 ```
 
-### 3. (Optional) Install the persona agents into a host
+### 3. Install into a host (`agy`, `hermes`, `copilot`)
+
+Single-command host setup (keeps `~/.gemini/config/plugins/the-council` symlinked directly to `src/integrations/agy/plugin/` so `git pull` updates engine and plugin together):
 
 ```bash
-council install                          # prompts for the target (Hermes / Copilot / both)
+# Antigravity (agy): symlinks plugin + writes ~/.gemini/config/mcp_config.json + runs agy-bin plugin validate
+PYTHONPATH=src/libs .venv/bin/python -m council.cli install --target agy
+
+# Hermes / Copilot CLI / all hosts
 council install --target hermes          # ~/.hermes: agent defs + spawnable profiles
 council install --target copilot         # ~/.copilot: council-*.agent.md agent defs
-council install --target both
+council install --target all             # hermes + copilot + agy
 ```
+
+> Fresh host setup from scratch: `git clone ... && cd council && uv venv .venv && uv pip install --python .venv/bin/python -r src/requirements.txt && PYTHONPATH=src/libs .venv/bin/python -m council.cli install --target agy`.
 
 ### 4. (Optional) Install the usage skills
 
@@ -432,6 +433,15 @@ Set in the MCP server `env` block (or the environment):
 | `COUNCIL_CEILING_FAST` / `_STANDARD` / `_DEEP` | Reaper wall-clock ceilings (s) | `420` / `900` / `1500` |
 | `COUNCIL_ARBITER_MODEL` / `COUNCIL_DELIBERATOR_MODEL` | Per-role model lane override | run default |
 | `COUNCIL_MODEL_<PERSONA>` | Per-persona model lane (e.g. `COUNCIL_MODEL_SKEPTIC`) | per-role/default |
+| `COUNCIL_BUDGET_PROFILE` | Explicit direct-model budget profile (`production` or `quota_saver`; never uses `inherit`) | `production` |
+| `COUNCIL_VERIFIER_MODEL` | Explicit model override for the Stage 2 Verifier | per profile |
+| `COUNCIL_VERIFIER_RUNNER` | Stage 2 Verifier runner (`tmux`, `herdr`, or `subprocess`) | `tmux` |
+| `COUNCIL_VERIFIER_HEARTBEAT_S` | Progress watchdog poll interval (s) | `20` |
+| `COUNCIL_VERIFIER_STALL_S` | Stall window (s) with zero pane/log/CPU progress before `VERIFIER_STALLED` | `120` |
+| `COUNCIL_VERIFIER_MAX_WALL_S` | Extreme runaway safety ceiling (s) for `tmux` Verifier | `3600` |
+| `COUNCIL_STAGE0_STATIC_CHECKS` | Run diff-scoped `ruff`/`mypy`/`cargo clippy` in Stage 0 (`1`/`0`) | `1` |
+| `COUNCIL_LEDGER_LAYOUT` | Ledger directory layout (`per_project` or `legacy`) | `per_project` |
+| `COUNCIL_AUTO_REEXEC_STALE` | Auto-reexec MCP stateful tools if running stdio server code fingerprint is stale (`1`/`0`) | `1` |
 | `COUNCIL_EVIDENCE_SEARCH` | Enable DuckDuckGo evidence search | `0` |
 | `COUNCIL_VERIFIER` | Enable the two/three-pass tool-using verification (skipped in `fast` mode regardless) | `1` |
 | `COUNCIL_VERIFIER_TIMEOUT` | Hard wall-clock bound (s) for the verifier agent | `180` |
@@ -509,11 +519,12 @@ graph TD
     SRC --> DEF["defaults/<br/>personas · panels · profiles · skills"]:::srcleaf
     SRC --> TST["tests/ + benchmarks dataset"]:::srcleaf
 
-    LIB --> CORE["🧠 server · deliberation · client · runstore"]:::lib
-    LIB --> DUR["♻️ daemon · daemon_client<br/><i>durability</i>"]:::lib
-    LIB --> FEAT["🛡️ evidence · peer_review · sycophancy · profiles"]:::lib
-    LIB --> IFACE["🔌 api · cli · audit"]:::lib
-    LIB --> VER["🔎 verifier_agent<br/><i>tool-using verification</i>"]:::lib
+    LIB --> CORE["🧠 server · deliberation · client · runstore · dossier"]:::lib
+    LIB --> DUR["♻️ daemon · daemon_client · watchdog<br/><i>durability + tmux liveness</i>"]:::lib
+    LIB --> FEAT["🛡️ evidence · peer_review · sycophancy · forensics · findings_registry"]:::lib
+    LIB --> IFACE["🔌 api · cli · audit · ledger"]:::lib
+    LIB --> VER["🔎 verifier_agent · verification · autocheck<br/><i>Landlock + deep Verifier</i>"]:::lib
+    LIB --> INT["🔗 integrations/agy/plugin · integrations/hermes"]:::lib
     LIB --> RL["🧮 rl/ — CouncilEvaluator (rewards + DPO)"]:::lib
     LIB --> BENCH["📊 benchmarks/ — matrix + council-vs-single"]:::lib
 
@@ -541,23 +552,33 @@ council/
   src/                      # updatable runtime (ships releases)
     bin/council-server
     libs/council/
-      server.py             # MCP adapter (stdio/http/sse) — delegates to daemon
+      server.py             # MCP adapter (stdio/http/sse) + stale-server re-exec
       daemon.py             # durable run owner (unix socket, reaper, dedup)
       daemon_client.py      # adapter↔daemon client + auto-start
       runstore.py           # content-hash store, cache, cancel, ceilings
       deliberation.py       # panels/modes orchestration + Arbiter + evidence wiring
+      dossier.py            # Stage 0 Ground-Truth Dossier (AST bodies + callers + findings)
+      forensics.py          # 0-token deterministic quote/line/receipt/log forensic verifier
+      findings_registry.py  # per-project SQLite + JSON Findings & Resolutions Registry
+      ledger.py             # per-project SQLite WAL ledgers, 5-section ADRs, run artifact dirs
+      watchdog.py           # isolated tmux + heartbeat liveness watchdog
       peer_review.py        # anonymous Borda peer ranking
-      personas.py           # roster/panel/preset resolution
-      profiles.py           # council-* profile + agent-def installer
-      client.py             # provider lanes + wall-clock bound
+      personas.py           # roster/panel/preset resolution (30 snake_case personas)
+      profiles.py           # council-* profile + agy symlink plugin installer
+      client.py             # provider lanes, budget profiles (no inherit), ephemeral agy clean
       evidence.py           # SSRF-guarded fetch/search + citation scoring
-      verifier_agent.py     # two/three-pass tool-using verification
+      verifier_agent.py     # single deep Verifier + Verification Manifest + local_readonly
+      verification.py       # Landlock ABI 1..N sandbox + Cargo/venv confinement
+      autocheck.py          # scoped project tests + diff-scoped ruff/mypy/clippy
       api.py                # REST API (starlette/uvicorn) + OpenAPI serving
       audit.py              # run-cache inspection + calibration stats
-      cli.py                # council CLI (install/doctor/audit/stats/smoke)
+      cli.py                # council CLI (install --target agy/doctor/audit/stats/smoke/ledger)
       rl/evaluator.py       # CouncilEvaluator: rewards + DPO pairs
       benchmarks/           # feature_matrix + council-vs-single harness + datasets
       prompts.py / parsing.py / schemas.py / sycophancy.py / resources.py
+    integrations/
+      agy/plugin/           # canonical symlinked agy plugin (rules, skills, Stop hook)
+      hermes/               # Hermes MCP config example
     defaults/
       personas/persona-roster.yaml   panels/panels.yaml   profiles/index.yaml
       skills/council/                # packaged skills (incl. using-council)
@@ -631,24 +652,30 @@ sequenceDiagram
         Daemon-->>Adapter: re-attach to running job
     else new run
         Daemon->>Worker: dispatch (bounded worker pool)
+        Worker->>Worker: Stage 0 tests + ruff/mypy/clippy + dossier.py
         opt evidence_search
             Worker->>Worker: SSRF-guarded fetch + citation scoring
         end
-        Worker->>LLM: deliberators (parallel, per-persona lanes)
-        LLM-->>Worker: critiques
+        Worker->>LLM: Stage 1 stateless critics (explicit direct models, no tools)
+        LLM-->>Worker: findings[] + verification_requests[]
+        opt Stage 2 deep verification
+            Worker->>LLM: 1 Verifier in tmux + Heartbeat Watchdog
+            LLM-->>Worker: Mandatory Verification Manifest + artifacts
+        end
+        Worker->>Worker: 0-token forensics.py (lines, quotes, receipts, log provenance)
         opt peer_review
             Worker->>LLM: anonymous Borda ranking
             LLM-->>Worker: ballots
         end
-        Worker->>LLM: arbiter synthesis + accuracy ceiling
-        LLM-->>Worker: structured verdict
-        Worker-->>Cache: persist result
+        Worker->>LLM: True-CEO Arbiter synthesis + 5-section autonomous decisions
+        LLM-->>Worker: structured verdict + Findings Registry update
+        Worker-->>Cache: persist result + per-project ledger.db/ADR
         Worker-->>Daemon: result
         Daemon-->>Adapter: result
     end
     Adapter-->>Client: JSON verdict
-    Note over Daemon,Worker: self-recovery reaper bounds any stuck run by per-mode ceiling
-    Note over Adapter,Daemon: daemon unreachable means the adapter runs in-process (never goes dark)
+    Note over Daemon,Worker: tmux watchdog kills only on true stall (VERIFIER_STALLED)
+    Note over Adapter,Daemon: stale stdio MCP auto-reexecs on HEAD; daemon fallback never goes dark
 ```
 
 The REST API (`/v1/council/{tool}`) and the MCP transports share this exact
