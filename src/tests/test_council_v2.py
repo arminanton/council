@@ -271,7 +271,7 @@ def test_verification_manifest_completeness_and_zero_token_forensics(tmp_path: P
         deliberations=delibs,
         repo_root=repo,
         stage0_report=stage0_report,
-        verifier_result={"manifest": manifest, "log_path": str(vlog)},
+        verifier_result={"provider": "agy", "manifest": manifest, "log_path": str(vlog)},
         verifier_log_path=vlog,
     )
     by_p = {a["persona"]: a for a in f_res["critic_session_audits"]}
@@ -738,6 +738,7 @@ def test_verifier_stream_json_watchdog_env_i_and_forensics_multiline(
     )
     ok_audit = forensics.audit_verifier_manifest(
         {
+            "provider": "agy",
             "log_path": str(ndjson_log),
             "manifest": [
                 {
@@ -763,6 +764,7 @@ def test_verifier_stream_json_watchdog_env_i_and_forensics_multiline(
     )
     self_audit = forensics.audit_verifier_manifest(
         {
+            "provider": "agy",
             "log_path": str(self_only_log),
             "manifest": [
                 {
@@ -780,6 +782,7 @@ def test_verifier_stream_json_watchdog_env_i_and_forensics_multiline(
     # Blank excerpt and missing log fail closed
     blank_audit = forensics.audit_verifier_manifest(
         {
+            "provider": "agy",
             "log_path": str(ndjson_log),
             "manifest": [{"request_id": "VR-B", "status": "CONFIRMED_PASS", "observed_excerpt": ""}],
         },
@@ -790,6 +793,7 @@ def test_verifier_stream_json_watchdog_env_i_and_forensics_multiline(
 
     missing_log_audit = forensics.audit_verifier_manifest(
         {
+            "provider": "agy",
             "log_path": str(tmp_path / "missing.log"),
             "manifest": [{"request_id": "VR-M", "status": "CONFIRMED_PASS", "observed_excerpt": "ok"}],
         },
@@ -800,6 +804,7 @@ def test_verifier_stream_json_watchdog_env_i_and_forensics_multiline(
 
     bad_audit = forensics.audit_verifier_manifest(
         {
+            "provider": "agy",
             "log_path": str(ndjson_log),
             "manifest": [
                 {
@@ -902,7 +907,7 @@ def test_verifier_agent_run_verification_agy_and_deep_tmux_large_log(
     assert res_deep["missing_request_ids"] == []
     assert "cid-deep-big" in deleted_log.read_text(encoding="utf-8").splitlines()
     audit = forensics.audit_verifier_manifest(
-        {"log_path": res_deep["log_path"], "manifest": res_deep["manifest"]},
+        {"provider": "agy", "log_path": res_deep["log_path"], "manifest": res_deep["manifest"]},
         repo_root=tmp_path,
     )
     assert audit["ok"] is True
@@ -1047,7 +1052,7 @@ def test_tmux_foreign_server_isolation_fast_exit_stalled_tail_and_large_deep_ver
         assert res_deep_tmux["ran"] is True
         assert res_deep_tmux["watchdog"]["runner"] == "tmux"
         audit_tmux = forensics.audit_verifier_manifest(
-            {"log_path": res_deep_tmux["log_path"], "manifest": res_deep_tmux["manifest"]},
+            {"provider": "agy", "log_path": res_deep_tmux["log_path"], "manifest": res_deep_tmux["manifest"]},
             repo_root=tmp_path,
         )
         assert audit_tmux["ok"] is True
@@ -1122,7 +1127,7 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(tmp_path: Pat
         encoding="utf-8",
     )
     res_cmd = forensics.audit_verifier_manifest(
-        {"log_path": str(agy_cmd_only), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "FABRICATED_TOKEN"}]},
+        {"provider": "agy", "log_path": str(agy_cmd_only), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "FABRICATED_TOKEN"}]},
         repo_root=repo,
     )
     assert res_cmd["ok"] is False
@@ -1146,16 +1151,17 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(tmp_path: Pat
         encoding="utf-8",
     )
     res_active = forensics.audit_verifier_manifest(
-        {"log_path": str(agy_active), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "UNEXECUTED_TOKEN"}]},
+        {"provider": "agy", "log_path": str(agy_active), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "UNEXECUTED_TOKEN"}]},
         repo_root=repo,
     )
     assert res_active["ok"] is False
     assert res_active["verified_entries"] == 0
 
     # 3. Zero-tool Codex JSONL, Claude JSONL, Gemini JSON, and bare JSON manifest -> fail closed
-    for name, content in (
+    for name, prov, content in (
         (
             "codex_zero.log",
+            "codex",
             json.dumps({"type": "thread.started", "thread_id": "t1"})
             + "\n"
             + json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "SELF_TOKEN"}})
@@ -1163,6 +1169,7 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(tmp_path: Pat
         ),
         (
             "claude_zero.log",
+            "claude",
             json.dumps({"type": "system", "subtype": "init"})
             + "\n"
             + json.dumps({"type": "result", "result": json.dumps({"manifest": [{"request_id": "VR-1", "observed_excerpt": "SELF_TOKEN"}]})})
@@ -1170,17 +1177,19 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(tmp_path: Pat
         ),
         (
             "gemini_zero.log",
+            "gemini",
             json.dumps({"response": json.dumps({"manifest": [{"request_id": "VR-1", "observed_excerpt": "SELF_TOKEN"}]})}),
         ),
         (
             "bare_manifest.log",
+            "agy",
             json.dumps({"manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "SELF_TOKEN"}]}),
         ),
     ):
         lp = tmp_path / name
         lp.write_text(content, encoding="utf-8")
         r = forensics.audit_verifier_manifest(
-            {"log_path": str(lp), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "SELF_TOKEN"}]},
+            {"provider": prov, "log_path": str(lp), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "SELF_TOKEN"}]},
             repo_root=repo,
         )
         assert r["ok"] is False, f"{name} should not self-attest"
@@ -1199,11 +1208,11 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(tmp_path: Pat
         encoding="utf-8",
     )
     assert forensics.audit_verifier_manifest(
-        {"log_path": str(codex_ok), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CODEX_OUT"}]},
+        {"provider": "codex", "log_path": str(codex_ok), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CODEX_OUT"}]},
         repo_root=repo,
     )["ok"] is True
     assert forensics.audit_verifier_manifest(
-        {"log_path": str(codex_ok), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "CMD_ONLY"}]},
+        {"provider": "codex", "log_path": str(codex_ok), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "CMD_ONLY"}]},
         repo_root=repo,
     )["ok"] is False
 
@@ -1216,7 +1225,7 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(tmp_path: Pat
         encoding="utf-8",
     )
     assert forensics.audit_verifier_manifest(
-        {"log_path": str(claude_ok), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CLAUDE_OUT"}]},
+        {"provider": "claude", "log_path": str(claude_ok), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CLAUDE_OUT"}]},
         repo_root=repo,
     )["ok"] is True
 
@@ -1225,27 +1234,27 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(tmp_path: Pat
         (
             "gemini_stderr_pretty.log",
             "stderr: deprecation notice\n{\n  \"response\": \"{\\\"manifest\\\": [{\\\"observed_excerpt\\\": \\\"ZERO_VEC\\\"}]}\"\n}\n",
-            {},
+            {"provider": "agy"},
         ),
         (
             "markdown_fenced_multiline.log",
             "```json\n{\n  \"manifest\": [{\"request_id\": \"VR-1\", \"observed_excerpt\": \"ZERO_VEC\"}]\n}\n```\n",
-            {},
+            {"provider": "agy"},
         ),
         (
             "prose_plus_compact.log",
             "I verified the codebase:\n{\"manifest\": [{\"request_id\": \"VR-1\", \"observed_excerpt\": \"ZERO_VEC\"}]}\n",
-            {},
+            {"provider": "agy"},
         ),
         (
             "plaintext_tool_output_event.log",
             "warning: starting\n" + json.dumps({"event": "tool_output", "output": "ZERO_VEC"}) + "\n",
-            {},
+            {"provider": "agy"},
         ),
         (
             "single_line_indep.log",
             json.dumps({"independent_findings": [{"label": "L1", "detail": "ZERO_VEC"}]}) + "\n",
-            {},
+            {"provider": "agy"},
         ),
         (
             "copilot_spoofed.log",
@@ -1267,7 +1276,7 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(tmp_path: Pat
         assert vr["ok"] is False, f"{name} must fail closed"
         assert vr["verified_entries"] == 0
 
-    # 6. AGY step_update with omitted/empty state fails closed
+    # 6. AGY step_update with omitted/empty state & omitted/empty/whitespace provider fail closed
     agy_no_state = tmp_path / "agy_no_state.log"
     agy_no_state.write_text(
         json.dumps({"event": "init", "conversation_id": "c-ns"})
@@ -1280,11 +1289,23 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(tmp_path: Pat
         encoding="utf-8",
     )
     ns_audit = forensics.audit_verifier_manifest(
-        {"log_path": str(agy_no_state), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "NO_STATE_TOK"}]},
+        {"provider": "agy", "log_path": str(agy_no_state), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "NO_STATE_TOK"}]},
         repo_root=repo,
     )
     assert ns_audit["ok"] is False
     assert ns_audit["verified_entries"] == 0
+
+    for bad_prov in (None, "", "   "):
+        p_payload: dict[str, object] = {
+            "log_path": str(codex_ok),
+            "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CODEX_OUT"}],
+        }
+        if bad_prov is not None:
+            p_payload["provider"] = bad_prov
+        p_audit = forensics.audit_verifier_manifest(p_payload, repo_root=repo)
+        assert p_audit["ok"] is False
+        assert p_audit["verified_entries"] == 0
+        assert forensics._extract_log_searchable_text(codex_ok.read_text(encoding="utf-8"), provider=bad_prov or "") == ""
 
 
 def test_normalize_code_ws_short_triple_quoted_strings(tmp_path: Path) -> None:
@@ -1360,16 +1381,13 @@ def test_verifier_agent_codex_json_failed_receipt_raw_ndjson_clear_and_bounded_l
     #    and clears raw NDJSON when extracted_text is empty
     def _fake_failed_watchdog(*_args, **kwargs):
         lp = Path(kwargs["log_path"])
-        decoy_step = {
-            "event": "error",
-            "error": json.dumps({
-                "manifest": [{"request_id": "VR-F1", "status": "CONFIRMED_PASS", "observed_excerpt": "DECOY"}],
-            }),
+        decoy_manifest = {
+            "manifest": [{"request_id": "VR-F1", "status": "CONFIRMED_PASS", "observed_excerpt": "DECOY"}],
         }
         lp.write_text(
             json.dumps({"event": "init", "conversation_id": "cid-fail-raw"})
             + "\n"
-            + json.dumps(decoy_step)
+            + json.dumps(decoy_manifest)
             + "\n",
             encoding="utf-8",
         )
@@ -1406,7 +1424,7 @@ def test_verifier_agent_codex_json_failed_receipt_raw_ndjson_clear_and_bounded_l
     mid_lines = ("X" * 300 + "\n") * 10
     tail_line = json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"output": "END_MARK"}}})
     big_log.write_text(f"{init_line}\n{mid_lines}{tail_line}\n", encoding="utf-8")
-    bounded = verifier_agent._read_log_bounded(big_log, max_bytes=len(tail_line) + 120)
+    bounded = verifier_agent._read_log_bounded(big_log, max_bytes=len(tail_line) + 120, provider="agy")
     b_lines = bounded.splitlines()
     assert b_lines[0] == init_line
     assert "END_MARK" in b_lines[-1]
@@ -1524,18 +1542,35 @@ def test_forensics_provider_bound_allowlist_and_bounded_log_edge_cases(tmp_path:
     big_result = json.dumps({"event": "result", "result": {"response": "B" * 2048}})
     oversized_tail.write_text(f"{real_init}\n{tail_step}\n{big_result}\n", encoding="utf-8")
     bounded_tail = forensics._read_log_bounded(oversized_tail, max_bytes=512, provider="agy")
-    assert len(bounded_tail) > len(real_init) + 100
+    bt_lines = [ln for ln in bounded_tail.splitlines() if ln.strip()]
+    assert bt_lines and bt_lines[0] == real_init
+    for ln in bt_lines:
+        assert isinstance(json.loads(ln), dict)
+    assert "FINAL_OK" in forensics._extract_log_searchable_text(bounded_tail, provider="agy")
     assert forensics.audit_verifier_manifest(
         {"provider": "agy", "log_path": str(oversized_tail), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "FINAL_OK"}]},
         repo_root=repo,
     )["ok"] is True
 
+    # 3. Rolling tail window preserves late-session outputs on oversized >max_chars logs
+    rolling_log = tmp_path / "rolling_late.log"
+    early_steps = "\n".join([
+        json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"output": "EARLY_" + ("X" * 600)}}})
+        for _ in range(6)
+    ])
+    late_step = json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"output": "LATE_VERIFIER_OK"}}})
+    rolling_log.write_text(f"{real_init}\n{early_steps}\n{late_step}\n", encoding="utf-8")
+    extracted_rolling = forensics._extract_searchable_from_file(rolling_log, provider="agy", max_bytes=1200, max_chars=512)
+    assert "LATE_VERIFIER_OK" in extracted_rolling
+    assert "EARLY_" not in extracted_rolling
+
 
 def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from council import verifier_agent, watchdog
+    from council import deliberation, verifier_agent, watchdog
 
+    monkeypatch.setenv("COUNCIL_VERIFIER_HEARTBEAT_S", "0.05")
     fake_agy = tmp_path / "fake_agy.py"
     agy_manifest = json.dumps({
         "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "evidence_command": "pytest", "artifact_paths": [], "observed_excerpt": "OK_PROP"}],
@@ -1585,13 +1620,82 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
     assert res_cop["strategy"] == "local_readonly"
     assert res_cop["ran"] is True
 
+    # run_verification(provider='copilot', strategy='agent') also avoids plain-text copilot CLI
+    monkeypatch.setenv("COUNCIL_VERIFIER_STRATEGY", "agent")
+    monkeypatch.setenv("COPILOT_CLI", "sh")
+    res_cop_agent = verifier_agent.run_verification(
+        "Verify pkg/mod.py",
+        [{"persona": "security_investigator", "falsifier": "Check pkg/mod.py"}],
+        provider="copilot",
+        model="claude-opus-4.8",
+        workdir=str(tmp_path),
+    )
+    assert res_cop_agent["strategy"] == "local_readonly"
+    assert res_cop_agent["ran"] is True
+
+    # Missing CLI fallback on deep_tmux sets strategy='local_readonly' (not 'deep_tmux')
+    monkeypatch.setenv("AGY_CLI", str(tmp_path / "nonexistent_agy_bin"))
+    monkeypatch.setattr(verifier_agent.shutil, "which", lambda _cmd: None)
+    res_missing_cli = verifier_agent.run_deep_verifier_tmux(
+        question="Verify pkg/mod.py",
+        attributed=[{"request_ids": ["VR-1"], "personas": ["security_investigator"], "item": "Check pkg/mod.py", "target": "pkg/mod.py"}],
+        provider="agy",
+        model="gemini-4-neon-high",
+        workdir=str(tmp_path),
+    )
+    assert res_missing_cli["strategy"] == "local_readonly"
+
+    # claude is routed explicitly (not coerced to 'agy')
+    res_claude = verifier_agent.run_deep_verifier_tmux(
+        question="Verify pkg/mod.py",
+        attributed=[{"request_ids": ["VR-1"], "personas": ["security_investigator"], "item": "Check pkg/mod.py", "target": "pkg/mod.py"}],
+        provider="claude",
+        model="claude-opus-4.8",
+        workdir=str(tmp_path),
+    )
+    assert res_claude["provider"] == "claude"
+    assert res_claude["strategy"] == "local_readonly"
+
+    # adjudicate_verdicts enforces verifier_result forensics in true_ceo mode
+    repo_d = tmp_path / "delib_repo"
+    repo_d.mkdir()
+    _init_git(repo_d)
+    (repo_d / "a.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_d, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_d, check=True, capture_output=True)
+    monkeypatch.setenv("COUNCIL_LEDGER_DIR", str(tmp_path / "ledger"))
+    fake_vlog = tmp_path / "fake_v.log"
+    fake_vlog.write_text("not structured\n", encoding="utf-8")
+    env_d = deliberation.prepare_blind_envelope(repo_path=str(repo_d), panel="ceo_gate", arbiter_profile="true_ceo")
+    critics_d = [
+        {"persona": p, "verdict": "allow", "confidence": 0.9, "claim": "ok", "evidence": [], "findings": [], "grounded_citations": []}
+        for p in env_d["personas"]
+    ]
+    audits_d = [{"persona": p, "status": "CLEAN", "reliability": "high", "session_ok": True, "flaws": []} for p in env_d["personas"]]
+    adj_d = deliberation.adjudicate_verdicts(
+        repo_path=str(repo_d),
+        git_state_hash=env_d["git_state_hash"],
+        stage0_report=env_d["stage0_report"],
+        critic_verdicts=critics_d,
+        arbiter_verdict={"verdict": "allow", "confidence": 0.9, "finding_dispositions": []},
+        critic_session_audits=audits_d,
+        panel="ceo_gate",
+        arbiter_profile="true_ceo",
+        record_ledger=False,
+        verifier_result={"provider": "agy", "log_path": str(fake_vlog), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "FAKE"}]},
+    )
+    assert adj_d["verdict"] == "deny"
+    assert "verifier forensic audit failed" in (adj_d["meta"].get("forensic_error") or "")
+
 
 def test_watchdog_remain_on_exit_teardown_no_pid_kill_and_symlink_rejection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import os
+
     from council import watchdog
 
-    # 1. Symlink rejection in _ensure_private_dir and _read_private_rc
+    # 1. Symlink rejection in _ensure_private_dir, _read_private_rc_checked, and _proc_start_time guard
     real_dir = tmp_path / "real_dir"
     real_dir.mkdir(mode=0o755)
     real_dir.chmod(0o755)
@@ -1605,6 +1709,14 @@ def test_watchdog_remain_on_exit_teardown_no_pid_kill_and_symlink_rejection(
     link_rc = tmp_path / "link.rc"
     link_rc.symlink_to(real_rc)
     assert watchdog._read_private_rc(link_rc) is None
+    assert watchdog._read_private_rc_checked(link_rc) == ("invalid", None)
+
+    killed_pids: list[int] = []
+    monkeypatch.setattr(watchdog.os, "killpg", lambda pgid, sig: killed_pids.append(pgid))
+    monkeypatch.setattr(watchdog.os, "kill", lambda pid, sig: killed_pids.append(pid))
+    watchdog._kill_process_tree(os.getpid(), expected_start_time=-1)
+    assert killed_pids == []
+    monkeypatch.undo()
 
     if not shutil.which("tmux"):
         return
@@ -1617,7 +1729,7 @@ def test_watchdog_remain_on_exit_teardown_no_pid_kill_and_symlink_rejection(
     monkeypatch.setenv("TMUX_TMPDIR", str(tmux_tmp))
     monkeypatch.setenv("COUNCIL_TMUX_SOCKET", sock)
     kill_calls: list[int] = []
-    monkeypatch.setattr(watchdog, "_kill_process_tree", lambda pid: kill_calls.append(pid))
+    monkeypatch.setattr(watchdog, "_kill_process_tree", lambda pid, **_kw: kill_calls.append(pid))
 
     try:
         # Start server with remain-on-exit=on and verify normal fast exit still tears down session

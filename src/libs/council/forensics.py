@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections import deque
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -286,14 +287,63 @@ def _detect_header_family(o: dict[str, Any], *, allowed_family: str = "") -> str
     return ""
 
 
+def _read_tail_complete_lines(
+    fh,
+    size: int,
+    max_bytes: int,
+) -> bytes:
+    """Read up to ``max_bytes`` bytes of complete newline-delimited lines ending near EOF."""
+    seek_pos = max(0, size - max_bytes)
+    fh.seek(seek_pos)
+    raw_tail = fh.read(max_bytes)
+    if seek_pos == 0:
+        return raw_tail
+
+    nl_idx = raw_tail.find(b"\n")
+    if nl_idx != -1 and nl_idx + 1 < len(raw_tail):
+        return raw_tail[nl_idx + 1 :]
+
+    # Tail seek landed inside an oversized final line (e.g. >max_bytes result line).
+    # Walk backward from seek_pos in bounded chunks to recover preceding complete lines
+    # without emitting a broken mid-line JSON fragment.
+    walk_limit = min(seek_pos, max(max_bytes * 2, 1024 * 1024))
+    chunk_size = 65536
+    pos = seek_pos
+    found_end = -1
+    min_pos = seek_pos - walk_limit
+    while pos > min_pos:
+        read_start = max(min_pos, pos - chunk_size)
+        fh.seek(read_start)
+        chunk = fh.read(pos - read_start)
+        rel = chunk.rfind(b"\n")
+        if rel != -1:
+            found_end = read_start + rel + 1
+            break
+        pos = read_start
+
+    if found_end <= 0:
+        return b""
+    read_start = max(0, found_end - max_bytes)
+    fh.seek(read_start)
+    recovered = fh.read(found_end - read_start)
+    if read_start > 0:
+        first_nl = recovered.find(b"\n")
+        if first_nl == -1:
+            return b""
+        recovered = recovered[first_nl + 1 :]
+    return recovered
+
+
 def _read_log_bounded(
     path: Path,
     max_bytes: int = 32 * 1024 * 1024,
     *,
     provider: str = "",
 ) -> str:
-    norm_p = provider.strip().lower()
-    allowed_family = _STRUCTURED_PROVIDER_MAP.get(norm_p, "") if norm_p else ""
+    norm_p = (provider or "").strip().lower()
+    allowed_family = _STRUCTURED_PROVIDER_MAP.get(norm_p)
+    if not allowed_family:
+        return ""
     try:
         size = path.stat().st_size
         with path.open("rb") as fh:
@@ -301,35 +351,32 @@ def _read_log_bounded(
                 return fh.read(max_bytes).decode("utf-8", errors="replace")
 
             header_line = ""
-            if not (norm_p and not allowed_family):
-                head_scan_limit = min(max(max_bytes, 1024 * 1024), 4 * 1024 * 1024)
-                scanned = 0
-                while scanned < head_scan_limit:
-                    raw_line = fh.readline(head_scan_limit - scanned)
-                    if not raw_line:
-                        break
-                    scanned += len(raw_line)
-                    if not raw_line.endswith(b"\n") and scanned >= head_scan_limit:
-                        break
-                    s = raw_line.decode("utf-8", errors="replace").strip()
-                    if not s.startswith("{"):
-                        continue
-                    try:
-                        obj = json.loads(s)
-                    except (ValueError, TypeError):
-                        continue
-                    if isinstance(obj, dict) and _detect_header_family(obj, allowed_family=allowed_family):
-                        header_line = s
-                        break
+            head_scan_limit = min(max(max_bytes, 1024 * 1024), 4 * 1024 * 1024)
+            scanned = 0
+            while scanned < head_scan_limit:
+                raw_line = fh.readline(head_scan_limit - scanned)
+                if not raw_line:
+                    break
+                scanned += len(raw_line)
+                if not raw_line.endswith(b"\n") and scanned >= head_scan_limit:
+                    break
+                s = raw_line.decode("utf-8", errors="replace").strip()
+                if not s.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(s)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(obj, dict) and _detect_header_family(obj, allowed_family=allowed_family):
+                    header_line = s
+                    break
 
-            fh.seek(max(0, size - max_bytes))
-            raw_tail = fh.read(max_bytes)
-            nl_idx = raw_tail.find(b"\n")
-            if nl_idx != -1 and nl_idx + 1 < len(raw_tail):
-                raw_tail = raw_tail[nl_idx + 1 :]
+            if not header_line:
+                return ""
+            raw_tail = _read_tail_complete_lines(fh, size, max_bytes)
             tail = raw_tail.decode("utf-8", errors="replace")
-            if header_line and header_line not in tail[: len(header_line) + 16]:
-                return f"{header_line}\n{tail}"
+            if header_line not in tail[: len(header_line) + 16]:
+                return f"{header_line}\n{tail}" if tail else header_line
             return tail
     except OSError:
         return ""
@@ -341,16 +388,12 @@ def _extract_searchable_from_lines(
     provider: str = "",
     max_chars: int = 32 * 1024 * 1024,
 ) -> str:
-    norm_p = provider.strip().lower()
-    if norm_p:
-        bound_family = _STRUCTURED_PROVIDER_MAP.get(norm_p)
-        if bound_family is None:
-            return ""
-    else:
-        bound_family = ""
+    bound_family = _STRUCTURED_PROVIDER_MAP.get((provider or "").strip().lower())
+    if not bound_family:
+        return ""
 
-    active_family = ""
-    tool_parts: list[str] = []
+    seen_header = False
+    tool_parts: deque[str] = deque()
     total_chars = 0
 
     for line in lines:
@@ -364,14 +407,13 @@ def _extract_searchable_from_lines(
         if not isinstance(o, dict):
             continue
 
-        if not active_family:
-            detected = _detect_header_family(o, allowed_family=bound_family)
-            if detected:
-                active_family = detected
+        if not seen_header:
+            if _detect_header_family(o, allowed_family=bound_family) == bound_family:
+                seen_header = True
             continue
 
-        before_len = len(tool_parts)
-        if active_family == "agy":
+        extracted: list[str] = []
+        if bound_family == "agy":
             if str(o.get("event") or "") == "step_update":
                 su = o.get("step_update")
                 if isinstance(su, dict) and str(su.get("step_type") or "") == "tool":
@@ -379,12 +421,12 @@ def _extract_searchable_from_lines(
                     if st_val in _AGY_COMPLETED_STATES:
                         ti = su.get("tool_info")
                         if isinstance(ti, dict):
-                            _collect_tool_output_fields(ti, tool_parts)
+                            _collect_tool_output_fields(ti, extracted)
                         _collect_tool_output_fields(
                             {k: v for k, v in su.items() if k != "tool_info"},
-                            tool_parts,
+                            extracted,
                         )
-        elif active_family == "codex":
+        elif bound_family == "codex":
             if str(o.get("type") or "") == "item.completed":
                 item = o.get("item")
                 if isinstance(item, dict) and str(item.get("type") or "") in {
@@ -392,21 +434,27 @@ def _extract_searchable_from_lines(
                     "mcp_tool_call",
                     "file_change",
                 }:
-                    _collect_tool_output_fields(item, tool_parts)
+                    _collect_tool_output_fields(item, extracted)
                     res_obj = item.get("result")
                     if isinstance(res_obj, dict):
-                        _collect_tool_output_fields(res_obj, tool_parts)
-        elif active_family == "claude" and str(o.get("type") or "") == "user":
+                        _collect_tool_output_fields(res_obj, extracted)
+        elif bound_family == "claude" and str(o.get("type") or "") == "user":
             msg = o.get("message")
             if isinstance(msg, dict) and isinstance(msg.get("content"), list):
                 for blk in msg["content"]:
                     if isinstance(blk, dict) and str(blk.get("type") or "") == "tool_result":
-                        _collect_tool_output_fields(blk, tool_parts)
+                        _collect_tool_output_fields(blk, extracted)
 
-        for added in tool_parts[before_len:]:
+        for added in extracted:
+            if not added:
+                continue
+            tool_parts.append(added)
             total_chars += len(added)
-        if total_chars >= max_chars:
-            break
+        while len(tool_parts) > 1 and total_chars > max_chars:
+            total_chars -= len(tool_parts.popleft())
+        if len(tool_parts) == 1 and total_chars > max_chars:
+            tool_parts[0] = tool_parts[0][-max_chars:]
+            total_chars = len(tool_parts[0])
 
     return "\n".join(tool_parts)
 
@@ -415,28 +463,67 @@ def _extract_searchable_from_file(
     path: Path,
     *,
     provider: str = "",
+    max_bytes: int = 32 * 1024 * 1024,
     max_line_bytes: int = 8 * 1024 * 1024,
     max_chars: int = 32 * 1024 * 1024,
 ) -> str:
-    def _iter_bounded_lines() -> Iterable[str]:
-        try:
-            with path.open("rb") as fh:
-                while True:
-                    raw = fh.readline(max_line_bytes + 1)
+    bound_family = _STRUCTURED_PROVIDER_MAP.get((provider or "").strip().lower())
+    if not bound_family:
+        return ""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size <= max_bytes:
+                lines: list[str] = []
+                read_bytes = 0
+                while read_bytes < max_bytes:
+                    raw = fh.readline(min(max_line_bytes + 1, max_bytes - read_bytes))
                     if not raw:
                         break
+                    read_bytes += len(raw)
                     if len(raw) > max_line_bytes:
-                        while not raw.endswith(b"\n"):
-                            more = fh.readline(max_line_bytes + 1)
+                        while not raw.endswith(b"\n") and read_bytes < max_bytes:
+                            more = fh.readline(min(max_line_bytes + 1, max_bytes - read_bytes))
                             if not more:
                                 break
+                            read_bytes += len(more)
                             raw = more
                         continue
-                    yield raw.decode("utf-8", errors="replace")
-        except OSError:
-            return
+                    lines.append(raw.decode("utf-8", errors="replace"))
+                return _extract_searchable_from_lines(lines, provider=provider, max_chars=max_chars)
 
-    return _extract_searchable_from_lines(_iter_bounded_lines(), provider=provider, max_chars=max_chars)
+            # Bounded head scan for provider init header, then bounded tail read for newest outputs
+            header_line = ""
+            head_scan_limit = min(max(max_bytes, 1024 * 1024), 4 * 1024 * 1024)
+            scanned = 0
+            while scanned < head_scan_limit:
+                raw_line = fh.readline(head_scan_limit - scanned)
+                if not raw_line:
+                    break
+                scanned += len(raw_line)
+                if not raw_line.endswith(b"\n") and scanned >= head_scan_limit:
+                    break
+                s = raw_line.decode("utf-8", errors="replace").strip()
+                if not s.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(s)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(obj, dict) and _detect_header_family(obj, allowed_family=bound_family) == bound_family:
+                    header_line = s
+                    break
+            if not header_line:
+                return ""
+            raw_tail = _read_tail_complete_lines(fh, size, max_bytes)
+            tail_lines = raw_tail.decode("utf-8", errors="replace").splitlines()
+            return _extract_searchable_from_lines(
+                [header_line, *tail_lines],
+                provider=provider,
+                max_chars=max_chars,
+            )
+    except OSError:
+        return ""
 
 
 def _extract_log_searchable_text(log_text: str, *, provider: str = "") -> str:

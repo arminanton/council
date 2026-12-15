@@ -80,9 +80,27 @@ def _read_tail(path: Path, max_bytes: int = 200_000) -> str:
         return ""
 
 
-def _kill_process_tree(pid: int) -> None:
+def _proc_start_time(pid: int) -> int | None:
+    if pid <= 0 or not os.path.isdir("/proc"):
+        return None
+    try:
+        stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rp = stat_txt.rfind(")")
+        if rp == -1:
+            return None
+        fields = stat_txt[rp + 2 :].split()
+        return int(fields[19]) if len(fields) > 19 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _kill_process_tree(pid: int, *, expected_start_time: int | None = None) -> None:
     if pid <= 0:
         return
+    if expected_start_time is not None:
+        cur_start = _proc_start_time(pid)
+        if cur_start is None or cur_start != expected_start_time:
+            return
     try:
         pgid = os.getpgid(pid)
         os.killpg(pgid, signal.SIGTERM)
@@ -95,8 +113,8 @@ def _kill_process_tree(pid: int) -> None:
             logger.debug("watchdog kill fallback skipped for pid %s: %s", pid, exc)
 
 
-def _tmux_base_cmd() -> list[str]:
-    sock = os.environ.get("COUNCIL_TMUX_SOCKET", "").strip()
+def _tmux_base_cmd(socket_name: str = "") -> list[str]:
+    sock = (socket_name or os.environ.get("COUNCIL_TMUX_SOCKET", "")).strip()
     return ["tmux", "-f", "/dev/null", "-L", sock] if sock else ["tmux", "-f", "/dev/null"]
 
 
@@ -118,31 +136,38 @@ def _ensure_private_dir(path: Path) -> None:
         logger.debug("watchdog: chmod private dir skipped for %s: %s", path, exc)
 
 
-def _read_private_rc(path: Path) -> int | None:
+def _read_private_rc_checked(path: Path) -> tuple[str, int | None]:
     try:
         fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return "missing", None
     except OSError:
-        return None
+        return "invalid", None
     try:
         st = os.fstat(fd)
     except OSError:
         os.close(fd)
-        return None
+        return "invalid", None
     if st.st_uid != os.geteuid() or not stat.S_ISREG(st.st_mode):
         os.close(fd)
-        return None
+        return "invalid", None
     try:
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
             text = fh.read()
     except (OSError, ValueError):
-        return 1
+        return "ok", 1
     lines = text.strip().splitlines()
     if not lines:
-        return 1
+        return "ok", 1
     try:
-        return int(lines[0])
+        return "ok", int(lines[0])
     except ValueError:
-        return 1
+        return "ok", 1
+
+
+def _read_private_rc(path: Path) -> int | None:
+    status, rc = _read_private_rc_checked(path)
+    return rc if status == "ok" else None
 
 
 def _write_private_file(path: Path, text: str, mode: int = 0o600) -> None:
@@ -176,10 +201,10 @@ def _tmux_client_env() -> dict[str, str]:
     return out
 
 
-def _tmux_capture_pane(session: str, lines: int = 200) -> str:
+def _tmux_capture_pane(session: str, lines: int = 200, *, socket_name: str = "") -> str:
     try:
         proc = subprocess.run(
-            [*_tmux_base_cmd(), "capture-pane", "-p", "-t", session, "-S", f"-{max(20, lines)}"],
+            [*_tmux_base_cmd(socket_name), "capture-pane", "-p", "-t", session, "-S", f"-{max(20, lines)}"],
             env=_tmux_client_env(),
             capture_output=True,
             text=True,
@@ -191,10 +216,10 @@ def _tmux_capture_pane(session: str, lines: int = 200) -> str:
         return ""
 
 
-def _tmux_session_alive(session: str) -> bool:
+def _tmux_session_alive(session: str, *, socket_name: str = "") -> bool:
     try:
         proc = subprocess.run(
-            [*_tmux_base_cmd(), "has-session", "-t", session],
+            [*_tmux_base_cmd(socket_name), "has-session", "-t", session],
             env=_tmux_client_env(),
             capture_output=True,
             text=True,
@@ -206,10 +231,10 @@ def _tmux_session_alive(session: str) -> bool:
         return False
 
 
-def _tmux_kill_session(session: str) -> None:
+def _tmux_kill_session(session: str, *, socket_name: str = "") -> None:
     try:
         subprocess.run(
-            [*_tmux_base_cmd(), "kill-session", "-t", session],
+            [*_tmux_base_cmd(socket_name), "kill-session", "-t", session],
             env=_tmux_client_env(),
             capture_output=True,
             text=True,
@@ -220,10 +245,26 @@ def _tmux_kill_session(session: str) -> None:
         logger.debug("tmux kill-session skipped for %s: %s", session, exc)
 
 
-def _tmux_pane_pid(session: str) -> int:
+def _tmux_kill_server(socket_name: str) -> None:
+    if not socket_name:
+        return
+    try:
+        subprocess.run(
+            [*_tmux_base_cmd(socket_name), "kill-server"],
+            env=_tmux_client_env(),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("tmux kill-server skipped for %s: %s", socket_name, exc)
+
+
+def _tmux_pane_pid(session: str, *, socket_name: str = "") -> int:
     try:
         proc = subprocess.run(
-            [*_tmux_base_cmd(), "list-panes", "-t", session, "-F", "#{pane_pid}"],
+            [*_tmux_base_cmd(socket_name), "list-panes", "-t", session, "-F", "#{pane_pid}"],
             env=_tmux_client_env(),
             capture_output=True,
             text=True,
@@ -418,7 +459,12 @@ def _run_tmux_watchdog(
         "sys.exit(rc)",
     ]) + "\n"
 
+    explicit_sock = os.environ.get("COUNCIL_TMUX_SOCKET", "").strip()
+    auto_sock = "" if explicit_sock else f"c-{os.getpid()}-{secrets.token_hex(3)}"
+    sock = explicit_sock or auto_sock
+
     pane_pid = 0
+    pane_start_time: int | None = None
     session_started = False
     kill_tree_needed = False
     try:
@@ -434,7 +480,7 @@ def _run_tmux_watchdog(
 
         new_sess = subprocess.run(
             [
-                *_tmux_base_cmd(),
+                *_tmux_base_cmd(sock),
                 "new-session",
                 "-d",
                 "-s",
@@ -468,7 +514,8 @@ def _run_tmux_watchdog(
 
         session_started = True
         kill_tree_needed = True
-        pane_pid = _tmux_pane_pid(session)
+        pane_pid = _tmux_pane_pid(session, socket_name=sock)
+        pane_start_time = _proc_start_time(pane_pid)
         last_progress = time.monotonic()
         last_pane_hash = ""
         last_log_size = -1
@@ -478,13 +525,27 @@ def _run_tmux_watchdog(
         repeat_count = 0
 
         while True:
-            if cancel_check is not None:
-                cancel_check()
-            rc = _read_private_rc(rc_file)
-            if rc is not None:
+            rc_status, rc = _read_private_rc_checked(rc_file)
+            if rc_status == "invalid":
+                stdout = _read_tail(log_path)
+                pane_tail = _tmux_capture_pane(session, 200, socket_name=sock)
+                if not pane_tail.strip():
+                    pane_tail = "\n".join(stdout.splitlines()[-200:])
+                return WatchdogResult(
+                    status="failed",
+                    exit_code=1,
+                    stdout=stdout,
+                    log_path=str(log_path),
+                    pane_tail=pane_tail,
+                    duration_s=round(time.monotonic() - started, 3),
+                    heartbeats=heartbeats,
+                    runner="tmux",
+                    stall_reason="rc_file integrity check failed",
+                )
+            if rc_status == "ok" and rc is not None:
                 kill_tree_needed = False
                 stdout = _read_tail(log_path)
-                pane_tail = _tmux_capture_pane(session, 200)
+                pane_tail = _tmux_capture_pane(session, 200, socket_name=sock)
                 if not pane_tail.strip():
                     pane_tail = "\n".join(stdout.splitlines()[-200:])
                 return WatchdogResult(
@@ -497,13 +558,15 @@ def _run_tmux_watchdog(
                     heartbeats=heartbeats,
                     runner="tmux",
                 )
+            if cancel_check is not None:
+                cancel_check()
 
             now = time.monotonic()
             if (now - started) >= max_wall_s:
-                pane_tail = _tmux_capture_pane(session, 200)
+                pane_tail = _tmux_capture_pane(session, 200, socket_name=sock)
                 if pane_pid > 0:
-                    _kill_process_tree(pane_pid)
-                _tmux_kill_session(session)
+                    _kill_process_tree(pane_pid, expected_start_time=pane_start_time)
+                _tmux_kill_session(session, socket_name=sock)
                 kill_tree_needed = False
                 session_started = False
                 stdout = _read_tail(log_path)
@@ -521,7 +584,7 @@ def _run_tmux_watchdog(
                     stall_reason=f"exceeded max_wall_s={max_wall_s:.0f}s",
                 )
 
-            pane_txt = _tmux_capture_pane(session, 100)
+            pane_txt = _tmux_capture_pane(session, 100, socket_name=sock)
             pane_hash = _hash_text(pane_txt)
             log_size = log_path.stat().st_size if log_path.is_file() else 0
             cpu = _proc_tree_cpu_ticks(pane_pid)
@@ -545,7 +608,8 @@ def _run_tmux_watchdog(
                     repeat_tail_hash = tail_sig
                     repeat_count = 1
 
-            if not _tmux_session_alive(session) and _read_private_rc(rc_file) is None:
+            rc_status_after, _ = _read_private_rc_checked(rc_file)
+            if not _tmux_session_alive(session, socket_name=sock) and rc_status_after == "missing":
                 # Session exited unexpectedly before writing rc_file
                 kill_tree_needed = False
                 session_started = False
@@ -564,10 +628,10 @@ def _run_tmux_watchdog(
                 )
 
             if (now - last_progress) >= stall_s:
-                pane_tail = _tmux_capture_pane(session, 200)
+                pane_tail = _tmux_capture_pane(session, 200, socket_name=sock)
                 if pane_pid > 0:
-                    _kill_process_tree(pane_pid)
-                _tmux_kill_session(session)
+                    _kill_process_tree(pane_pid, expected_start_time=pane_start_time)
+                _tmux_kill_session(session, socket_name=sock)
                 kill_tree_needed = False
                 session_started = False
                 stdout = _read_tail(log_path)
@@ -589,9 +653,11 @@ def _run_tmux_watchdog(
             heartbeats += 1
     finally:
         if kill_tree_needed and pane_pid > 0:
-            _kill_process_tree(pane_pid)
+            _kill_process_tree(pane_pid, expected_start_time=pane_start_time)
         if session_started:
-            _tmux_kill_session(session)
+            _tmux_kill_session(session, socket_name=sock)
+        if auto_sock:
+            _tmux_kill_server(auto_sock)
         payload_file.unlink(missing_ok=True)
         shim_file.unlink(missing_ok=True)
         rc_file.unlink(missing_ok=True)

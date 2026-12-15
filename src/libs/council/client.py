@@ -712,15 +712,24 @@ def _agy_argv_max_bytes() -> int:
         return 96000
 
 
-def _extract_agy_json_response(raw_text: str) -> tuple[str, str]:
+def _extract_agy_json_response(
+    raw_text: str,
+    *,
+    strict_stream_result: bool = False,
+) -> tuple[str, str]:
     """Extract (response_text, conversation_id) from `agy --output-format json|stream-json`, or fall back to raw text."""
     stripped = (raw_text or "").strip()
     if not stripped:
         return "", ""
 
+    saw_stream_event = False
+
     def _unpack(obj: object) -> tuple[bool, str, str]:
+        nonlocal saw_stream_event
         if not isinstance(obj, dict):
             return False, "", ""
+        if obj.get("event") in {"init", "step_update", "error", "result"}:
+            saw_stream_event = True
         if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
             inner = obj["result"]
             cid = str(
@@ -812,6 +821,8 @@ def _extract_agy_json_response(raw_text: str) -> tuple[str, str]:
         done = _consume(obj)
         if done is not None:
             return done
+    if strict_stream_result and saw_stream_event:
+        return "", fallback_cid
     return stripped, fallback_cid
 
 

@@ -2875,6 +2875,7 @@ def adjudicate_verdicts(
     context: str = "",
     files: list[str] | None = None,
     evidence_receipts: list[dict[str, Any]] | None = None,
+    verifier_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Deterministically validate grounded citations, audit sycophancy, enforce
     True-CEO veto coercion, and record the verified verdict + git_state_hash.
@@ -3199,13 +3200,16 @@ def adjudicate_verdicts(
         forensic_error = f"Gate panel '{resolved_panel_name}' requires arbiter_profile='true_ceo' (got '{arbiter_profile}')"
     elif arbiter_profile == "true_ceo":
         auto_forensics_used = False
+        auto_verifier_audit: dict[str, Any] | None = None
         if critic_session_audits is None:
             auto_res = forensics.audit_critics_and_verifier(
                 deliberations=deliberations,
                 repo_root=eff_repo,
                 stage0_report=stage0_data,
+                verifier_result=verifier_result,
             )
             critic_session_audits = auto_res["critic_session_audits"]
+            auto_verifier_audit = auto_res.get("verifier_audit")
             auto_forensics_used = True
         if not critic_session_audits:
             forensic_error = "Missing mandatory critic_session_audits for true_ceo adjudication"
@@ -3251,6 +3255,15 @@ def adjudicate_verdicts(
                 forensic_error = f"Incomplete critic_session_audits: missing audit(s) for {', '.join(missing_audits)}"
             elif flagged_audits:
                 forensic_error = f"Critic session forensic audit flagged unreliable/failed session(s): {', '.join(flagged_audits)}"
+        if not forensic_error and verifier_result is not None:
+            v_audit = (
+                auto_verifier_audit
+                if auto_verifier_audit is not None
+                else forensics.audit_verifier_manifest(verifier_result, repo_root=eff_repo)
+            )
+            if not v_audit.get("ok"):
+                issues = "; ".join(str(x) for x in (v_audit.get("issues") or [])[:4])
+                forensic_error = f"Stage 2 verifier forensic audit failed: {issues or 'unverified manifest'}"
 
     ceo_verdict, ceo_override_reason = _enforce_ceo_verdict(
         arbiter,

@@ -60,7 +60,7 @@ logger = logging.getLogger(__name__)
 
 # Providers whose agent CLI can actually run tools for verification.
 _AGENT_PROVIDERS = {"copilot", "copilot-cli", "codex", "codex-cli", "agy", "antigravity"}
-_STRUCTURED_DEEP_PROVIDERS = {"agy", "antigravity", "codex", "codex-cli"}
+_STRUCTURED_DEEP_PROVIDERS = {"agy", "antigravity", "codex", "codex-cli", "claude", "claude-cli", "claude-code"}
 _PLAIN_TEXT_DEEP_PROVIDERS = {"copilot", "copilot-cli"}
 
 
@@ -497,6 +497,7 @@ def _run_search_verification(question: str, brief: list[str], result: dict[str, 
     if not receipts and search_errors:
         result["error"] = "; ".join(search_errors)[:200]
         result["verification_incomplete"] = True
+    result["strategy"] = "search"
     result["findings"] = findings
     result["receipts"] = receipts
     result["ran"] = bool(receipts)  # only 'ran' when we produced usable evidence
@@ -863,6 +864,7 @@ def _run_local_readonly_verification(
     if not receipts:
         return _run_search_verification(question, brief, result)
 
+    result["strategy"] = "local_readonly"
     result["findings"] = findings
     result["receipts"] = receipts
     result["ran"] = True
@@ -937,6 +939,16 @@ def run_verification(
         _attribute_findings(out, attributed)
         return out
 
+    if strategy == "agent" and provider.strip().lower() in _PLAIN_TEXT_DEEP_PROVIDERS:
+        if workdir and os.path.isdir(workdir):
+            result["strategy"] = "local_readonly"
+            out = _run_local_readonly_verification(question, brief, context, workdir, result)
+        else:
+            result["strategy"] = "search"
+            out = _run_search_verification(question, brief, result)
+        _attribute_findings(out, attributed)
+        return out
+
     command = _agent_command(provider, model, _verifier_prompt(question, brief, context))
     if not command or not shutil.which(command[0]):
         if workdir and os.path.isdir(workdir):
@@ -998,13 +1010,10 @@ def run_verification(
             _is_truthy_env,
         )
 
-        extracted_text, ephem_cid = _extract_agy_json_response(text)
+        extracted_text, ephem_cid = _extract_agy_json_response(text, strict_stream_result=True)
         if ephem_cid and not _is_truthy_env("COUNCIL_KEEP_AGY_SESSIONS"):
             _delete_ephemeral_agy_conversation(ephem_cid, command[0])
-        if extracted_text:
-            text = extracted_text
-        elif ephem_cid or '"event":' in text:
-            text = ""
+        text = extracted_text
     elif provider.strip().lower() in {"codex", "codex-cli"}:
         text = _extract_codex_json_response(text)
 
@@ -1271,6 +1280,7 @@ def run_deep_verifier_tmux(
     out["provider"] = eff_provider
     command = _agent_command(eff_provider, model, prompt)
     if not command or not shutil.which(command[0]):
+        out["strategy"] = "local_readonly"
         return _run_local_readonly_verification(question, [a["item"] for a in attributed], context, wd, out)
 
     if audit_dir is None:
@@ -1311,13 +1321,10 @@ def run_deep_verifier_tmux(
     if not raw_text:
         raw_text = wres.stdout
     if eff_provider in {"agy", "antigravity"}:
-        extracted_text, ephem_cid = _extract_agy_json_response(raw_text)
+        extracted_text, ephem_cid = _extract_agy_json_response(raw_text, strict_stream_result=True)
         if ephem_cid and not _is_truthy_env("COUNCIL_KEEP_AGY_SESSIONS"):
             _delete_ephemeral_agy_conversation(ephem_cid, command[0])
-        if extracted_text:
-            raw_text = extracted_text
-        elif ephem_cid or '"event":' in raw_text:
-            raw_text = ""
+        raw_text = extracted_text
     elif eff_provider in {"codex", "codex-cli"}:
         raw_text = _extract_codex_json_response(raw_text)
 
