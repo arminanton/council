@@ -430,3 +430,77 @@ def test_adjudicate_verdicts_dict_critics_auto_forensics_and_install_agy(tmp_pat
     # CLI parser accepts --target agy --gemini-home
     rc = cli.main(["install", "--target", "agy", "--gemini-home", str(ghome), "--copy", "--json"])
     assert rc == 0 and pdest.is_dir() and not pdest.is_symlink()
+
+
+def test_extract_agy_stream_json_and_large_prompt_stdin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from council import client
+
+    # 1. NDJSON stream-json unpacking: full stream and partial timeout recovery
+    stream_raw = "\n".join([
+        json.dumps({"event": "init", "conversation_id": "cid-stream-1"}),
+        json.dumps({"event": "step_update", "step_type": "agent_response", "text_delta": "hi"}),
+        json.dumps({"event": "result", "result": {"conversation_id": "cid-stream-1", "status": "SUCCESS", "response": '{"ok": true}'}}),
+    ])
+    resp_text, cid = client._extract_agy_json_response(stream_raw)
+    assert resp_text == '{"ok": true}'
+    assert cid == "cid-stream-1"
+
+    partial_raw = "\n".join([
+        json.dumps({"event": "init", "conversation_id": "cid-partial-9"}),
+        json.dumps({"event": "step_update", "conversation_id": "cid-partial-9", "text_delta": "..."}),
+    ])
+    partial_resp, partial_cid = client._extract_agy_json_response(partial_raw)
+    assert partial_cid == "cid-partial-9"
+    assert "cid-partial-9" in partial_resp
+
+    # 2. Large prompt (>140 KB, exceeding Linux MAX_ARG_STRLEN) routes cleanly via stdin stream-json
+    fake_agy = tmp_path / "agy"
+    deleted_log = tmp_path / "deleted.log"
+    argv_log = tmp_path / "argv.log"
+    stdin_log = tmp_path / "stdin.log"
+    fake_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"deleted_log = {str(deleted_log)!r}\n"
+        f"argv_log = {str(argv_log)!r}\n"
+        f"stdin_log = {str(stdin_log)!r}\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] in (['conversations', 'clean'], ['conversations', 'delete']):\n"
+        "    with open(deleted_log, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(args[-1] + '\\n')\n"
+        "    sys.exit(0)\n"
+        "with open(argv_log, 'w', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(args))\n"
+        "raw_in = sys.stdin.read()\n"
+        "with open(stdin_log, 'w', encoding='utf-8') as fh:\n"
+        "    fh.write(raw_in)\n"
+        "msg = json.loads(raw_in.strip())\n"
+        "prompt_text = msg['message']['content']\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'cid-huge-1'}))\n"
+        "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'cid-huge-1', 'response': f'len={len(prompt_text)}'}}))\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+    monkeypatch.setenv("AGY_CLI", str(fake_agy))
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(tmp_path / "ws"))
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+
+    huge_prompt = "X" * 145000
+    monkeypatch.delenv("COUNCIL_KEEP_AGY_SESSIONS", raising=False)
+    out = asyncio.run(client.cli_call("SYS", huge_prompt, provider="agy", model="gemini-4-hydrogen-high"))
+    assert out.text == f"len={len('SYS') + 2 + len(huge_prompt)}"
+    seen_args = json.loads(argv_log.read_text(encoding="utf-8"))
+    assert "-p" not in seen_args
+    assert seen_args[seen_args.index("--input-format") + 1] == "stream-json"
+    assert seen_args[seen_args.index("--output-format") + 1] == "stream-json"
+    assert deleted_log.read_text(encoding="utf-8").strip().splitlines() == ["cid-huge-1"]
+
+    # When COUNCIL_KEEP_AGY_SESSIONS=1, stream-json still unpacks response text but skips delete
+    deleted_log.unlink()
+    monkeypatch.setenv("COUNCIL_KEEP_AGY_SESSIONS", "1")
+    out2 = asyncio.run(client.cli_call("SYS", huge_prompt, provider="agy", model="gemini-4-hydrogen-high"))
+    assert out2.text == f"len={len('SYS') + 2 + len(huge_prompt)}"
+    assert not deleted_log.exists()

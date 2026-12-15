@@ -691,34 +691,71 @@ def _delete_ephemeral_agy_conversation(conversation_id: str, binary: str = "") -
         return False
 
 
+def _agy_argv_max_bytes() -> int:
+    raw = os.environ.get("COUNCIL_AGY_ARGV_MAX_BYTES", "96000").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 96000
+
+
 def _extract_agy_json_response(raw_text: str) -> tuple[str, str]:
-    """Extract (response_text, conversation_id) from `agy --output-format json`, or fall back to raw text."""
+    """Extract (response_text, conversation_id) from `agy --output-format json|stream-json`, or fall back to raw text."""
     stripped = (raw_text or "").strip()
     if not stripped:
         return "", ""
 
-    def _unpack(obj: object) -> tuple[str, str] | None:
+    def _unpack(obj: object) -> tuple[bool, str, str]:
         if not isinstance(obj, dict):
-            return None
+            return False, "", ""
+        if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+            inner = obj["result"]
+            cid = str(
+                inner.get("conversation_id")
+                or inner.get("conversationId")
+                or inner.get("session_id")
+                or obj.get("conversation_id")
+                or obj.get("conversationId")
+                or obj.get("session_id")
+                or ""
+            ).strip()
+            if "response" in inner:
+                val = inner.get("response")
+                resp_text = "" if val is None else str(val).strip()
+                return True, resp_text, cid
+            if cid:
+                return False, "", cid
+            return False, "", ""
         if (
             "response" not in obj
             and "conversation_id" not in obj
             and "conversationId" not in obj
             and "session_id" not in obj
         ):
-            return None
+            return False, "", ""
         cid = str(obj.get("conversation_id") or obj.get("conversationId") or obj.get("session_id") or "").strip()
         if "response" in obj:
             val = obj.get("response")
             resp_text = "" if val is None else str(val).strip()
-            return resp_text, cid
-        return stripped, cid
+            return True, resp_text, cid
+        return False, "", cid
+
+    fallback_cid = ""
+
+    def _consume(obj: object) -> tuple[str, str] | None:
+        nonlocal fallback_cid
+        has_resp, resp_text, cid = _unpack(obj)
+        if cid and not fallback_cid:
+            fallback_cid = cid
+        if has_resp:
+            return resp_text, (cid or fallback_cid)
+        return None
 
     if stripped.startswith("{"):
         try:
-            unpacked = _unpack(json.loads(stripped))
-            if unpacked is not None:
-                return unpacked
+            done = _consume(json.loads(stripped))
+            if done is not None:
+                return done
         except (ValueError, TypeError) as exc:
             logger.debug("Direct JSON parse of agy output failed (%s); scanning lines", exc)
 
@@ -741,9 +778,9 @@ def _extract_agy_json_response(raw_text: str) -> tuple[str, str]:
             obj, _ = decoder.raw_decode(stripped, start)
         except (ValueError, TypeError):
             continue
-        unpacked = _unpack(obj)
-        if unpacked is not None:
-            return unpacked
+        done = _consume(obj)
+        if done is not None:
+            return done
 
     # Fallback: single-line preamble preceding an inline JSON object (e.g. `WARN: ready {"response": ...}`)
     inline_offsets: list[int] = []
@@ -759,10 +796,10 @@ def _extract_agy_json_response(raw_text: str) -> tuple[str, str]:
             obj, _ = decoder.raw_decode(stripped, start)
         except (ValueError, TypeError):
             continue
-        unpacked = _unpack(obj)
-        if unpacked is not None:
-            return unpacked
-    return stripped, ""
+        done = _consume(obj)
+        if done is not None:
+            return done
+    return stripped, fallback_cid
 
 
 async def cli_call(
@@ -778,10 +815,35 @@ async def cli_call(
     model = model or os.environ.get("COUNCIL_MODEL", "offline-same-model")
     if provider == "offline":
         return await offline_call(system, prompt, model=model, max_tokens=max_tokens)
-    command = list(_cli_command(provider, model, f"{system}\n\n{prompt}"))
+    full_prompt = f"{system}\n\n{prompt}"
+    command = list(_cli_command(provider, model, full_prompt))
     is_agy = provider.strip().lower() in ("agy", "antigravity")
     keep_agy = _is_truthy_env("COUNCIL_KEEP_AGY_SESSIONS")
-    if is_agy and not keep_agy and "--output-format" in command:
+    used_stream_json = False
+    stdin_payload: bytes | None = None
+    if is_agy and len(full_prompt.encode("utf-8")) > _agy_argv_max_bytes() and len(command) >= 2 and command[-2] == "-p":
+        command = command[:-2]
+        if "--output-format" in command:
+            fmt_idx = command.index("--output-format")
+            if fmt_idx + 1 < len(command):
+                command[fmt_idx + 1] = "stream-json"
+            else:
+                command.append("stream-json")
+        else:
+            command += ["--output-format", "stream-json"]
+        if "--input-format" in command:
+            in_idx = command.index("--input-format")
+            if in_idx + 1 < len(command):
+                command[in_idx + 1] = "stream-json"
+            else:
+                command.append("stream-json")
+        else:
+            command += ["--input-format", "stream-json"]
+        stdin_payload = (
+            json.dumps({"event": "user", "message": {"content": full_prompt}}, ensure_ascii=False) + "\n"
+        ).encode("utf-8")
+        used_stream_json = True
+    elif is_agy and not keep_agy and "--output-format" in command:
         fmt_idx = command.index("--output-format")
         if fmt_idx + 1 < len(command) and command[fmt_idx + 1] == "text":
             command[fmt_idx + 1] = "json"
@@ -799,15 +861,20 @@ async def cli_call(
     log_path = audit_dir / f"run-{run_id}.log"
     log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     log_fh = os.fdopen(log_fd, "wb", buffering=0)
+    cmd_desc = (
+        f"{' '.join(command)} <STDIN:stream-json len={len(full_prompt)} chars>"
+        if used_stream_json
+        else f"{' '.join(command[:-1])} <PROMPT len={len(full_prompt)} chars>"
+    )
     header = (
         f"# council run {run_id}\n"
         f"# provider: {provider}  model: {model}\n"
         f"# workdir: {workdir or os.getcwd()}\n"
         f"# timeout: {timeout if timeout is not None else 'unbounded'}\n"
-        f"# command: {' '.join(command[:-1])} <PROMPT len={len(command[-1])} chars>\n"
+        f"# command: {cmd_desc}\n"
         f"# started_at: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n"
         f"# ---- prompt (truncated 4000 chars) ----\n"
-        f"{(command[-1])[:4000]}\n"
+        f"{full_prompt[:4000]}\n"
         f"# ---- stdout/stderr below ----\n"
     ).encode("utf-8", errors="replace")
     log_fh.write(header)
@@ -818,7 +885,7 @@ async def cli_call(
             *command,
             cwd=workdir,
             env=sub_env,
-            stdin=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.PIPE if stdin_payload is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -827,7 +894,8 @@ async def cli_call(
         raise
     if run_state is not None:
         run_state.add_child_pid(proc.pid)
-    marker = _write_running_marker(audit_dir, run_id, provider, model, log_path, command, proc.pid)
+    marker_cmd = [*command, "<stdin:stream-json>"] if used_stream_json else command
+    marker = _write_running_marker(audit_dir, run_id, provider, model, log_path, marker_cmd, proc.pid)
     # Print live-attach hint to MCP stderr (visible in gateway logs) — exactly once per run.
     try:
         sys.stderr.write(
@@ -852,10 +920,23 @@ async def cli_call(
             except Exception:
                 pass
 
-    pumps = asyncio.gather(
+    async def _feed_stdin() -> None:
+        if stdin_payload is None or proc.stdin is None:
+            return
+        try:
+            proc.stdin.write(stdin_payload)
+            await proc.stdin.drain()
+            proc.stdin.close()
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            logger.debug("stdin feed closed early: %s", exc)
+
+    io_tasks = [
         _pump(proc.stdout, stdout_buf, b""),       # stdout: no prefix (matches CLI)
         _pump(proc.stderr, stderr_buf, b""),       # stderr: also raw; CLI tools mix freely
-    )
+    ]
+    if stdin_payload is not None:
+        io_tasks.append(_feed_stdin())
+    pumps = asyncio.gather(*io_tasks)
 
     try:
         try:
@@ -944,9 +1025,9 @@ async def cli_call(
             f"(full log: {log_path})"
         )
     raw_text = bytes(stdout_buf).decode(errors="replace").strip()
-    if is_agy and not keep_agy:
+    if is_agy and (not keep_agy or used_stream_json):
         text, ephem_cid = _extract_agy_json_response(raw_text)
-        if ephem_cid:
+        if ephem_cid and not keep_agy:
             await asyncio.to_thread(
                 _delete_ephemeral_agy_conversation,
                 ephem_cid,
