@@ -504,3 +504,30 @@ def test_extract_agy_stream_json_and_large_prompt_stdin(tmp_path: Path, monkeypa
     out2 = asyncio.run(client.cli_call("SYS", huge_prompt, provider="agy", model="gemini-4-hydrogen-high"))
     assert out2.text == f"len={len('SYS') + 2 + len(huge_prompt)}"
     assert not deleted_log.exists()
+
+
+def test_scrubbed_cli_env_agy_preserves_ssh_headless_markers_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    from council import client
+
+    monkeypatch.setenv("SSH_CLIENT", "10.0.0.1 12345 22")
+    monkeypatch.setenv("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22")
+    monkeypatch.setenv("SSH_TTY", "/dev/pts/0")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-secret")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
+    monkeypatch.setenv("GH_TOKEN", "ghp-secret")
+
+    for provider in ("agy", "antigravity"):
+        env = client._scrubbed_cli_env(provider)
+        assert env["SSH_CLIENT"] == "10.0.0.1 12345 22"
+        assert env["SSH_CONNECTION"] == "10.0.0.1 12345 10.0.0.2 22"
+        assert env["SSH_TTY"] == "/dev/pts/0"
+        for blocked in ("SSH_AUTH_SOCK", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY", "GH_TOKEN"):
+            assert blocked not in env
+
+    codex_env = client._scrubbed_cli_env("codex")
+    assert "SSH_CLIENT" not in codex_env
+    assert "SSH_CONNECTION" not in codex_env
+    assert "SSH_TTY" not in codex_env
+    assert "SSH_AUTH_SOCK" not in codex_env
