@@ -795,3 +795,30 @@ def test_workstream_e_autocheck_pyright_and_tsc_diff_scoped(tmp_path: Path) -> N
     cids = {r["criterion_id"]: r["status"] for r in res["receipts"]}
     assert cids.get("stage0_pyright_diff") == "fail"
     assert cids.get("stage0_tsc_diff") == "fail"
+
+
+def test_cross_provider_config_model_not_leaked_into_agy_v2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from council import config, deliberation
+
+    ws = tmp_path / "ws_cross"
+    (ws / "config").mkdir(parents=True)
+    (ws / "config" / "config.yaml").write_text(
+        "version: 1\nprovider: copilot-cli\nmodel: claude-opus-4.7\nmode: standard\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(ws))
+    monkeypatch.setenv("COUNCIL_PROVIDER", "agy")
+    monkeypatch.setenv("COUNCIL_BUDGET_PROFILE", "production")
+    monkeypatch.delenv("COUNCIL_MODEL", raising=False)
+    monkeypatch.delenv("COUNCIL_DELIBERATOR_MODEL", raising=False)
+
+    prov, mdl = config.runtime_provider(config.load_config())
+    assert prov == "agy" and mdl == "default"
+
+    eff_p, eff_m = deliberation._resolve_lane("skeptic", "deliberator", {}, prov, mdl)
+    assert eff_p == "agy" and eff_m == "gemini-4-hydrogen-high"
+    arb_p, arb_m = deliberation._resolve_lane("arbiter", "arbiter", {}, prov, mdl)
+    assert arb_p == "agy" and arb_m == "gemini-4-neon-high"
+

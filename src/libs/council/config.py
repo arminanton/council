@@ -93,8 +93,17 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
 
 def runtime_provider(config: dict[str, Any] | None = None) -> tuple[str, str]:
     cfg = config or load_config()
-    provider = os.environ.get("COUNCIL_PROVIDER") or str(cfg.get("provider", "offline"))
-    model = os.environ.get("COUNCIL_MODEL") or str(cfg.get("model", "offline-same-model"))
+    cfg_provider = str(cfg.get("provider", "offline")).strip()
+    env_provider = os.environ.get("COUNCIL_PROVIDER", "").strip()
+    provider = env_provider or cfg_provider or "offline"
+    env_model = os.environ.get("COUNCIL_MODEL", "").strip()
+    if env_model:
+        model = env_model
+    elif env_provider and cfg_provider and env_provider.lower() != cfg_provider.lower():
+        # Never leak a foreign provider's config.yaml model when COUNCIL_PROVIDER overrides it.
+        model = "offline-same-model" if provider.lower() == "offline" else "default"
+    else:
+        model = str(cfg.get("model", "offline-same-model"))
     return provider, model
 
 

@@ -2605,10 +2605,13 @@ def run_council_v2(
         verif_model = model
         arb_model = model
     else:
-        eff_base_model = "" if (model or "").strip().lower() in placeholders else model
+        env_model = os.environ.get("COUNCIL_MODEL", "").strip()
+        if env_model.lower() == "inherit":
+            raise ValueError("Model 'inherit' is banned in Council v2.0; configure an explicit model ID.")
+        eff_base_model = "" if env_model.lower() in placeholders else env_model
         delib_model = os.environ.get("COUNCIL_DELIBERATOR_MODEL", "").strip() or eff_base_model or profile_models["deliberator"]
-        verif_model = os.environ.get("COUNCIL_VERIFIER_MODEL", "").strip() or profile_models["verifier"]
-        arb_model = os.environ.get("COUNCIL_ARBITER_MODEL", "").strip() or profile_models["arbiter"]
+        verif_model = os.environ.get("COUNCIL_VERIFIER_MODEL", "").strip() or eff_base_model or profile_models["verifier"]
+        arb_model = os.environ.get("COUNCIL_ARBITER_MODEL", "").strip() or eff_base_model or profile_models["arbiter"]
 
     _phase("stage0")
     env = prepare_blind_envelope(
