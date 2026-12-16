@@ -41,6 +41,7 @@ first-class evidence with zero new plumbing:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -172,9 +173,17 @@ def build_brief_attributed(
     by_item: dict[str, dict[str, Any]] = {}
 
     for rec in canonicalize_verification_requests(deliberations):
-        key = rec["item"].lower()[:120]
-        by_item[key] = rec
-        order.append(key)
+        req_id = str(rec.get("request_id") or "").strip()
+        if req_id:
+            key = f"vr:{req_id}"
+        else:
+            norm_i = " ".join(str(rec.get("item") or "").lower().split())
+            norm_t = str(rec.get("target") or "").strip().lower()
+            norm_ct = str(rec.get("check_type") or "").strip().lower()
+            key = f"vr_hash:{hashlib.sha256(f'{norm_i}|{norm_t}|{norm_ct}'.encode('utf-8', errors='replace')).hexdigest()[:16]}"
+        if key not in by_item:
+            by_item[key] = rec
+            order.append(key)
 
     def _add(text: Any, persona: str, kind: str) -> None:
         s = str(text or "").strip()
@@ -899,15 +908,34 @@ def run_verification(
     if not brief:
         return result  # nothing concrete to verify
 
-    strategy = choose_strategy(provider, workdir=workdir)
-    if (
-        not os.environ.get("COUNCIL_VERIFIER_STRATEGY", "").strip()
-        and (provider or "").strip().lower() in _STRUCTURED_DEEP_PROVIDERS
-    ):
+    eff_provider = (provider or os.environ.get("COUNCIL_PROVIDER", "")).strip().lower()
+    strategy = choose_strategy(eff_provider, workdir=workdir)
+    forced = os.environ.get("COUNCIL_VERIFIER_STRATEGY", "").strip().lower()
+    if forced not in {"agent", "deep_tmux", "local_readonly", "search"}:
         from .parsing import canonicalize_verification_requests
 
         if canonicalize_verification_requests(deliberations):
-            strategy = "deep_tmux"
+            if eff_provider in _STRUCTURED_DEEP_PROVIDERS:
+                strategy = "deep_tmux"
+            else:
+                err_msg = (
+                    f"Provider {eff_provider or '(none)'!r} does not support structured Stage 2 "
+                    "verification_requests manifest verification; use one of: agy, antigravity, codex, codex-cli"
+                )
+                result["provider"] = eff_provider or provider
+                result["strategy"] = "unsupported_provider"
+                result["verification_incomplete"] = True
+                result["ran"] = False
+                result["error"] = err_msg
+                result["receipts"] = [{
+                    "criterion_id": "verifier_provider",
+                    "command": f"provider={eff_provider or provider}",
+                    "status": "error",
+                    "exit_code": 1,
+                    "stderr_tail": err_msg,
+                }]
+                _attribute_findings(result, attributed)
+                return result
     result["strategy"] = strategy
     if strategy == "local_readonly":
         out = _run_local_readonly_verification(question, brief, context, workdir, result)
@@ -917,7 +945,7 @@ def run_verification(
         out = run_deep_verifier_tmux(
             question,
             attributed,
-            provider=provider,
+            provider=eff_provider or provider,
             model=model,
             context=context,
             audit_dir=audit_dir,
@@ -932,7 +960,7 @@ def run_verification(
         _attribute_findings(out, attributed)
         return out
 
-    if strategy == "agent" and provider.strip().lower() in _PLAIN_TEXT_DEEP_PROVIDERS:
+    if strategy == "agent" and eff_provider in _PLAIN_TEXT_DEEP_PROVIDERS:
         if workdir and os.path.isdir(workdir):
             result["strategy"] = "local_readonly"
             out = _run_local_readonly_verification(question, brief, context, workdir, result)
@@ -1182,7 +1210,7 @@ def _extract_codex_json_response(raw_text: str) -> str:
     if not raw_text:
         return ""
     saw_codex_jsonl = False
-    for line in reversed(raw_text.splitlines()):
+    for line in reversed(raw_text.split("\n")):
         s = line.strip()
         if not s.startswith("{"):
             continue
@@ -1255,12 +1283,20 @@ def run_deep_verifier_tmux(
     req_lines: list[str] = []
     expected_ids: list[str] = []
     brief_counter = 1
+    req_counter = 1
     for entry in attributed:
         raw_req_id = str(entry.get("request_id") or "").strip()
         rids = [str(r).strip() for r in (entry.get("request_ids") or []) if str(r).strip()]
         is_explicit = bool(raw_req_id or rids or "verification_request" in (entry.get("kinds") or []))
-        if is_explicit and (raw_req_id or rids):
-            rid = raw_req_id or rids[0]
+        if is_explicit:
+            if raw_req_id or rids:
+                rid = raw_req_id or rids[0]
+            else:
+                while f"REQ-{req_counter}" in used_ids:
+                    req_counter += 1
+                rid = f"REQ-{req_counter}"
+                used_ids.add(rid)
+                req_counter += 1
             expected_ids.append(rid)
         else:
             while f"BRIEF-{brief_counter}" in used_ids:
@@ -1428,7 +1464,20 @@ def run_deep_verifier_tmux(
     out["findings"] = findings
     out["receipts"] = receipts
     out["ran"] = bool(manifest or independent)
-    if missing_ids:
+    if not manifest and not independent:
+        out["verification_incomplete"] = True
+        out["ran"] = False
+        err_msg = str(out.get("error") or "Verifier completed with empty or unparseable manifest output")
+        out["error"] = err_msg
+        if not out["receipts"]:
+            out["receipts"] = [{
+                "criterion_id": "verifier_output",
+                "command": " ".join(command[:4]),
+                "status": "error",
+                "exit_code": wres.exit_code if wres.exit_code is not None else 1,
+                "stderr_tail": (raw_text or wres.pane_tail or err_msg)[-500:],
+            }]
+    elif missing_ids:
         out["verification_incomplete"] = True
         out["error"] = f"Verifier omitted request ID(s): {', '.join(missing_ids)}"
     return out

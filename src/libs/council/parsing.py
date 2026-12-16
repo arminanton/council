@@ -224,7 +224,8 @@ def canonicalize_verification_requests(deliberations: list[dict[str, Any]]) -> l
             rec: dict[str, Any] | None = None
             for cand in by_instr.get(norm_instr, ()):
                 cand_target_l = cand["target"].strip().lower()
-                if cand_target_l and req_target_l and cand_target_l != req_target_l:
+                same_explicit_id = bool(rid and rid in cand["request_ids"])
+                if cand_target_l != req_target_l and not (same_explicit_id and (not cand_target_l or not req_target_l)):
                     continue
                 cand_ct_l = cand["check_type"].strip().lower()
                 if (
@@ -251,10 +252,10 @@ def canonicalize_verification_requests(deliberations: list[dict[str, Any]]) -> l
                 records.append(rec)
             if not rec["target"] and req["target"]:
                 rec["target"] = req["target"]
-            if (not rec["check_type"] or rec["check_type"] == "runtime") and req["check_type"]:
+            if (not rec["check_type"] or rec["check_type"].strip().lower() == "runtime") and req["check_type"]:
                 rec["check_type"] = req["check_type"]
-            if not rec["falsifies"] and req["falsifies"]:
-                rec["falsifies"] = req["falsifies"]
+            if req["falsifies"] and req["falsifies"] not in rec["falsifies"]:
+                rec["falsifies"] = f"{rec['falsifies']}; {req['falsifies']}" if rec["falsifies"] else req["falsifies"]
             if pid and pid not in rec["personas"]:
                 rec["personas"].append(pid)
             if rid and rid not in rec["request_ids"]:
@@ -269,7 +270,7 @@ def canonicalize_verification_requests(deliberations: list[dict[str, Any]]) -> l
             base_id = rids[0]
             cand_id = base_id
             suffix = 2
-            while cand_id in used_ids or (suffix > 2 and cand_id in explicit_ids) or (cand_id != base_id and cand_id in explicit_ids):
+            while cand_id in used_ids or (cand_id != base_id and cand_id in explicit_ids):
                 cand_id = f"{base_id}#{suffix}"
                 suffix += 1
         else:

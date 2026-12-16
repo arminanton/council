@@ -1199,7 +1199,10 @@ def test_round5_gate_and_polish_remediations(tmp_path: Path, monkeypatch: pytest
         parse_ok=True,
         repo_root=str(repo),
     )
-    assert rec_bad["parse_ok"] is False
+    assert rec_bad["parse_ok"] is True
+    assert rec_bad["has_fabricated_citations"] is True
+    assert rec_bad["fabricated_citations"] == ["app.py:1-99: bad"]
+    assert rec_bad["confidence"] <= 0.40
 
     # 2. deliberation.adjudicate_verdicts allows MINOR_CITATION_SLIP (non-blocking medium slip) while denying TOOL_ERROR / veto slip
     deliberation._PREPARED_STAGE0.clear()

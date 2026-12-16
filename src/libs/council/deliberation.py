@@ -1407,6 +1407,14 @@ def _enforce_ceo_verdict(
     if forensic_error:
         return "deny", forensic_error
 
+    fab_critics = [
+        str(d.get("persona") or d.get("role") or "critic")
+        for d in deliberations
+        if isinstance(d, dict) and (d.get("has_fabricated_citations") or d.get("fabricated_citations"))
+    ]
+    if fab_critics:
+        return "deny", f"Fabricated/unverified citation(s) from critic(s): {', '.join(fab_critics[:5])}"
+
     if grounded_vetoes:
         arbiter_verdict = verdict
         verdict = "deny" if norm_risk in {"high", "critical", "severe", "destructive"} else "conditional"
@@ -3845,12 +3853,24 @@ def adjudicate_verdicts(
                     or sess_ok == 0
                     or (isinstance(sess_ok, str) and sess_ok.strip().lower() in {"false", "0", "no", ""})
                 )
+                _stage2_confirmed_defect = isinstance(verifier_result, dict) and (
+                    any(
+                        isinstance(m, dict) and str(m.get("status") or "").strip().upper() == "CONFIRMED_DEFECT"
+                        for m in (verifier_result.get("manifest") or [])
+                    )
+                    or any(
+                        isinstance(vf, dict) and str(vf.get("status") or "").strip().lower() == "fail"
+                        for vf in (verifier_result.get("findings") or [])
+                    )
+                )
                 minor_slip_ok = (
                     audit_status == "MINOR_CITATION_SLIP"
                     and rel == "medium"
                     and not sess_bad
-                    and canon_ap not in vetoing_personas
-                    and canon_ap not in confirmed_blocker_personas
+                    and (
+                        _stage2_confirmed_defect
+                        or (canon_ap not in vetoing_personas and canon_ap not in confirmed_blocker_personas)
+                    )
                 )
                 bad_status = bool(audit_status) and audit_status != "CLEAN" and not minor_slip_ok
                 if rel not in {"high", "medium"} or sess_bad or bad_status:

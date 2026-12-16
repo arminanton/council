@@ -191,6 +191,24 @@ def _check_quote_against_file(
     if _normalize_code_ws(q) in _normalize_code_ws(full_text):
         return "minor_slip", f"quote found elsewhere in {rel_file} (multiline/delimiter whitespace collapsed vs {line_spec})"
 
+    # Support ellipsis-joined quotes (`...` or `\u2026`): verify ordered presence of segments in target file
+    if "..." in q or "\u2026" in q:
+        norm_full_code = _normalize_code_ws(full_text)
+        ellipsis_parts = [p.strip() for p in re.split(r"\.\.\.|\u2026", q) if p.strip()]
+        sig_parts = [p for p in ellipsis_parts if len(p) >= 4] or ellipsis_parts
+        if sig_parts:
+            pos = 0
+            all_found = True
+            for part in sig_parts:
+                np = _normalize_code_ws(part)
+                idx = norm_full_code.find(np, pos)
+                if idx == -1:
+                    all_found = False
+                    break
+                pos = idx + len(np)
+            if all_found:
+                return "minor_slip", f"ellipsis-joined quote verified in {rel_file} (vs {line_spec})"
+
     return "fabricated", f"quote not found in {rel_file}: {q[:80]!r}"
 
 
@@ -290,7 +308,7 @@ def _detect_header_family(o: dict[str, Any], *, allowed_family: str = "") -> str
 
 def _open_private_log(path: Path):
     try:
-        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
     except OSError:
         return None
     try:
@@ -446,7 +464,7 @@ def _read_log_bounded(
             size = os.fstat(fh.fileno()).st_size
             if size <= max_bytes:
                 text = fh.read(max_bytes).decode("utf-8", errors="replace")
-                for ln in text.splitlines():
+                for ln in text.split("\n"):
                     s = ln.strip()
                     if not s.startswith("{"):
                         continue
@@ -837,12 +855,13 @@ def audit_verifier_manifest(
 
     raw_brief = verifier_result.get("brief")
     is_intentional_noop = (
-        not expected_request_ids
+        strategy in {"", "none"}
+        and not expected_request_ids
         and not manifest
+        and not receipts_list
+        and not (verifier_result.get("attributed") or [])
+        and not (raw_brief or [])
         and verifier_result.get("ran") is False
-        and isinstance(raw_brief, list)
-        and len(raw_brief) == 0
-        and strategy not in {"local_readonly", "search", "deep_tmux"}
         and not err_str
         and not verifier_result.get("verification_incomplete")
         and not missing_ids
@@ -857,7 +876,7 @@ def audit_verifier_manifest(
             )
         elif is_intentional_noop:
             pass
-        elif strategy in {"local_readonly", "search"}:
+        elif strategy in {"local_readonly", "search", "agent"}:
             valid_fallback_receipts = [
                 r for r in receipts_list
                 if isinstance(r, dict)
@@ -870,8 +889,10 @@ def audit_verifier_manifest(
                         and type(r.get("exit_code")) is int
                         and r.get("exit_code") == 0
                     )
-                    or str(r.get("stdout_tail") or "").strip()
-                    or str(r.get("stderr_tail") or "").strip()
+                    or (
+                        str(r.get("status") or "").lower() == "fail"
+                        and bool(str(r.get("stdout_tail") or "").strip() or str(r.get("stderr_tail") or "").strip())
+                    )
                 )
             ]
             if verifier_result.get("ran") is not True or not valid_fallback_receipts:
