@@ -1009,6 +1009,13 @@ def audit_critics_and_verifier(
             session_ok = False
             flaws.append("critic returned schema-invalid or unparseable JSON")
 
+        raw_tc = d.get("tool_calls")
+        if raw_tc is not None and int(raw_tc or 0) > 0:
+            status = "TOOL_ERROR"
+            reliability = "low"
+            session_ok = False
+            flaws.append(f"stateless_tool_call_violation: critic executed {int(raw_tc)} tool call(s)")
+
         # Validate grounded_citations against files on disk
         raw_cits = [str(c) for c in (d.get("grounded_citations") or []) if str(c).strip()]
         if raw_cits:

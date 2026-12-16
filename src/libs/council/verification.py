@@ -319,6 +319,17 @@ def _check_segment_path_confinement(verb: str, tokens: list[str]) -> tuple[bool,
     return True, ""
 
 
+def _validate_pytest_args(args: list[str]) -> tuple[bool, str]:
+    for a in args:
+        if (
+            a in {"--version", "-V", "-h", "--help", "--collect-only", "--co", "--override-ini", "-o", "--rootdir", "--basetemp"}
+            or a.startswith(("--override-ini=", "--rootdir=", "--basetemp="))
+            or (a.startswith("-o") and not a.startswith("--"))
+        ):
+            return False, f"pytest flag not allowed: {a}"
+    return True, ""
+
+
 def _segment_ok(segment: str) -> tuple[bool, str]:
     """Validate ONE pipeline segment. Returns (ok, reason_if_not)."""
     try:
@@ -346,8 +357,16 @@ def _segment_ok(segment: str) -> tuple[bool, str]:
         if args in (["--version"], ["-V"]):
             return _check_segment_path_confinement(verb, tokens)
         if len(args) >= 2 and args[0] == "-m" and args[1] in _PYTHON_ALLOWED_MODULES:
+            if args[1] == "pytest":
+                ok_pyt, reason_pyt = _validate_pytest_args(args[2:])
+                if not ok_pyt:
+                    return False, reason_pyt
             return _check_segment_path_confinement(verb, tokens)
         return False, f"{verb} requires --version/-V or -m <allowlisted_module>"
+    if verb in {"pytest", "py.test"}:
+        ok_pyt, reason_pyt = _validate_pytest_args(tokens[1:])
+        if not ok_pyt:
+            return False, reason_pyt
     if verb == "pylint":
         if any(
             a in {"--init-hook", "--rcfile", "--load-plugins"}
@@ -355,9 +374,74 @@ def _segment_ok(segment: str) -> tuple[bool, str]:
             for a in tokens[1:]
         ):
             return False, "pylint --init-hook/--rcfile/--load-plugins flag not allowed"
-    if verb == "rg":
+    if verb in {"rg", "grep", "egrep", "fgrep"}:
         if any(a in {"--pre", "--pre-glob"} or a.startswith(("--pre=", "--pre-glob=")) for a in tokens[1:]):
-            return False, "rg --pre/--pre-glob flag not allowed"
+            return False, f"{verb} --pre/--pre-glob flag not allowed"
+        args_g = tokens[1:]
+        i_g = 0
+        while i_g < len(args_g):
+            ag = args_g[i_g]
+            if ag == "--":
+                break
+            pat_file: str | None = None
+            if ag in {"-f", "--file"}:
+                if i_g + 1 >= len(args_g):
+                    return False, f"{verb} {ag} missing file argument"
+                pat_file = args_g[i_g + 1]
+                i_g += 2
+            elif ag.startswith("--file="):
+                pat_file = ag.split("=", 1)[1]
+                i_g += 1
+            elif ag.startswith("-") and not ag.startswith("--") and "f" in ag[1:]:
+                f_idx = ag.index("f", 1)
+                rest_f = ag[f_idx + 1 :]
+                if rest_f:
+                    pat_file = rest_f
+                    i_g += 1
+                else:
+                    if i_g + 1 >= len(args_g):
+                        return False, f"{verb} -f missing file argument"
+                    pat_file = args_g[i_g + 1]
+                    i_g += 2
+            else:
+                i_g += 1
+            if pat_file is not None:
+                norm_pf = pat_file.replace("\\", "/")
+                if norm_pf.startswith(("/", "~")) or ".." in norm_pf.split("/"):
+                    return False, f"{verb} -f/--file outside repo not allowed: {pat_file!r}"
+    if verb == "sort":
+        for a in tokens[1:]:
+            if a == "--":
+                break
+            if (
+                a in {"-o", "--output", "--compress-program", "--temporary-directory", "-T"}
+                or a.startswith(("-o", "-T", "--output=", "--compress-program=", "--temporary-directory="))
+                or (
+                    a.startswith("-")
+                    and not a.startswith("--")
+                    and not a.startswith(("-t", "-k"))
+                    and ("o" in a[1:] or "T" in a[1:])
+                )
+            ):
+                return False, f"sort flag not allowed: {a}"
+    if verb == "uniq":
+        pos_args = 0
+        i_u = 1
+        while i_u < len(tokens):
+            au = tokens[i_u]
+            if au == "--":
+                pos_args += len(tokens) - (i_u + 1)
+                break
+            if au in {"-f", "--skip-fields", "-s", "--skip-chars", "-w", "--check-chars"}:
+                i_u += 2
+                continue
+            if au.startswith("-") and au != "-":
+                i_u += 1
+                continue
+            pos_args += 1
+            i_u += 1
+        if pos_args > 1:
+            return False, "uniq output file argument not allowed"
     if verb == "node":
         args = tokens[1:]
         if not args or args[0] not in _NODE_ALLOWED_FLAGS:
@@ -395,8 +479,16 @@ def _segment_ok(segment: str) -> tuple[bool, str]:
         return _check_segment_path_confinement(verb, tokens)
     if verb == "git":
         if any(
-            a in {"-c", "--config-env", "--git-dir", "--work-tree", "--output", "--exec-path", "--upload-pack", "--receive-pack"}
-            or a.startswith(("-c", "--config-env=", "--git-dir=", "--work-tree=", "--output=", "--exec-path=", "--upload-pack=", "--receive-pack="))
+            a in {
+                "-c", "--config-env", "--git-dir", "--work-tree", "--output",
+                "--exec-path", "--upload-pack", "--receive-pack",
+                "--open-files-in-pager", "--ext-diff", "--textconv",
+            }
+            or a.startswith((
+                "-c", "--config-env=", "--git-dir=", "--work-tree=", "--output=",
+                "--exec-path=", "--upload-pack=", "--receive-pack=",
+                "--open-files-in-pager=", "--ext-diff=", "--textconv=",
+            ))
             for a in tokens[1:]
         ):
             return False, "git execution/config flags not allowed"
@@ -489,6 +581,8 @@ def _segment_ok(segment: str) -> tuple[bool, str]:
                 "--config=", "--target-dir=", "--manifest-path=", "--out-dir=", "--artifact-dir=", "-Z", "--emit=",
             )):
                 return False, f"cargo flag not allowlisted: {arg}"
+        if sub == "test" and "--no-run" in cargo_args:
+            return False, "cargo test --no-run not allowed"
         if sub == "fmt" and "--check" not in rest_args:
             return False, "cargo fmt requires --check"
         return _check_segment_path_confinement(verb, tokens)
@@ -517,6 +611,10 @@ def _segment_ok(segment: str) -> tuple[bool, str]:
             k += 1
         if sub and sub not in allowed_subs:
             return False, f"{verb} subcommand not allowlisted: {sub}"
+        if verb == "git" and sub == "grep":
+            grep_args = tokens[k + 1 :]
+            if any(a == "-O" or (a.startswith("-O") and not a.startswith("--")) for a in grep_args):
+                return False, "git grep -O flag not allowed"
         if verb == "git" and sub == "branch":
             branch_args = tokens[k + 1 :]
             if any(
@@ -678,7 +776,10 @@ def validate_command(command: str) -> tuple[bool, str]:
         if not ok:
             return False, reason
     if len(segments) > 1:
-        last_tokens = shlex.split(segments[-1], comments=False, posix=True)
+        try:
+            last_tokens = shlex.split(segments[-1], comments=False, posix=True)
+        except ValueError as exc:
+            return False, f"unparsable trailing segment ({exc})"
         if last_tokens:
             last_verb = os.path.basename(last_tokens[0]).lower()
             if last_verb in _TRAILING_ALWAYS_TRUE_VERBS:
@@ -1388,12 +1489,14 @@ def _run_one(
                 use_shell = True
         else:
             bash_bin = shutil.which("bash") or ("/bin/bash" if os.path.exists("/bin/bash") else None)
-            if bash_bin:
-                # Execute pipelines with `-o pipefail` so failing upstream commands (e.g. `pytest | cat`) never mask exit code 0.
-                popen_cmd = [bash_bin, "-o", "pipefail", "-c", command]
-            else:
-                popen_cmd = command
-                use_shell = True
+            if not bash_bin:
+                return Receipt(
+                    criterion_id, command, "error", None, "",
+                    "bash required for pipefail pipeline execution",
+                    time.monotonic() - started, ran_at, sandbox=sandbox_label,
+                )
+            # Execute pipelines with `-o pipefail` so failing upstream commands (e.g. `pytest | cat`) never mask exit code 0.
+            popen_cmd = [bash_bin, "-o", "pipefail", "-c", command]
 
         proc = subprocess.Popen(  # nosec B602 — every segment is allowlist-validated above and single-segment commands avoid shell=True.
             popen_cmd,
@@ -1438,6 +1541,47 @@ def _run_one(
                        time.monotonic() - started, ran_at, sandbox=sandbox_label)
     finally:
         shutil.rmtree(ephemeral_root, ignore_errors=True)
+
+
+_TRIVIAL_CONTRACT_VERBS = frozenset({"true", "echo", "test", "[", ":"})
+
+
+def _is_trivial_verify_command(command: str) -> bool:
+    split_res = _split_shell_segments_with_ops(command)
+    if split_res is None or not split_res[0]:
+        return False
+    segments = [s.strip() for s in split_res[0] if s.strip()]
+    if not segments:
+        return False
+    for seg in segments:
+        try:
+            toks = shlex.split(seg, comments=False, posix=True)
+        except ValueError:
+            return False
+        if not toks:
+            return False
+        if os.path.basename(toks[0]).lower() not in _TRIVIAL_CONTRACT_VERBS:
+            return False
+    return True
+
+
+def _git_porcelain_snapshot(repo_wd: str | None) -> str | None:
+    if not repo_wd:
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=repo_wd,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return proc.stdout
+    except Exception:  # noqa: BLE001
+        return None
+    return None
 
 
 def run_verifications(agent: Any, contract: Any) -> VerificationReport:
@@ -1487,10 +1631,19 @@ def run_verifications(agent: Any, contract: Any) -> VerificationReport:
                     0.0, datetime.now(timezone.utc).isoformat(),
                 ))
                 continue
+            if _is_trivial_verify_command(c.verify_cmd):
+                r = Receipt(
+                    c.id, c.verify_cmd, "refused", None, "",
+                    "trivial always-true command not allowed as verification check",
+                    0.0, datetime.now(timezone.utc).isoformat(),
+                )
+                report.receipts.append(r)
+                continue
             remaining = max(1.0, min(per_cmd, budget - spent))
             exec_cmd, venv_bound, venv_root = resolve_confined_venv_command(
                 c.verify_cmd, workdir, repo_wd=repo_wd
             )
+            before_status = _git_porcelain_snapshot(repo_wd)
             r = _run_one(
                 c.id,
                 exec_cmd,
@@ -1500,6 +1653,14 @@ def run_verifications(agent: Any, contract: Any) -> VerificationReport:
                 include_workdir_venv=venv_bound,
                 venv_root=venv_root,
             )
+            after_status = _git_porcelain_snapshot(repo_wd) if before_status is not None else None
+            if before_status is not None and after_status is not None and after_status != before_status:
+                msg = "verification command mutated repository state"
+                err_tail = (r.stderr_tail.rstrip() + "\n" + msg).strip() if r.stderr_tail.strip() else msg
+                r = Receipt(
+                    r.criterion_id, r.command, "fail", r.exit_code,
+                    r.stdout_tail, _tail(err_tail, cap), r.duration_s, r.ran_at, sandbox=r.sandbox,
+                )
             spent += r.duration_s
             report.receipts.append(r)
             logger.info("autopilot: verify %s `%s` -> %s (exit=%s, %.1fs)",

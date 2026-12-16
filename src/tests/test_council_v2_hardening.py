@@ -112,7 +112,7 @@ def test_workstream_a_command_validation_pipefail_pgkill_and_relocated_shebang(t
     # 3. Exit code 127 maps to status="error"
     r_127 = verification._run_one(
         "err_127",
-        "./.venv/bin/pytest --version | cat",
+        "./.venv/bin/pytest -q | cat",
         timeout=5.0,
         workdir=str(tmp_path),
         output_cap=1000,
@@ -569,7 +569,7 @@ def test_workstream_d_watchdog_loop_detection_timeouts_and_process_kill(
         max_wall_s=15.0,
         runner="subprocess",
     )
-    assert res_loop.status == "VERIFIER_STALLED"
+    assert res_loop.status == "VERIFIER_LOOPING"
     assert "VERIFIER_LOOPING" in res_loop.stall_reason
 
     # 2. Unbounded timeout rejection unless COUNCIL_ALLOW_UNBOUNDED=1
@@ -584,7 +584,8 @@ def test_workstream_d_watchdog_loop_detection_timeouts_and_process_kill(
     with pytest.raises(ValueError):
         verifier_agent.run_deep_verifier_tmux("q", [{"item": "check mod", "personas": ["p"], "kinds": ["falsifier"]}], provider="agy", model="m", workdir=str(tmp_path))
     monkeypatch.delenv("COUNCIL_VERIFIER_MAX_WALL_S", raising=False)
-    assert watchdog.choose_runner("herdr") != "herdr"
+    with pytest.raises(ValueError, match="herdr"):
+        watchdog.choose_runner("herdr")
 
     # 3. Retry wall budget + per-provider 2-timeout circuit breaker
     client.reset_backend_circuit_breaker()
@@ -821,4 +822,260 @@ def test_cross_provider_config_model_not_leaked_into_agy_v2(
     assert eff_p == "agy" and eff_m == "gemini-4-hydrogen-high"
     arb_p, arb_m = deliberation._resolve_lane("arbiter", "arbiter", {}, prov, mdl)
     assert arb_p == "agy" and arb_m == "gemini-4-neon-high"
+
+
+def test_track1a_watchdog_silent_cpu_oscillation_and_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from council import watchdog
+
+    # 1. choose_runner rejects herdr/unknown runners instead of falling back silently
+    with pytest.raises(ValueError):
+        watchdog.choose_runner("herdr")
+    with pytest.raises(ValueError):
+        watchdog.choose_runner("bogus_runner")
+
+    # 2. ProgressTracker: bounded silent-CPU progress succeeds inside cap, then stalls past cap
+    monkeypatch.setenv("COUNCIL_VERIFIER_CPU_STALL_S", "30")
+    pt = watchdog._ProgressTracker(started=0.0, stall_s=10.0, max_wall_s=100.0, repeat_max=15)
+    assert pt.cpu_only_cap == 30.0
+    # Initial output at t=1
+    loop, stalled, reason = pt.observe(now=1.0, raw_sample="running...", log_size=20, cpu=5, stall_s=10.0)
+    assert (loop, stalled, reason) == (False, False, "")
+    # Silent CPU work at t=12 (> stall_s=10, <= cpu_only_cap=30): allowed
+    loop, stalled, reason = pt.observe(now=12.0, raw_sample="running...", log_size=20, cpu=50, stall_s=10.0)
+    assert (loop, stalled, reason) == (False, False, "")
+    # Silent CPU past cpu_only_cap (t=35 > 1 + 30): stalls
+    loop, stalled, reason = pt.observe(now=35.0, raw_sample="running...", log_size=20, cpu=100, stall_s=10.0)
+    assert loop is False and stalled is True and "cpu-only" in reason.lower()
+
+    # 3. Period-2 A/B oscillation detected as VERIFIER_LOOPING
+    pt_osc = watchdog._ProgressTracker(started=0.0, stall_s=50.0, max_wall_s=200.0, repeat_max=3)
+    for step, line in enumerate(["state A", "state B", "state A", "state B", "state A", "state B"], start=1):
+        loop, stalled, reason = pt_osc.observe(now=float(step), raw_sample=line, log_size=10 * step, cpu=step, stall_s=50.0)
+    assert loop is True and stalled is False and "period-2" in reason
+
+
+def test_track1b_zero_tool_enforcement_persistence_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from council import client, deliberation, forensics
+
+    # 1. forensics.audit_critics_and_verifier rejects tool_calls != 0 and tool_calls=None when stateless
+    repo = tmp_path / "repo_1b"
+    repo.mkdir()
+    _init_git(repo)
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    res_tc = forensics.audit_critics_and_verifier(
+        deliberations=[{"persona": "skeptic", "parse_ok": True, "tool_calls": 2, "grounded_citations": []}],
+        repo_root=repo,
+    )
+    assert res_tc["all_clean"] is False
+    assert res_tc["critic_session_audits"][0]["status"] == "TOOL_ERROR"
+    assert any("stateless_tool_call_violation" in fl for fl in res_tc["critic_session_audits"][0]["flaws"])
+
+    # _enforce_ceo_verdict rejects tool_calls=None / tool_calls_verified=False
+    v_unv, reason_unv = deliberation._enforce_ceo_verdict(
+        {"verdict": "allow", "confidence": 0.9, "tool_calls": 0, "tool_calls_verified": True},
+        [{"persona": "skeptic", "veto": False, "tool_calls": None, "tool_calls_verified": False}],
+        stage0_data={"stage0_all_passed": True, "stage0_blockers": []},
+        risk_level="low",
+        evidence_quality=1.0,
+    )
+    assert v_unv == "deny" and "tool" in reason_unv.lower()
+
+    # 2. _enforce_ceo_verdict rejects non-zero arbiter_tool_calls and unverified tool_calls
+    v_arb, reason_arb = deliberation._enforce_ceo_verdict(
+        {"verdict": "allow", "confidence": 0.9, "tool_calls": 1, "tool_calls_verified": True},
+        [{"persona": "skeptic", "veto": False, "tool_calls": 0, "tool_calls_verified": True}],
+        stage0_data={"stage0_all_passed": True, "stage0_blockers": []},
+        risk_level="low",
+        evidence_quality=1.0,
+    )
+    assert v_arb == "deny" and "tool" in reason_arb.lower()
+
+    # 3. _create_stateless_agy_workspace cleans up 0700 tempdir even when CLI call raises
+    created_ws: list[Path] = []
+    orig_create = client._create_stateless_agy_workspace
+
+    def _spy_create() -> Path:
+        p = orig_create()
+        created_ws.append(p)
+        return p
+
+    monkeypatch.setattr(client, "_create_stateless_agy_workspace", _spy_create)
+    monkeypatch.setattr(client.shutil, "which", lambda cmd: "/bin/true" if cmd in ("agy", "agy-bin", "/bin/true") else None)
+
+    async def _boom_exec(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("simulated spawn failure")
+
+    monkeypatch.setattr(client.asyncio, "create_subprocess_exec", _boom_exec)
+    with pytest.raises(RuntimeError, match="simulated spawn failure"):
+        asyncio.run(client.cli_call("sys", "hello", provider="agy", model="gemini-4-hydrogen-high", stateless=True))
+    assert created_ws and not created_ws[0].exists()
+
+    # 4. _count_agy_stream_tool_calls excludes PreToolUse-denied steps while counting executed ones
+    stream_sample = "\n".join([
+        json.dumps({"event": "step_update", "step_update": {"step_index": 3, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command"}}),
+        json.dumps({"event": "step_update", "step_update": {"step_index": 3, "state": "ERROR", "step_type": "tool", "tool_name": "run_command", "tool_info": {"error": {"type": "TOOL_ERROR", "message": "tool call denied by pre-tool hook: Stateless Council stage"}}}}),
+    ])
+    assert client._count_agy_stream_tool_calls(stream_sample) == 0
+    stream_exec = "\n".join([
+        json.dumps({"event": "step_update", "step_update": {"step_index": 3, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command"}}),
+        json.dumps({"event": "step_update", "step_update": {"step_index": 3, "state": "DONE", "step_type": "tool", "tool_name": "run_command"}}),
+    ])
+    assert client._count_agy_stream_tool_calls(stream_exec) == 1
+
+
+def test_track1c_validator_receipts_and_autocheck_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from council import autocheck, contract as contract_mod, deliberation, git_state, probes, verification
+
+    # 1. Per-verb flag bypasses blocked
+    for bad in (
+        "git grep -Oevil foo",
+        "git grep --open-files-in-pager=evil foo",
+        "git diff --ext-diff",
+        "git show --textconv HEAD",
+        "sort -o /tmp/out.txt a.txt",
+        "sort --compress-program=sh a.txt",
+        "sort -T /tmp a.txt",
+        "uniq in.txt out.txt",
+        "pytest --version",
+        "pytest -V",
+        "pytest --help",
+        "pytest --collect-only",
+        "pytest --co",
+        "pytest --override-ini=x=1",
+        "pytest -o python_files=x.py",
+        "pytest --rootdir=/tmp",
+        "pytest --basetemp=/tmp/bt",
+        "python3 -m pytest --version",
+        "python -m pytest --collect-only",
+        "cargo test --no-run",
+        "grep -f /tmp/pats.txt src/",
+        "rg --file=/etc/passwd foo",
+        "grep -rf /tmp/pats.txt src/",
+    ):
+        ok, reason = verification.validate_command(bad)
+        assert ok is False, f"Expected blocked: {bad!r} (got ok, reason={reason})"
+
+    for good in (
+        "sort -u a.txt",
+        "uniq -c a.txt",
+        "pytest -q -v tests/test_a.py",
+        "grep -f patterns.txt src/",
+        "cargo test --offline",
+    ):
+        ok, reason = verification.validate_command(good)
+        assert ok is True, f"Expected allowed: {good!r} ({reason})"
+
+    # 2. run_verifications refuses trivial commands and flags repo-mutating commands
+    repo = tmp_path / "repo_1c"
+    repo.mkdir()
+    _init_git(repo)
+    (repo / "a.txt").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    class _FakeAgent:
+        _autopilot_verification_exec = True
+        _autopilot_verification_workdir = str(repo)
+        _autopilot_verification_timeout = 10.0
+        _autopilot_verification_budget = 30.0
+
+    contract = contract_mod.AcceptanceContract(
+        criteria=(
+            contract_mod.Criterion(id="C1", text="t", satisfiability=contract_mod.AGENT_ACHIEVABLE, verify_cmd="true"),
+            contract_mod.Criterion(id="C2", text="t", satisfiability=contract_mod.AGENT_ACHIEVABLE, verify_cmd="echo ok"),
+        ),
+        content_hash="abc",
+        source_len=10,
+    )
+    rep = verification.run_verifications(_FakeAgent(), contract)
+    assert all(r.status == "refused" for r in rep.receipts)
+
+    # Mutating command detected via git status snapshot
+    mut_contract = contract_mod.AcceptanceContract(
+        criteria=(contract_mod.Criterion(id="C3", text="t", satisfiability=contract_mod.AGENT_ACHIEVABLE, verify_cmd="python3 -m pytest -q"),),
+        content_hash="def",
+        source_len=10,
+    )
+
+    def _mutating_run_one(*_a: Any, **_kw: Any) -> verification.Receipt:
+        (repo / "dirty.txt").write_text("mutated\n", encoding="utf-8")
+        return verification.Receipt("C3", "python3 -m pytest -q", "pass", 0, "1 passed", "", 0.01, "now")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(verification, "_run_one", _mutating_run_one)
+        rep_mut = verification.run_verifications(_FakeAgent(), mut_contract)
+    assert rep_mut.receipts[0].status == "fail"
+    assert "mutated" in rep_mut.receipts[0].stderr_tail
+
+    # 3. Missing bash fails closed for pipefail pipelines in both verification._run_one and probes._run_process
+    orig_exists = os.path.exists
+    with monkeypatch.context() as mp:
+        mp.setattr(verification.shutil, "which", lambda *_a, **_kw: None)
+        mp.setattr(verification.os.path, "exists", lambda p: False if p == "/bin/bash" else orig_exists(p))
+        r_nobash = verification._run_one("pipe_nb", "git status | cat", timeout=5.0, workdir=str(repo), output_cap=500)
+        assert r_nobash.status == "error" and "bash required" in r_nobash.stderr_tail
+        p_nobash = probes._run_process(probes.ProbeSpec(kind=probes.PROCESS, command="git status | cat", criterion_id="P1"), timeout=5.0, workdir=str(repo))
+        assert p_nobash.status == probes.ERROR and "bash required" in p_nobash.summary
+
+    # 4. _compute_scoped_receipt_quality requires non-zero test count & rejects trivial true/echo
+    q_unv, b_unv, _ = deliberation._compute_scoped_receipt_quality(
+        [{"criterion_id": "stage0_test", "command": "pytest -q", "status": "pass", "stdout_tail": "done", "trusted": True}],
+        required_categories=["test"],
+        slop_blockers=[],
+        ui_changed=False,
+    )
+    assert q_unv == 0.0 and "unverified_test_count:stage0_test" in b_unv
+
+    # 5. base_ref starting with '-' rejected in git_state and stage0
+    assert git_state.get_recent_commit_diff(repo, base_ref="--output=/tmp/pwn") == ("", [])
+    s0_bad_ref = deliberation.run_stage0_ground_truth(workdir=str(repo), base_ref="--output=/tmp/pwn", run_autocheck=False)
+    assert "invalid_base_ref" in s0_bad_ref["stage0_blockers"] and s0_bad_ref["stage0_all_passed"] is False
+
+    # 6. stage0_no_checks_detected fails closed when substantive edits have 0 checks
+    (repo / "dirty.txt").unlink(missing_ok=True)
+    (repo / "mod.go").write_text("package main\n", encoding="utf-8")
+    monkeypatch.setenv("COUNCIL_STAGE0_AUTOCHECK", "1")
+    with monkeypatch.context() as mp:
+        mp.setattr(autocheck, "detect_scoped_project_checks", lambda *_a, **_kw: [])
+        s0_nocheck = deliberation.run_stage0_ground_truth(workdir=str(repo), run_autocheck=True)
+    assert "stage0_no_checks_detected" in s0_nocheck["stage0_blockers"]
+    assert s0_nocheck["stage0_all_passed"] is False
+
+    # 7. Root-level test_*.py detection, 35-file batching, pyright crash fail-closed & skip notes
+    root_py = tmp_path / "root_py_test"
+    root_py.mkdir()
+    (root_py / "test_root_only.py").write_text("def test_x():\n    assert True\n", encoding="utf-8")
+    assert autocheck.detect_project_checks(str(root_py)).get("test") == "pytest -q"
+
+    proj35 = tmp_path / "proj35"
+    (proj35 / ".venv" / "bin").mkdir(parents=True)
+    py_names = [f"f_{i:02d}.py" for i in range(35)]
+    for fn in py_names:
+        (proj35 / fn).write_text("x = 1\n", encoding="utf-8")
+    (proj35 / "pyrightconfig.json").write_text("{}", encoding="utf-8")
+    ruff_shim = proj35 / ".venv" / "bin" / "ruff"
+    ruff_shim.write_text("#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in *f_34.py) echo \"f_34.py:1:1: F401 unused\"; exit 1;; esac\ndone\nexit 0\n", encoding="utf-8")
+    ruff_shim.chmod(0o755)
+    pyright_shim = proj35 / ".venv" / "bin" / "pyright"
+    pyright_shim.write_text("#!/bin/sh\necho 'BAD_JSON' >&2\nexit 2\n", encoding="utf-8")
+    pyright_shim.chmod(0o755)
+    diff35 = "\n".join(f"diff --git a/{fn} b/{fn}\n@@ -1 +1 @@\n+x = 1" for fn in py_names)
+    st35 = autocheck.run_diff_scoped_static_checks(str(proj35), diff35, py_names)
+    assert any("f_34.py:1:" in e for e in st35["diff_errors"])
+    pr_rec = [r for r in st35["receipts"] if r.get("criterion_id") == "stage0_pyright_diff"]
+    assert pr_rec and pr_rec[0]["status"] == "error" and pr_rec[0]["trusted"] is False
+    # Missing pyrightconfig records explicit skip note
+    (proj35 / "pyrightconfig.json").unlink()
+    st_skip = autocheck.run_diff_scoped_static_checks(str(proj35), diff35[:200], py_names[:1])
+    assert any(s.get("tool") == "pyright" and s.get("status") == "skipped" for s in st_skip["skipped_checks"])
+
 

@@ -473,7 +473,8 @@ def _deliberator_output(
         repo_root=repo_root,
     )
     record["backend_tokens"] = response.tokens
-    record["tool_calls"] = int(getattr(response, "tool_calls", 0) or 0)
+    record["tool_calls"] = response.tool_calls
+    record["tool_calls_verified"] = bool(getattr(response, "tool_calls_verified", False))
     return record
 
 
@@ -627,7 +628,8 @@ def _arbiter_output(
     record["accuracy_ceiling_reason"] = reason
     record["confidence_cap"] = cap
     record["backend_tokens"] = response.tokens if response else 0
-    record["tool_calls"] = int(getattr(response, "tool_calls", 0) or 0) if response else 0
+    record["tool_calls"] = response.tool_calls if response else None
+    record["tool_calls_verified"] = bool(getattr(response, "tool_calls_verified", False)) if response else False
     if error and not response:
         record["error"] = error
         if not record.get("what_evidence_supports"):
@@ -837,6 +839,8 @@ def _compute_scoped_receipt_quality(
     slop_blockers: list[str],
     ui_changed: bool,
 ) -> tuple[float, list[str], dict[str, Any]]:
+    from . import verification as _verif
+
     blockers: list[str] = []
     passed_cats: set[str] = set()
     failed_cats: set[str] = set()
@@ -844,6 +848,9 @@ def _compute_scoped_receipt_quality(
 
     for idx, r in enumerate(receipts, 1):
         if r.get("trusted") is False:
+            continue
+        raw_cmd = str(r.get("command") or "").strip()
+        if raw_cmd and _verif._is_trivial_verify_command(raw_cmd):
             continue
         cat = _classify_receipt_category(r)
         status = str(r.get("status") or "").strip().lower()
@@ -861,6 +868,10 @@ def _compute_scoped_receipt_quality(
             blockers.append(f"all_tests_skipped:{cid}")
             continue
         if status == "pass":
+            if cat == "test" and not _NONZERO_TESTS_RE.search(out_text):
+                failed_cats.add(cat)
+                blockers.append(f"unverified_test_count:{cid}")
+                continue
             passed_cats.add(cat)
         elif status in {"fail", "timeout", "error", "refused", "unavailable", "skipped"}:
             failed_cats.add(cat)
@@ -1020,14 +1031,18 @@ def run_stage0_ground_truth(
         if st_proc is not None and st_proc.stdout:
             git_status_text = st_proc.stdout.decode("utf-8", errors="replace").strip()
         diff_base = ""
-        if (base_ref or "").strip():
-            ver_base = _git(git_root, "rev-parse", "--verify", base_ref.strip(), timeout=3.0)
-            if ver_base is not None and ver_base.returncode == 0:
-                diff_base = base_ref.strip()
+        clean_base_ref = (base_ref or "").strip()
+        if clean_base_ref:
+            if clean_base_ref.startswith("-"):
+                stage0_blockers.append("invalid_base_ref")
+            else:
+                ver_base = _git(git_root, "rev-parse", "--verify", "--end-of-options", clean_base_ref, timeout=3.0)
+                if ver_base is not None and ver_base.returncode == 0:
+                    diff_base = clean_base_ref
         elif include_recent_commits:
             diff_base = get_recent_commit_base(git_root, max_age_seconds=_recent_commit_window())
         diff_proc = (
-            _git(git_root, "diff", "--no-color", "--no-ext-diff", diff_base, timeout=20.0)
+            _git(git_root, "diff", "--no-color", "--no-ext-diff", "--end-of-options", diff_base, timeout=20.0)
             if diff_base
             else None
         )
@@ -1067,7 +1082,7 @@ def run_stage0_ground_truth(
                 full_tracked_diff = diff_proc.stdout.decode("utf-8", errors="replace")
                 real_diff = full_tracked_diff[:diff_cap] if diff_cap > 0 else full_tracked_diff
         name_proc = (
-            _git(git_root, "diff", "--no-color", "--no-ext-diff", "--name-only", diff_base, "-z", timeout=3.0)
+            _git(git_root, "diff", "--no-color", "--no-ext-diff", "--name-only", "-z", "--end-of-options", diff_base, timeout=3.0)
             if used_recent_base
             else None
         )
@@ -1272,6 +1287,7 @@ def run_stage0_ground_truth(
     # 4b. Diff-scoped static checks (ruff, mypy, cargo clippy) at 0 LLM tokens
     static_checks_enabled = os.environ.get("COUNCIL_STAGE0_STATIC_CHECKS", "1").strip().lower() not in {"0", "false", "no", "off"}
     static_notes: list[str] = []
+    static_skipped: list[dict[str, str]] = []
     if run_autocheck and autocheck_enabled and static_checks_enabled and wd is not None and wd.is_dir() and (effective_diff or diff_files_list):
         try:
             from .autocheck import run_diff_scoped_static_checks
@@ -1283,8 +1299,18 @@ def run_stage0_ground_truth(
                 if derr not in stage0_blockers:
                     stage0_blockers.append(derr)
             static_notes = list(static_res.get("preexisting_notes") or [])
+            static_skipped = list(static_res.get("skipped_checks") or [])
         except Exception as exc:
             logger.debug("stage0 diff-scoped static checks skipped: %s", exc)
+
+    if run_autocheck and autocheck_enabled and wd is not None and wd.is_dir() and has_substantive_code_edits(diff_files_list):
+        has_trusted_exec_receipt = any(
+            r.get("trusted") is True
+            and _classify_receipt_category(r) in {"test", "lint", "type", "build", "vet"}
+            for r in receipts
+        )
+        if not required_categories and not has_trusted_exec_receipt:
+            stage0_blockers.append("stage0_no_checks_detected")
 
     # 5. Browser probe when UI files changed and COUNCIL_UI_URL or ui_url is configured.
     ui_changed = slop_scan.is_ui_diff(effective_diff, diff_files_list)
@@ -1371,6 +1397,7 @@ def run_stage0_ground_truth(
         "ui_changed": ui_changed,
         "ui_unverified": ui_unverified,
         "static_notes": static_notes,
+        "static_skipped": static_skipped,
         "stage0_blockers": stage0_blockers,
         "stage0_all_passed": stage0_all_passed,
     }
@@ -1418,6 +1445,18 @@ def _enforce_ceo_verdict(
 
     if forensic_error:
         return "deny", forensic_error
+
+    if (arbiter.get("tool_calls") is not None and int(arbiter.get("tool_calls") or 0) > 0) or arbiter.get("tool_calls_verified") is False:
+        return "deny", "Stateless arbiter tool-call invariant violated"
+
+    tool_bad_critics = [
+        str(d.get("persona") or d.get("role") or "critic")
+        for d in deliberations
+        if isinstance(d, dict)
+        and ((d.get("tool_calls") is not None and int(d.get("tool_calls") or 0) > 0) or d.get("tool_calls_verified") is False)
+    ]
+    if tool_bad_critics:
+        return "deny", f"Stateless critic tool-call invariant violated: {', '.join(tool_bad_critics[:5])}"
 
     fab_critics = [
         str(d.get("persona") or d.get("role") or "critic")
@@ -2825,6 +2864,11 @@ def run_council_v2(
     res["meta"]["verifier_model"] = verif_model
     res["meta"]["run_id"] = run_id
     res["meta"]["run_dir"] = run_dir
+    res["meta"]["tool_calls"] = [d.get("tool_calls") for d in deliberations if isinstance(d, dict)]
+    res["meta"]["arbiter_tool_calls"] = arbiter_raw.get("tool_calls") if isinstance(arbiter_raw, dict) else None
+    res["meta"]["tool_calls_verified"] = bool(deliberations) and all(
+        bool(d.get("tool_calls_verified")) for d in deliberations if isinstance(d, dict)
+    )
     if verifier_result is not None:
         res["verification"] = {
             "ran": bool(verifier_result.get("ran", False)),
@@ -3970,6 +4014,10 @@ def adjudicate_verdicts(
                 if not v_audit.get("ok"):
                     issues = "; ".join(str(x) for x in (v_audit.get("issues") or [])[:4])
                     forensic_error = f"Stage 2 verifier forensic audit failed: {issues or 'unverified manifest'}"
+    if not forensic_error:
+        arb_tc = arbiter.get("tool_calls")
+        if (arb_tc is not None and int(arb_tc or 0) > 0) or arbiter.get("tool_calls_verified") is False:
+            forensic_error = f"Stateless arbiter executed {int(arb_tc or 0)} tool call(s) (verified={arbiter.get('tool_calls_verified')}); zero tools allowed"
 
     ceo_verdict, ceo_override_reason = _enforce_ceo_verdict(
         arbiter,

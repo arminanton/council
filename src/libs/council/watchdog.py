@@ -36,7 +36,7 @@ _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 @dataclass
 class WatchdogResult:
-    status: str  # "completed" | "failed" | "VERIFIER_STALLED" | "max_wall_exceeded" | "cancelled" | "error"
+    status: str  # "completed" | "failed" | "VERIFIER_STALLED" | "VERIFIER_LOOPING" | "max_wall_exceeded" | "cancelled" | "error"
     exit_code: int | None
     stdout: str
     log_path: str
@@ -60,6 +60,21 @@ def _verifier_repeat_max() -> int:
         return 15
 
 
+def _verifier_cpu_stall_cap(stall_s: float, max_wall_s: float) -> float:
+    """Upper bound for silent CPU-only progress so quiet test runs pass while busy loops still die."""
+    raw = os.environ.get("COUNCIL_VERIFIER_CPU_STALL_S", "").strip()
+    default_cap = max(stall_s * 3.0, 300.0)
+    cap = default_cap
+    if raw:
+        try:
+            v = float(raw)
+            if v > 0 and v == v and v != float("inf"):
+                cap = v
+        except (TypeError, ValueError):
+            pass
+    return min(cap, max_wall_s) if max_wall_s != float("inf") else cap
+
+
 _ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _SPINNER_RE = re.compile(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]")
@@ -73,10 +88,11 @@ _TOKEN_COUNTER_RE = re.compile(
     r"|\b\d+\s*tokens?\b",
     re.IGNORECASE,
 )
+_STANDALONE_NUM_RE = re.compile(r"(?<![A-Za-z0-9_.-])\d+(?![A-Za-z0-9_.-])")
 
 
 def _normalize_progress_text(text: str) -> str:
-    """Strip ANSI escapes, spinner glyphs, timestamps, elapsed timers, and token counters."""
+    """Strip ANSI escapes, spinner glyphs, timestamps, elapsed timers, token counters, and standalone numbers."""
     s = _ANSI_OSC_RE.sub("", text or "")
     s = _ANSI_CSI_RE.sub("", s)
     s = _SPINNER_RE.sub(" ", s)
@@ -85,8 +101,106 @@ def _normalize_progress_text(text: str) -> str:
     s = _CLOCK_TS_RE.sub(" ", s)
     s = _ELAPSED_RE.sub(" ", s)
     s = _TOKEN_COUNTER_RE.sub(" ", s)
+    s = _STANDALONE_NUM_RE.sub("<N>", s)
     lines = [" ".join(ln.split()) for ln in s.splitlines()]
     return "\n".join(ln for ln in lines if ln)
+
+
+class _ProgressTracker:
+    """Track genuine I/O progress, bounded silent CPU progress, and repeat/oscillation loops."""
+
+    def __init__(self, *, started: float, stall_s: float, max_wall_s: float, repeat_max: int | None = None) -> None:
+        self.last_progress = started
+        self.last_io_progress = started
+        self.cpu_only_cap = _verifier_cpu_stall_cap(stall_s, max_wall_s)
+        self.repeat_max = repeat_max if repeat_max is not None else _verifier_repeat_max()
+        self.last_norm_sig = ""
+        self.last_raw_sample = ""
+        self.last_log_size = -1
+        self.last_cpu = -1
+        self.repeat_count = 0
+        self.recent_sigs: list[str] = []
+        self.oscillation_period = 0
+
+    def observe(self, *, raw_sample: str, log_size: int, cpu: int, now: float, stall_s: float) -> tuple[bool, bool, str]:
+        first_tick = self.last_log_size == -1
+        io_changed = (log_size != self.last_log_size) or (raw_sample != self.last_raw_sample)
+        norm_sample = _normalize_progress_text(raw_sample)
+        if norm_sample:
+            norm_sig = _hash_text(norm_sample)
+        elif raw_sample.strip() or (not first_tick and log_size > self.last_log_size) or (first_tick and log_size > 0):
+            norm_sig = "__SPINNER_ONLY__"
+        else:
+            norm_sig = ""
+
+        oscillating = False
+        cpu_capped = False
+        if io_changed:
+            self.last_io_progress = now
+            if norm_sig:
+                self.recent_sigs.append(norm_sig)
+                max_hist = max(self.repeat_max * 2, 24)
+                if len(self.recent_sigs) > max_hist:
+                    self.recent_sigs = self.recent_sigs[-max_hist:]
+                if norm_sig != self.last_norm_sig:
+                    if not first_tick and self._detect_oscillation():
+                        oscillating = True
+                    else:
+                        self.last_norm_sig = norm_sig
+                        self.last_progress = now
+                        self.repeat_count = 1
+                else:
+                    self.repeat_count += 1
+                    self.last_norm_sig = norm_sig
+            else:
+                if not first_tick and log_size > self.last_log_size:
+                    self.last_progress = now
+        elif not first_tick and cpu > self.last_cpu:
+            if (now - self.last_io_progress) < self.cpu_only_cap:
+                self.last_progress = now
+            else:
+                cpu_capped = True
+
+        self.last_raw_sample = raw_sample
+        self.last_log_size = log_size
+        self.last_cpu = cpu
+
+        repeating = bool(norm_sig and self.repeat_count >= self.repeat_max)
+        looping = repeating or oscillating
+        if cpu_capped and not looping:
+            return False, True, (
+                f"silent CPU-only work exceeded cpu_only_cap={self.cpu_only_cap:.1f}s "
+                f"without new pane/log output"
+            )
+        stalled = (now - self.last_progress) >= stall_s
+        if looping:
+            if oscillating and not repeating:
+                return True, False, (
+                    f"VERIFIER_LOOPING: period-{self.oscillation_period} alternating output "
+                    f"loop repeated over {len(self.recent_sigs)} heartbeats"
+                )
+            return True, False, (
+                f"VERIFIER_LOOPING: identical normalized output repeated "
+                f"{self.repeat_count} heartbeats"
+            )
+        if stalled:
+            return False, True, (
+                f"no normalized pane/log/CPU progress for {stall_s:.0f}s "
+                f"(repeat={self.repeat_count})"
+            )
+        return False, False, ""
+
+    def _detect_oscillation(self) -> bool:
+        """Detect short period-2 / period-3 A/B or A/B/C output oscillation loops."""
+        for period in (2, 3):
+            osc_window = max(self.repeat_max, 6)
+            if len(self.recent_sigs) < osc_window:
+                continue
+            tail = self.recent_sigs[-osc_window:]
+            if len(set(tail)) == period and all(tail[i] == tail[i % period] for i in range(len(tail))):
+                self.oscillation_period = period
+                return True
+        return False
 
 
 def _interruptible_sleep(duration_s: float, *, deadline: float, cancel_check=None) -> None:
@@ -109,7 +223,11 @@ def choose_runner(preferred: str | None = None) -> str:
         or os.environ.get("COUNCIL_VERIFIER_RUNNER", "").strip().lower()
         or "tmux"
     )
-    if raw in ("tmux", "auto", "herdr") and shutil.which("tmux"):
+    if raw == "herdr":
+        raise ValueError("Verifier runner 'herdr' is not implemented; use 'tmux', 'subprocess', or 'auto'")
+    if raw not in ("tmux", "subprocess", "auto"):
+        raise ValueError(f"Unsupported verifier runner {raw!r}; expected 'tmux', 'subprocess', or 'auto'")
+    if raw in ("tmux", "auto") and shutil.which("tmux"):
         return "tmux"
     return "subprocess"
 
@@ -154,9 +272,14 @@ def _kill_process_tree(pid: int, *, expected_start_time: int | None = None) -> N
             return
     try:
         pgid = os.getpgid(pid)
-        os.killpg(pgid, signal.SIGTERM)
-        time.sleep(0.2)
-        os.killpg(pgid, signal.SIGKILL)
+        if pgid > 0 and pgid != os.getpgrp():
+            os.killpg(pgid, signal.SIGTERM)
+            time.sleep(0.2)
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGTERM)
+            time.sleep(0.2)
+            os.kill(pid, signal.SIGKILL)
     except OSError:
         try:
             os.kill(pid, signal.SIGKILL)
@@ -367,7 +490,7 @@ def _proc_tree_cpu_ticks(root_pid: int) -> int:
                     continue
                 fields = stat_txt[rp + 2 :].split()
                 if len(fields) >= 15:
-                    total += int(fields[11]) + int(fields[12])  # utime + stime
+                    total += int(fields[11]) + int(fields[12]) + int(fields[13]) + int(fields[14])  # utime + stime + cutime + cstime
             except (OSError, ValueError):
                 continue
         return total
@@ -572,13 +695,8 @@ def _run_tmux_watchdog(
         kill_tree_needed = pane_pid > 0 and (
             pane_start_time is not None or not os.path.isdir("/proc")
         )
-        last_progress = time.monotonic()
-        last_norm_sig = ""
-        last_log_size = -1
-        last_cpu = -1
+        tracker = _ProgressTracker(started=started, stall_s=stall_s, max_wall_s=max_wall_s)
         heartbeats = 0
-        repeat_count = 0
-        repeat_max = _verifier_repeat_max()
         wall_deadline = started + max_wall_s if max_wall_s != float("inf") else float("inf")
 
         while True:
@@ -648,25 +766,13 @@ def _run_tmux_watchdog(
             if not any(ln.strip() for ln in raw_sample_lines) and log_size > 0:
                 raw_sample_lines = _read_tail(log_path, 8192).splitlines()[-20:]
             raw_sample = "\n".join(raw_sample_lines)
-            norm_sample = _normalize_progress_text(raw_sample)
-            if norm_sample:
-                norm_sig = _hash_text(norm_sample)
-            elif raw_sample.strip() or log_size > last_log_size:
-                norm_sig = "__SPINNER_ONLY__"
-            else:
-                norm_sig = ""
-
-            if norm_sig:
-                if norm_sig != last_norm_sig:
-                    last_norm_sig = norm_sig
-                    last_progress = now
-                    repeat_count = 1
-                else:
-                    repeat_count += 1
-            elif log_size == 0 and cpu > last_cpu:
-                last_progress = now
-            last_log_size = log_size
-            last_cpu = cpu
+            looping, stalled, reason = tracker.observe(
+                raw_sample=raw_sample,
+                log_size=log_size,
+                cpu=cpu,
+                now=now,
+                stall_s=stall_s,
+            )
 
             rc_status_after, _ = _read_private_rc_checked(rc_file)
             if not _tmux_session_alive(session, socket_name=sock) and rc_status_after == "missing":
@@ -687,8 +793,6 @@ def _run_tmux_watchdog(
                     stall_reason="tmux session terminated without exit sentinel",
                 )
 
-            looping = bool(norm_sig and repeat_count >= repeat_max)
-            stalled = (now - last_progress) >= stall_s
             if looping or stalled:
                 pane_tail = _tmux_capture_pane(session, 200, socket_name=sock)
                 if kill_tree_needed and pane_pid > 0:
@@ -699,13 +803,8 @@ def _run_tmux_watchdog(
                 stdout = _read_tail(log_path)
                 if not pane_tail.strip():
                     pane_tail = "\n".join(stdout.splitlines()[-200:])
-                reason = (
-                    f"VERIFIER_LOOPING: identical normalized output repeated {repeat_count} heartbeats"
-                    if looping
-                    else f"no normalized pane/log progress for {stall_s:.0f}s (heartbeats={heartbeats}, repeat={repeat_count})"
-                )
                 return WatchdogResult(
-                    status="VERIFIER_STALLED",
+                    status="VERIFIER_LOOPING" if looping else "VERIFIER_STALLED",
                     exit_code=124,
                     stdout=stdout,
                     log_path=str(log_path),
@@ -793,13 +892,8 @@ def _run_subprocess_watchdog(
         except (OSError, subprocess.TimeoutExpired) as exc:
             logger.debug("watchdog proc.wait skipped for pid %s: %s", proc.pid, exc)
 
-    last_progress = time.monotonic()
-    last_norm_sig = ""
-    last_log_size = -1
-    last_cpu = -1
+    tracker = _ProgressTracker(started=started, stall_s=stall_s, max_wall_s=max_wall_s)
     heartbeats = 0
-    repeat_count = 0
-    repeat_max = _verifier_repeat_max()
     wall_deadline = started + max_wall_s if max_wall_s != float("inf") else float("inf")
     try:
         while True:
@@ -842,40 +936,22 @@ def _run_subprocess_watchdog(
             cpu = _proc_tree_cpu_ticks(proc.pid)
             tail_raw = _read_tail(log_path, 8192)
             raw_sample = "\n".join(tail_raw.splitlines()[-20:])
-            norm_sample = _normalize_progress_text(raw_sample)
-            if norm_sample:
-                norm_sig = _hash_text(norm_sample)
-            elif raw_sample.strip() or log_size > last_log_size:
-                norm_sig = "__SPINNER_ONLY__"
-            else:
-                norm_sig = ""
-            if norm_sig:
-                if norm_sig != last_norm_sig:
-                    last_norm_sig = norm_sig
-                    last_progress = now
-                    repeat_count = 1
-                else:
-                    repeat_count += 1
-            elif log_size == 0 and cpu > last_cpu:
-                last_progress = now
-            last_log_size = log_size
-            last_cpu = cpu
+            looping, stalled, reason = tracker.observe(
+                raw_sample=raw_sample,
+                log_size=log_size,
+                cpu=cpu,
+                now=now,
+                stall_s=stall_s,
+            )
 
-            looping = bool(norm_sig and repeat_count >= repeat_max)
-            stalled = (now - last_progress) >= stall_s
             if looping or stalled:
                 if proc_kill_needed:
                     _terminate_child()
                 proc_kill_needed = False
                 fh.close()
                 stdout = _read_tail(log_path)
-                reason = (
-                    f"VERIFIER_LOOPING: identical normalized output repeated {repeat_count} heartbeats"
-                    if looping
-                    else f"no normalized log/CPU progress for {stall_s:.0f}s (heartbeats={heartbeats}, repeat={repeat_count})"
-                )
                 return WatchdogResult(
-                    status="VERIFIER_STALLED",
+                    status="VERIFIER_LOOPING" if looping else "VERIFIER_STALLED",
                     exit_code=124,
                     stdout=stdout,
                     log_path=str(log_path),

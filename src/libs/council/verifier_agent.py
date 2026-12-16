@@ -1328,7 +1328,9 @@ def run_deep_verifier_tmux(
     prompt = (
         "You are Council Stage 2 DEEP VERIFIER. Answer EVERY verification request below AND perform "
         "an independent deep audit (trace callers, test edge inputs, verify Playwright/Camoufox UI or desktop/TUI "
-        "visual alignment if applicable, and run vacuity checks on new tests).\n\n"
+        "visual alignment if applicable, and run vacuity checks on new tests). "
+        "Prefer targeted verification commands (specific pytest files or -k selectors, scoped repro scripts) "
+        "and reuse Stage 0 receipts where already covered instead of blindly re-running the entire test suite.\n\n"
         f"Objective:\n{question[:1500]}\n\n"
         f"Verification Requests:\n" + "\n".join(req_lines) + "\n\n"
         f"Context:\n{context[:4000]}\n\n"
@@ -1429,7 +1431,11 @@ def run_deep_verifier_tmux(
     elif eff_provider in {"codex", "codex-cli"}:
         raw_text = _extract_codex_json_response(raw_text)
 
-    if wres.status in ("VERIFIER_STALLED", "max_wall_exceeded", "error"):
+    if wres.status in ("VERIFIER_STALLED", "VERIFIER_LOOPING", "max_wall_exceeded", "error"):
+        manifest, independent, missing_ids = parse_verification_manifest(raw_text, expected_request_ids=expected_ids)
+        out["manifest"] = manifest
+        out["independent_findings"] = independent
+        out["missing_request_ids"] = missing_ids
         out["stall_status"] = wres.status
         out["stall_reason"] = wres.stall_reason
         out["verification_incomplete"] = True
@@ -1437,7 +1443,7 @@ def run_deep_verifier_tmux(
         out["receipts"] = [{
             "criterion_id": "verifier_watchdog",
             "command": " ".join(command[:4]),
-            "status": "timeout" if wres.status in ("VERIFIER_STALLED", "max_wall_exceeded") else "error",
+            "status": "timeout" if wres.status in ("VERIFIER_STALLED", "VERIFIER_LOOPING", "max_wall_exceeded") else "error",
             "exit_code": wres.exit_code,
             "stderr_tail": (wres.stall_reason + "\n" + wres.pane_tail[-500:]).strip(),
         }]

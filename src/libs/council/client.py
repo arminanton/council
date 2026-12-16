@@ -5,6 +5,7 @@ import contextlib
 import contextvars
 import hashlib
 import http.client
+import inspect
 import json
 import logging
 import os
@@ -241,7 +242,8 @@ def _retry_backend_call(fn, *, what: str, cancel_check=None, provider_key: str |
 class ModelResponse:
     text: str
     tokens: int = 0
-    tool_calls: int = 0
+    tool_calls: int | None = None
+    tool_calls_verified: bool = False
 
 
 def _offline_role(system: str) -> str:
@@ -318,9 +320,9 @@ async def offline_call(system: str, prompt: str, *, model: str, max_tokens: int 
     del max_tokens
     synthetic = _offline_json(system, prompt)
     if synthetic is not None:
-        return ModelResponse(text=synthetic, tokens=max(1, len(synthetic.split())))
+        return ModelResponse(text=synthetic, tokens=max(1, len(synthetic.split())), tool_calls=0, tool_calls_verified=True)
     prefix = system.splitlines()[0][:80] if system else "Council persona"
-    return ModelResponse(text=f"OFFLINE[{model}] {prefix}: {prompt[:240]}", tokens=max(1, len(prompt.split())))
+    return ModelResponse(text=f"OFFLINE[{model}] {prefix}: {prompt[:240]}", tokens=max(1, len(prompt.split())), tool_calls=0, tool_calls_verified=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -504,7 +506,7 @@ def hermes_native_call(system: str, prompt: str, *, model: str | None = None, ma
         )
     except Exception:
         pass
-    return ModelResponse(text=content, tokens=tokens)
+    return ModelResponse(text=content, tokens=tokens, tool_calls=0, tool_calls_verified=True)
 
 
 def _cli_command(provider: str, model: str, prompt: str, *, stateless: bool = True) -> list[str]:
@@ -533,7 +535,7 @@ def _cli_command(provider: str, model: str, prompt: str, *, stateless: bool = Tr
         # disable tools: copilot answers directly from the prompt (~6s vs 4000s+).
         # COUNCIL_COPILOT_TOOLS can re-enable a specific allowlist if ever needed.
         cmd = [binary, "--model", model]
-        _tools = os.environ.get("COUNCIL_COPILOT_TOOLS", "").strip()
+        _tools = "" if stateless else os.environ.get("COUNCIL_COPILOT_TOOLS", "").strip()
         if _tools:
             # Comma/space separated allowlist -> --available-tools a b c
             cmd += ["--available-tools", *[t for t in _tools.replace(",", " ").split() if t]]
@@ -992,9 +994,17 @@ def _create_stateless_agy_workspace() -> Path:
     return ws
 
 
+def _create_stateless_empty_workspace() -> Path:
+    """Create a private empty 0700 temp workspace for non-agy stateless CLI subprocesses."""
+    ws = Path(tempfile.mkdtemp(prefix="council-stateless-"))
+    os.chmod(ws, 0o700)
+    return ws
+
+
 def _count_agy_stream_tool_calls(raw_text: str) -> int:
-    """Count tool-execution step_update events in agy stream-json output."""
+    """Count executed tool-call steps in agy stream-json output (excluding PreToolUse denials)."""
     count = 0
+    seen_steps: dict[int, bool] = {}
     for line in (raw_text or "").splitlines():
         s = line.strip()
         if not s.startswith("{"):
@@ -1010,9 +1020,25 @@ def _count_agy_stream_tool_calls(raw_text: str) -> int:
         st = str(su.get("step_type") or su.get("type") or "").strip().lower()
         if st in {"", "user_input", "planner_response", "system_message", "agent_response"}:
             continue
-        if st == "tool" or st.startswith("tool_") or su.get("tool_call") or su.get("tool") or su.get("tool_name"):
+        if not (st == "tool" or st.startswith("tool_") or su.get("tool_call") or su.get("tool") or su.get("tool_name")):
+            continue
+        state = str(su.get("state") or "").strip().upper()
+        ti = su.get("tool_info")
+        err_msg = ""
+        if isinstance(ti, dict):
+            err_obj = ti.get("error")
+            if isinstance(err_obj, dict):
+                err_msg = str(err_obj.get("message") or "")
+        hook_denied = state == "ERROR" and "tool call denied by pre-tool hook" in err_msg.lower()
+        step_idx = su.get("step_index")
+        if isinstance(step_idx, int) and not isinstance(step_idx, bool):
+            if hook_denied:
+                seen_steps[step_idx] = True
+            elif step_idx not in seen_steps:
+                seen_steps[step_idx] = False
+        elif not hook_denied:
             count += 1
-    return count
+    return count + sum(1 for denied in seen_steps.values() if not denied)
 
 
 async def cli_call(
@@ -1030,9 +1056,20 @@ async def cli_call(
     if provider == "offline":
         return await offline_call(system, prompt, model=model, max_tokens=max_tokens)
     full_prompt = f"{system}\n\n{prompt}"
-    command = list(_cli_command(provider, model, full_prompt))
     is_agy = provider.strip().lower() in ("agy", "antigravity")
     is_stateless = _STATELESS_MODE.get() if stateless is None else bool(stateless)
+    try:
+        _sig = inspect.signature(_cli_command)
+        _accepts_stateless = "stateless" in _sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in _sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        _accepts_stateless = False
+    command = list(
+        _cli_command(provider, model, full_prompt, stateless=is_stateless)
+        if _accepts_stateless
+        else _cli_command(provider, model, full_prompt)
+    )
     keep_agy = _is_truthy_env("COUNCIL_KEEP_AGY_SESSIONS")
     used_stream_json = False
     used_stream_output = False
@@ -1081,35 +1118,37 @@ async def cli_call(
     if raw_timeout <= 0 and not _allow_unbounded():
         raise ValueError("COUNCIL_CLI_TIMEOUT must be > 0 unless COUNCIL_ALLOW_UNBOUNDED=1")
     timeout: float | None = raw_timeout if raw_timeout > 0 else None
-    stateless_ws: Path | None = _create_stateless_agy_workspace() if (is_agy and is_stateless) else None
+    stateless_ws: Path | None = None
+    if is_stateless:
+        stateless_ws = _create_stateless_agy_workspace() if is_agy else _create_stateless_empty_workspace()
     workdir = str(stateless_ws) if stateless_ws is not None else (os.environ.get("COUNCIL_WORKDIR") or None)
 
-    # Live-attach observability: per-run log with header + tee of stdout/stderr.
-    audit_dir = _audit_root()
-    run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{provider}-{uuid.uuid4().hex[:8]}"
-    log_path = audit_dir / f"run-{run_id}.log"
-    log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    log_fh = os.fdopen(log_fd, "wb", buffering=0)
-    cmd_desc = (
-        f"{' '.join(command)} <STDIN:stream-json len={len(full_prompt)} chars>"
-        if used_stream_json
-        else f"{' '.join(command[:-1])} <PROMPT len={len(full_prompt)} chars>"
-    )
-    header = (
-        f"# council run {run_id}\n"
-        f"# provider: {provider}  model: {model}\n"
-        f"# workdir: {workdir or os.getcwd()}\n"
-        f"# timeout: {timeout if timeout is not None else 'unbounded'}\n"
-        f"# command: {cmd_desc}\n"
-        f"# started_at: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n"
-        f"# ---- prompt (truncated 4000 chars) ----\n"
-        f"{full_prompt[:4000]}\n"
-        f"# ---- stdout/stderr below ----\n"
-    ).encode("utf-8", errors="replace")
-    log_fh.write(header)
-
-    sub_env = _scrubbed_cli_env(provider)
     try:
+        # Live-attach observability: per-run log with header + tee of stdout/stderr.
+        audit_dir = _audit_root()
+        run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{provider}-{uuid.uuid4().hex[:8]}"
+        log_path = audit_dir / f"run-{run_id}.log"
+        log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        log_fh = os.fdopen(log_fd, "wb", buffering=0)
+        cmd_desc = (
+            f"{' '.join(command)} <STDIN:stream-json len={len(full_prompt)} chars>"
+            if used_stream_json
+            else f"{' '.join(command[:-1])} <PROMPT len={len(full_prompt)} chars>"
+        )
+        header = (
+            f"# council run {run_id}\n"
+            f"# provider: {provider}  model: {model}\n"
+            f"# workdir: {workdir or os.getcwd()}\n"
+            f"# timeout: {timeout if timeout is not None else 'unbounded'}\n"
+            f"# command: {cmd_desc}\n"
+            f"# started_at: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n"
+            f"# ---- prompt (truncated 4000 chars) ----\n"
+            f"{full_prompt[:4000]}\n"
+            f"# ---- stdout/stderr below ----\n"
+        ).encode("utf-8", errors="replace")
+        log_fh.write(header)
+
+        sub_env = _scrubbed_cli_env(provider)
         try:
             proc = await asyncio.create_subprocess_exec(
                 *command,
@@ -1262,7 +1301,12 @@ async def cli_call(
                 f"(full log: {log_path})"
             )
         raw_text = bytes(stdout_buf).decode(errors="replace").strip()
-        tool_calls = _count_agy_stream_tool_calls(raw_text) if (is_agy and used_stream_output) else 0
+        if is_agy and used_stream_output:
+            tool_calls: int | None = _count_agy_stream_tool_calls(raw_text)
+            tool_calls_verified = True
+        else:
+            tool_calls = None
+            tool_calls_verified = False
         if is_agy and (not keep_agy or used_stream_output):
             text, ephem_cid = _extract_agy_json_response(raw_text)
             if ephem_cid and not keep_agy:
@@ -1273,7 +1317,12 @@ async def cli_call(
                 )
         else:
             text = raw_text
-        return ModelResponse(text=text, tokens=max(1, len(text.split())), tool_calls=tool_calls)
+        return ModelResponse(
+            text=text,
+            tokens=max(1, len(text.split())),
+            tool_calls=tool_calls,
+            tool_calls_verified=tool_calls_verified,
+        )
     finally:
         if stateless_ws is not None:
             shutil.rmtree(stateless_ws, ignore_errors=True)

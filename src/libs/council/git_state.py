@@ -378,14 +378,17 @@ def get_recent_commit_diff(
     root = resolve_git_root(repo_path)
     if not root:
         return "", []
-    if (base_ref or "").strip():
-        ver = _git(root, "rev-parse", "--verify", base_ref.strip(), timeout=3.0)
-        base = base_ref.strip() if (ver is not None and ver.returncode == 0) else ""
+    clean_base_ref = (base_ref or "").strip()
+    if clean_base_ref:
+        if clean_base_ref.startswith("-"):
+            return "", []
+        ver = _git(root, "rev-parse", "--verify", "--end-of-options", clean_base_ref, timeout=3.0)
+        base = clean_base_ref if (ver is not None and ver.returncode == 0) else ""
     else:
         base = get_recent_commit_base(root, max_age_seconds=max_age_seconds)
-    if not base:
+    if not base or base.startswith("-"):
         return "", []
-    diff_proc = _git(root, "diff", f"{base}..HEAD", "--no-color", "--no-ext-diff", timeout=5.0)
+    diff_proc = _git(root, "diff", "--no-color", "--no-ext-diff", "--end-of-options", f"{base}..HEAD", timeout=5.0)
     if diff_proc is None or diff_proc.returncode != 0:
         return "", []
     diff_text = diff_proc.stdout.decode("utf-8", errors="replace")

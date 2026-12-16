@@ -575,6 +575,8 @@ def record_decision(
                 "veto": bool(d.get("veto", False)),
                 "has_grounded_citations": bool(d.get("grounded_citations")),
                 "parse_ok": bool(d.get("parse_ok", False)),
+                "tool_calls": d.get("tool_calls"),
+                "tool_calls_verified": bool(d.get("tool_calls_verified", False)),
             }
             for d in delibs_raw
             if isinstance(d, dict)
@@ -589,6 +591,7 @@ def record_decision(
             "arbiter": {
                 "verdict": str((result.get("arbiter") or {}).get("verdict") or verdict),
                 "required_checks": list(((result.get("arbiter") or {}).get("required_checks") or []))[:20],
+                "tool_calls": (result.get("arbiter") or {}).get("tool_calls"),
             },
             "has_grounded_veto": any(bool(d.get("veto")) and bool(d.get("grounded_citations")) for d in delibs_raw if isinstance(d, dict)),
             "stage0": stage0_slim,
@@ -618,6 +621,9 @@ def record_decision(
                         "forensic_warnings",
                         "panel_error",
                         "stale_git_state",
+                        "tool_calls",
+                        "arbiter_tool_calls",
+                        "tool_calls_verified",
                     )
                     if k in meta
                 }

@@ -321,11 +321,13 @@ def _run_process(spec: ProbeSpec, *, timeout: float, workdir: str) -> ProbeRecei
                 use_shell = True
         else:
             bash_bin = shutil.which("bash") or ("/bin/bash" if os.path.exists("/bin/bash") else None)
-            if bash_bin:
-                popen_cmd = [bash_bin, "-o", "pipefail", "-c", spec.command]
-            else:
-                popen_cmd = spec.command
-                use_shell = True
+            if not bash_bin:
+                return ProbeReceipt(
+                    PROCESS, ERROR, spec.criterion_id,
+                    summary="bash required for pipefail pipeline execution",
+                    ran_at=_now(),
+                )
+            popen_cmd = [bash_bin, "-o", "pipefail", "-c", spec.command]
 
         proc = subprocess.Popen(  # nosec B602 — allowlist-validated above
             popen_cmd,

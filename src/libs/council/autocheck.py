@@ -86,6 +86,13 @@ def _read(root: str, name: str, limit: int = 20000) -> str:
 
 
 def _has_python_tests(root: str) -> bool:
+    try:
+        for entry in os.listdir(root):
+            if entry.endswith(".py") and (entry.startswith("test_") or entry.endswith("_test.py")):
+                if os.path.isfile(os.path.join(root, entry)):
+                    return True
+    except OSError:
+        pass
     for dname in ("tests", "test"):
         tdir = os.path.join(root, dname)
         if not os.path.isdir(tdir):
@@ -537,15 +544,17 @@ def run_diff_scoped_static_checks(
     *,
     timeout: float = 45.0,
 ) -> dict[str, Any]:
-    """Run installed static analyzers (ruff, mypy, cargo clippy --offline) scoped
+    """Run installed static analyzers (ruff, mypy, pyright, tsc, cargo clippy --offline) scoped
     to changed files and separate errors on modified lines from pre-existing debt.
 
-    Returns ``{"ran": [...], "diff_errors": [...], "preexisting_notes": [...], "receipts": [...]}``.
+    Returns ``{"ran": [...], "diff_errors": [...], "preexisting_notes": [...], "skipped_checks": [...], "receipts": [...]}``.
     """
     import json
     import shutil
     import subprocess
     import sys
+    import tempfile
+    from pathlib import Path
 
     from .dossier import parse_diff_hunks
 
@@ -573,9 +582,51 @@ def run_diff_scoped_static_checks(
                 return cand
         return shutil.which(name)
 
+    def _run_confined_static(cmd: list[str], *, tool_timeout: float) -> subprocess.CompletedProcess[str]:
+        root_p = Path(root).resolve()
+        ephemeral_root = Path(tempfile.mkdtemp(prefix="council-static-"))
+        try:
+            for sub in ("home/.config", "home/.cache", "home/.local/share", "home/.local/state", "tmp"):
+                (ephemeral_root / sub).mkdir(parents=True, exist_ok=True)
+            venv_root: Path | None = None
+            for vname in (".venv", "venv"):
+                if (root_p / vname).is_dir() and not (root_p / vname).is_symlink():
+                    venv_root = root_p
+                    break
+            env = _verification._scrubbed_env(
+                str(root_p),
+                include_workdir_venv=venv_root is not None,
+                venv_root=venv_root,
+                ephemeral_root=ephemeral_root,
+            )
+            ll_preexec, _ll_abi = _verification._build_landlock_preexec(
+                root_p,
+                ephemeral_root,
+                venv_root=venv_root,
+            )
+
+            def _preexec() -> None:
+                os.setsid()
+                if ll_preexec is not None:
+                    ll_preexec()
+
+            return subprocess.run(
+                cmd,
+                cwd=str(root_p),
+                env=env,
+                preexec_fn=_preexec,
+                capture_output=True,
+                text=True,
+                timeout=tool_timeout,
+                check=False,
+            )
+        finally:
+            shutil.rmtree(ephemeral_root, ignore_errors=True)
+
     ran: list[str] = []
     diff_errors: list[str] = []
     preexisting_notes: list[str] = []
+    skipped_checks: list[dict[str, str]] = []
     receipts: list[dict[str, Any]] = []
 
     if py_files:
@@ -585,175 +636,296 @@ def run_diff_scoped_static_checks(
             try:
                 pyproject_txt = _read(root, "pyproject.toml")
                 ruff_configured = "[tool.ruff" in pyproject_txt or _exists(root, "ruff.toml", ".ruff.toml")
-                ruff_cmd = [ruff_bin, "check", "--output-format", "concise"]
+                base_ruff_cmd = [ruff_bin, "check", "--output-format", "concise"]
                 if not ruff_configured:
-                    ruff_cmd.extend(["--isolated", "--select", "E9,F63,F7,F82"])
-                ruff_cmd.extend(py_files[:30])
-                proc = subprocess.run(
-                    ruff_cmd,
-                    cwd=root,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    check=False,
-                )
+                    base_ruff_cmd.extend(["--isolated", "--select", "E9,F63,F7,F82"])
                 in_diff: list[str] = []
                 pre_cnt = 0
-                for line in (proc.stdout or "").splitlines():
-                    m = re.match(r"^([^:\s]+):(\d+):\d+:\s*(.+)$", line.strip())
-                    if not m:
-                        continue
-                    rel_f, ln_s, msg = m.group(1), int(m.group(2)), m.group(3)
-                    if _in_hunk(rel_f, ln_s):
-                        in_diff.append(f"ruff:{rel_f}:{ln_s}: {msg[:120]}")
-                    else:
-                        pre_cnt += 1
-                diff_errors.extend(in_diff)
-                if pre_cnt:
-                    preexisting_notes.append(f"ruff: {pre_cnt} pre-existing lint note(s) outside diff hunks")
+                ruff_err_rc: int | None = None
+                ruff_err_tail = ""
+                for idx in range(0, len(py_files), 30):
+                    batch = py_files[idx : idx + 30]
+                    proc = _run_confined_static([*base_ruff_cmd, "--", *batch], tool_timeout=timeout)
+                    parsed_any = False
+                    for line in (proc.stdout or "").splitlines():
+                        m = re.match(r"^([^:\s]+):(\d+):\d+:\s*(.+)$", line.strip())
+                        if not m:
+                            continue
+                        parsed_any = True
+                        rel_f, ln_s, msg = m.group(1), int(m.group(2)), m.group(3)
+                        if _in_hunk(rel_f, ln_s):
+                            in_diff.append(f"ruff:{rel_f}:{ln_s}: {msg[:120]}")
+                        else:
+                            pre_cnt += 1
+                    if proc.returncode not in (0, 1) or (proc.returncode != 0 and not parsed_any):
+                        ruff_err_rc = proc.returncode or 1
+                        ruff_err_tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[:800]
+                        break
+                if ruff_err_rc is not None:
+                    diff_errors.append(f"ruff: tool error (exit {ruff_err_rc}): {ruff_err_tail[:120]}")
+                    receipts.append({
+                        "criterion_id": "stage0_ruff_diff",
+                        "command": f"ruff check -- {' '.join(py_files[:5])}",
+                        "status": "error",
+                        "exit_code": ruff_err_rc,
+                        "stdout_tail": "",
+                        "stderr_tail": ruff_err_tail or f"ruff failed with exit {ruff_err_rc}",
+                        "trusted": False,
+                    })
+                else:
+                    diff_errors.extend(in_diff)
+                    if pre_cnt:
+                        preexisting_notes.append(f"ruff: {pre_cnt} pre-existing lint note(s) outside diff hunks")
+                    receipts.append({
+                        "criterion_id": "stage0_ruff_diff",
+                        "command": f"ruff check -- {' '.join(py_files[:5])}",
+                        "status": "fail" if in_diff else "pass",
+                        "exit_code": 1 if in_diff else 0,
+                        "stdout_tail": "\n".join(in_diff[:10]) or f"0 diff-hunk errors ({pre_cnt} pre-existing outside diff)",
+                        "stderr_tail": "",
+                        "trusted": True,
+                    })
+            except Exception as exc:
+                diff_errors.append(f"ruff: exception ({exc})")
                 receipts.append({
                     "criterion_id": "stage0_ruff_diff",
-                    "command": f"ruff check {' '.join(py_files[:5])}",
-                    "status": "fail" if in_diff else "pass",
-                    "exit_code": 1 if in_diff else 0,
-                    "stdout_tail": "\n".join(in_diff[:10]) or f"0 diff-hunk errors ({pre_cnt} pre-existing outside diff)",
-                    "stderr_tail": "",
-                    "trusted": True,
+                    "command": f"ruff check -- {' '.join(py_files[:5])}",
+                    "status": "error",
+                    "exit_code": 1,
+                    "stdout_tail": "",
+                    "stderr_tail": str(exc)[:400],
+                    "trusted": False,
                 })
-            except Exception as exc:
-                preexisting_notes.append(f"ruff skipped: {exc}")
 
         mypy_bin = _find_tool("mypy")
         if mypy_bin:
             ran.append("mypy")
             try:
-                proc = subprocess.run(
-                    [mypy_bin, "--ignore-missing-imports", "--follow-imports=silent", "--no-error-summary", *py_files[:30]],
-                    cwd=root,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    check=False,
-                )
                 in_diff_m: list[str] = []
                 pre_m = 0
-                for line in (proc.stdout or "").splitlines():
-                    m = re.match(r"^([^:\s]+):(\d+):\s*error:\s*(.+)$", line.strip())
-                    if not m:
-                        continue
-                    rel_f, ln_s, msg = m.group(1), int(m.group(2)), m.group(3)
-                    if _in_hunk(rel_f, ln_s):
-                        in_diff_m.append(f"mypy:{rel_f}:{ln_s}: {msg[:120]}")
-                    else:
-                        pre_m += 1
-                diff_errors.extend(in_diff_m)
-                if pre_m:
-                    preexisting_notes.append(f"mypy: {pre_m} pre-existing type note(s) outside diff hunks")
+                mypy_err_rc: int | None = None
+                mypy_err_tail = ""
+                for idx in range(0, len(py_files), 30):
+                    batch = py_files[idx : idx + 30]
+                    proc = _run_confined_static(
+                        [mypy_bin, "--ignore-missing-imports", "--follow-imports=silent", "--no-error-summary", "--", *batch],
+                        tool_timeout=timeout,
+                    )
+                    parsed_any = False
+                    for line in (proc.stdout or "").splitlines():
+                        m = re.match(r"^([^:\s]+):(\d+):\s*error:\s*(.+)$", line.strip())
+                        if not m:
+                            continue
+                        parsed_any = True
+                        rel_f, ln_s, msg = m.group(1), int(m.group(2)), m.group(3)
+                        if _in_hunk(rel_f, ln_s):
+                            in_diff_m.append(f"mypy:{rel_f}:{ln_s}: {msg[:120]}")
+                        else:
+                            pre_m += 1
+                    if proc.returncode not in (0, 1) or (proc.returncode != 0 and not parsed_any):
+                        mypy_err_rc = proc.returncode or 1
+                        mypy_err_tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[:800]
+                        break
+                if mypy_err_rc is not None:
+                    diff_errors.append(f"mypy: tool error (exit {mypy_err_rc}): {mypy_err_tail[:120]}")
+                    receipts.append({
+                        "criterion_id": "stage0_mypy_diff",
+                        "command": f"mypy -- {' '.join(py_files[:5])}",
+                        "status": "error",
+                        "exit_code": mypy_err_rc,
+                        "stdout_tail": "",
+                        "stderr_tail": mypy_err_tail or f"mypy failed with exit {mypy_err_rc}",
+                        "trusted": False,
+                    })
+                else:
+                    diff_errors.extend(in_diff_m)
+                    if pre_m:
+                        preexisting_notes.append(f"mypy: {pre_m} pre-existing type note(s) outside diff hunks")
+                    receipts.append({
+                        "criterion_id": "stage0_mypy_diff",
+                        "command": f"mypy -- {' '.join(py_files[:5])}",
+                        "status": "fail" if in_diff_m else "pass",
+                        "exit_code": 1 if in_diff_m else 0,
+                        "stdout_tail": "\n".join(in_diff_m[:10]) or f"0 diff-hunk errors ({pre_m} pre-existing outside diff)",
+                        "stderr_tail": "",
+                        "trusted": True,
+                    })
+            except Exception as exc:
+                diff_errors.append(f"mypy: exception ({exc})")
                 receipts.append({
                     "criterion_id": "stage0_mypy_diff",
-                    "command": f"mypy {' '.join(py_files[:5])}",
-                    "status": "fail" if in_diff_m else "pass",
-                    "exit_code": 1 if in_diff_m else 0,
-                    "stdout_tail": "\n".join(in_diff_m[:10]) or f"0 diff-hunk errors ({pre_m} pre-existing outside diff)",
-                    "stderr_tail": "",
-                    "trusted": True,
+                    "command": f"mypy -- {' '.join(py_files[:5])}",
+                    "status": "error",
+                    "exit_code": 1,
+                    "stdout_tail": "",
+                    "stderr_tail": str(exc)[:400],
+                    "trusted": False,
                 })
-            except Exception as exc:
-                preexisting_notes.append(f"mypy skipped: {exc}")
 
         pyright_bin = _find_tool("pyright")
         pyright_configured = os.path.isfile(os.path.join(root, "pyrightconfig.json")) or "[tool.pyright" in _read(root, "pyproject.toml")
-        if pyright_bin and pyright_configured:
+        if not pyright_bin:
+            reason = "pyright binary not found"
+            preexisting_notes.append(f"pyright skipped: {reason}")
+            skipped_checks.append({"tool": "pyright", "status": "skipped", "reason": reason})
+        elif not pyright_configured:
+            reason = "pyright not configured (no pyrightconfig.json or [tool.pyright])"
+            preexisting_notes.append(f"pyright skipped: {reason}")
+            skipped_checks.append({"tool": "pyright", "status": "skipped", "reason": reason})
+        else:
             ran.append("pyright")
             try:
-                proc = subprocess.run(
-                    [pyright_bin, "--outputjson", *py_files[:30]],
-                    cwd=root,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    check=False,
-                )
                 in_diff_p: list[str] = []
                 pre_p = 0
-                try:
-                    pdata = json.loads(proc.stdout or "{}")
-                except ValueError:
-                    pdata = {}
-                diags = pdata.get("generalDiagnostics") if isinstance(pdata, dict) else []
-                for diag in (diags or []):
-                    if not isinstance(diag, dict):
-                        continue
-                    if str(diag.get("severity") or "").lower() != "error":
-                        continue
-                    fpath = str(diag.get("file") or "")
-                    if not fpath:
-                        continue
-                    rel_f = os.path.relpath(fpath, root).replace("\\", "/") if os.path.isabs(fpath) else fpath.replace("\\", "/")
-                    rng = diag.get("range")
-                    start_obj = rng.get("start") if isinstance(rng, dict) else {}
-                    ln_s = int((start_obj.get("line", 0) if isinstance(start_obj, dict) else 0)) + 1
-                    msg = str(diag.get("message") or "").splitlines()[0][:120]
-                    if _in_hunk(rel_f, ln_s):
-                        in_diff_p.append(f"pyright:{rel_f}:{ln_s}: {msg}")
-                    else:
-                        pre_p += 1
-                diff_errors.extend(in_diff_p)
-                if pre_p:
-                    preexisting_notes.append(f"pyright: {pre_p} pre-existing type note(s) outside diff hunks")
+                pyright_err_rc: int | None = None
+                pyright_err_tail = ""
+                for idx in range(0, len(py_files), 30):
+                    batch = py_files[idx : idx + 30]
+                    proc = _run_confined_static([pyright_bin, "--outputjson", "--", *batch], tool_timeout=timeout)
+                    raw_out = (proc.stdout or "").strip()
+                    try:
+                        pdata = json.loads(raw_out) if raw_out else None
+                    except ValueError:
+                        pdata = None
+                    if not isinstance(pdata, dict) or not isinstance(pdata.get("generalDiagnostics"), list):
+                        pyright_err_rc = proc.returncode or 1
+                        pyright_err_tail = ((proc.stderr or "") + "\n" + raw_out).strip()[:800] or "invalid or missing pyright JSON"
+                        break
+                    diags = pdata["generalDiagnostics"]
+                    parsed_err_diag = False
+                    for diag in diags:
+                        if not isinstance(diag, dict):
+                            continue
+                        if str(diag.get("severity") or "").lower() != "error":
+                            continue
+                        fpath = str(diag.get("file") or "")
+                        if not fpath:
+                            continue
+                        parsed_err_diag = True
+                        rel_f = os.path.relpath(fpath, root).replace("\\", "/") if os.path.isabs(fpath) else fpath.replace("\\", "/")
+                        rng = diag.get("range")
+                        start_obj = rng.get("start") if isinstance(rng, dict) else {}
+                        ln_s = int((start_obj.get("line", 0) if isinstance(start_obj, dict) else 0)) + 1
+                        msg = str(diag.get("message") or "").splitlines()[0][:120]
+                        if _in_hunk(rel_f, ln_s):
+                            in_diff_p.append(f"pyright:{rel_f}:{ln_s}: {msg}")
+                        else:
+                            pre_p += 1
+                    if proc.returncode != 0 and not parsed_err_diag:
+                        pyright_err_rc = proc.returncode or 1
+                        pyright_err_tail = ((proc.stderr or "") + "\n" + raw_out).strip()[:800] or f"pyright exited {proc.returncode} without diagnostics"
+                        break
+                if pyright_err_rc is not None:
+                    diff_errors.append(f"pyright: tool error (exit {pyright_err_rc}): {pyright_err_tail[:120]}")
+                    receipts.append({
+                        "criterion_id": "stage0_pyright_diff",
+                        "command": f"pyright --outputjson -- {' '.join(py_files[:5])}",
+                        "status": "error",
+                        "exit_code": pyright_err_rc,
+                        "stdout_tail": "",
+                        "stderr_tail": pyright_err_tail,
+                        "trusted": False,
+                    })
+                else:
+                    diff_errors.extend(in_diff_p)
+                    if pre_p:
+                        preexisting_notes.append(f"pyright: {pre_p} pre-existing type note(s) outside diff hunks")
+                    receipts.append({
+                        "criterion_id": "stage0_pyright_diff",
+                        "command": f"pyright --outputjson -- {' '.join(py_files[:5])}",
+                        "status": "fail" if in_diff_p else "pass",
+                        "exit_code": 1 if in_diff_p else 0,
+                        "stdout_tail": "\n".join(in_diff_p[:10]) or f"0 diff-hunk errors ({pre_p} pre-existing outside diff)",
+                        "stderr_tail": "",
+                        "trusted": True,
+                    })
+            except Exception as exc:
+                diff_errors.append(f"pyright: exception ({exc})")
                 receipts.append({
                     "criterion_id": "stage0_pyright_diff",
-                    "command": f"pyright --outputjson {' '.join(py_files[:5])}",
-                    "status": "fail" if in_diff_p else "pass",
-                    "exit_code": 1 if in_diff_p else 0,
-                    "stdout_tail": "\n".join(in_diff_p[:10]) or f"0 diff-hunk errors ({pre_p} pre-existing outside diff)",
-                    "stderr_tail": "",
-                    "trusted": True,
+                    "command": f"pyright --outputjson -- {' '.join(py_files[:5])}",
+                    "status": "error",
+                    "exit_code": 1,
+                    "stdout_tail": "",
+                    "stderr_tail": str(exc)[:400],
+                    "trusted": False,
                 })
-            except Exception as exc:
-                preexisting_notes.append(f"pyright skipped: {exc}")
 
-    if ts_files and os.path.isfile(os.path.join(root, "tsconfig.json")):
-        local_tsc = os.path.join(root, "node_modules", ".bin", "tsc")
-        tsc_bin = local_tsc if (os.path.isfile(local_tsc) and os.access(local_tsc, os.X_OK)) else _find_tool("tsc")
-        if tsc_bin:
-            ran.append("tsc")
-            try:
-                proc = subprocess.run(
-                    [tsc_bin, "--noEmit", "--pretty", "false"],
-                    cwd=root,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    check=False,
-                )
-                in_diff_t: list[str] = []
-                pre_t = 0
-                for line in (proc.stdout or "").splitlines():
-                    m = re.match(r"^([^\(\s]+)\((\d+),\d+\):\s*error\s+(TS\d+:\s*.+)$", line.strip())
-                    if not m:
-                        continue
-                    rel_f = m.group(1).replace("\\", "/").lstrip("./")
-                    ln_s = int(m.group(2))
-                    msg = m.group(3)[:120]
-                    if rel_f in ts_files and _in_hunk(rel_f, ln_s):
-                        in_diff_t.append(f"tsc:{rel_f}:{ln_s}: {msg}")
+    if ts_files:
+        if not os.path.isfile(os.path.join(root, "tsconfig.json")):
+            reason = "tsconfig.json not found"
+            preexisting_notes.append(f"tsc skipped: {reason}")
+            skipped_checks.append({"tool": "tsc", "status": "skipped", "reason": reason})
+        else:
+            root_res = Path(root).resolve()
+            local_tsc = os.path.join(root, "node_modules", ".bin", "tsc")
+            local_tsc_confined = False
+            if os.path.isfile(local_tsc) and os.access(local_tsc, os.X_OK):
+                try:
+                    local_tsc_confined = Path(local_tsc).resolve().is_relative_to(root_res)
+                except OSError:
+                    local_tsc_confined = False
+            tsc_bin = local_tsc if local_tsc_confined else shutil.which("tsc")
+            if not tsc_bin:
+                reason = "tsc binary not found"
+                preexisting_notes.append(f"tsc skipped: {reason}")
+                skipped_checks.append({"tool": "tsc", "status": "skipped", "reason": reason})
+            else:
+                ran.append("tsc")
+                try:
+                    proc = _run_confined_static([tsc_bin, "--noEmit", "--pretty", "false"], tool_timeout=timeout)
+                    in_diff_t: list[str] = []
+                    pre_t = 0
+                    parsed_any_t = False
+                    for line in (proc.stdout or "").splitlines():
+                        m = re.match(r"^([^\(\s]+)\((\d+),\d+\):\s*error\s+(TS\d+:\s*.+)$", line.strip())
+                        if not m:
+                            continue
+                        parsed_any_t = True
+                        rel_f = m.group(1).replace("\\", "/").lstrip("./")
+                        ln_s = int(m.group(2))
+                        msg = m.group(3)[:120]
+                        if rel_f in ts_files and _in_hunk(rel_f, ln_s):
+                            in_diff_t.append(f"tsc:{rel_f}:{ln_s}: {msg}")
+                        else:
+                            pre_t += 1
+                    if proc.returncode != 0 and not parsed_any_t:
+                        tsc_err_rc = proc.returncode or 1
+                        tsc_err_tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[:800] or f"tsc exited {proc.returncode}"
+                        diff_errors.append(f"tsc: tool error (exit {tsc_err_rc}): {tsc_err_tail[:120]}")
+                        receipts.append({
+                            "criterion_id": "stage0_tsc_diff",
+                            "command": "tsc --noEmit",
+                            "status": "error",
+                            "exit_code": tsc_err_rc,
+                            "stdout_tail": "",
+                            "stderr_tail": tsc_err_tail,
+                            "trusted": False,
+                        })
                     else:
-                        pre_t += 1
-                diff_errors.extend(in_diff_t)
-                if pre_t:
-                    preexisting_notes.append(f"tsc: {pre_t} pre-existing type note(s) outside diff hunks")
-                receipts.append({
-                    "criterion_id": "stage0_tsc_diff",
-                    "command": "tsc --noEmit",
-                    "status": "fail" if in_diff_t else "pass",
-                    "exit_code": 1 if in_diff_t else 0,
-                    "stdout_tail": "\n".join(in_diff_t[:10]) or f"0 diff-hunk errors ({pre_t} pre-existing outside diff)",
-                    "stderr_tail": "",
-                    "trusted": True,
-                })
-            except Exception as exc:
-                preexisting_notes.append(f"tsc skipped: {exc}")
+                        diff_errors.extend(in_diff_t)
+                        if pre_t:
+                            preexisting_notes.append(f"tsc: {pre_t} pre-existing type note(s) outside diff hunks")
+                        receipts.append({
+                            "criterion_id": "stage0_tsc_diff",
+                            "command": "tsc --noEmit",
+                            "status": "fail" if in_diff_t else "pass",
+                            "exit_code": 1 if in_diff_t else 0,
+                            "stdout_tail": "\n".join(in_diff_t[:10]) or f"0 diff-hunk errors ({pre_t} pre-existing outside diff)",
+                            "stderr_tail": "",
+                            "trusted": True,
+                        })
+                except Exception as exc:
+                    diff_errors.append(f"tsc: exception ({exc})")
+                    receipts.append({
+                        "criterion_id": "stage0_tsc_diff",
+                        "command": "tsc --noEmit",
+                        "status": "error",
+                        "exit_code": 1,
+                        "stdout_tail": "",
+                        "stderr_tail": str(exc)[:400],
+                        "trusted": False,
+                    })
 
     if has_cargo and rs_changed:
         cargo_bin = _find_tool("cargo")
@@ -780,6 +952,7 @@ def run_diff_scoped_static_checks(
         "ran": ran,
         "diff_errors": diff_errors,
         "preexisting_notes": preexisting_notes,
+        "skipped_checks": skipped_checks,
         "receipts": receipts,
     }
 
