@@ -125,6 +125,12 @@ def build_parser() -> argparse.ArgumentParser:
     ins.add_argument("--model", help="Pin model for all council profiles (hermes target)")
     ins.add_argument("--json", action="store_true")
 
+    unins = sub.add_parser("uninstall", help="Uninstall council from a host (agy)")
+    unins.add_argument("--target", choices=["agy"], default="agy", help="Uninstall target host")
+    unins.add_argument("--gemini-home", help="Gemini/agy home (default $GEMINI_HOME or ~/.gemini)")
+    unins.add_argument("--dry-run", action="store_true", help="Show the uninstall plan without modifying files")
+    unins.add_argument("--json", action="store_true")
+
     au = sub.add_parser("audit", help="Inspect the durable run cache (past verdicts)")
     au.add_argument("action", choices=["list", "show"], help="list recent runs | show <key>")
     au.add_argument("key", nargs="?", help="run key (or prefix) for show")
@@ -222,6 +228,11 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.json:
             print(json.dumps(results, ensure_ascii=False, indent=2))
+            if "agy" in results:
+                agy_res = results["agy"]
+                if agy_res.get("mcp_smoke_ok") is False or agy_res.get("validated") is False:
+                    return 1
+            return 0
         else:
             verb = "Would install" if args.dry_run else "Installed"
             if "hermes" in results:
@@ -238,11 +249,35 @@ def main(argv: list[str] | None = None) -> int:
             if "agy" in results:
                 d = results["agy"]
                 print(f"{verb} agy plugin ({d['mode']}) at {d['plugin_dest']} -> {d['plugin_source']}")
-                print(f"  mcp_config: {d['mcp_config']}")
+                print(f"  mcp_config: {d['mcp_config']} (python: {d.get('mcp_python')})")
+                if d.get("mcp_smoke_ok") is not None:
+                    print(f"  mcp_smoke:  {'PASS' if d['mcp_smoke_ok'] else 'FAIL'} {d.get('mcp_smoke_output', '')[:120]}")
                 if d["validated"] is not None:
                     print(f"  plugin validate: {'PASS' if d['validated'] else 'FAIL'}")
+                for w in d.get("warnings") or []:
+                    print(f"  warning: {w}")
             if args.dry_run:
                 print("  (dry run - re-run without --dry-run to apply)")
+                return 0
+        if "agy" in results:
+            agy_res = results["agy"]
+            if agy_res.get("mcp_smoke_ok") is False or agy_res.get("validated") is False:
+                return 1
+        return 0
+    if args.command == "uninstall":
+        import os as _os
+
+        from . import profiles as _profiles
+
+        apply = not args.dry_run
+        ghome = args.gemini_home or _os.environ.get("GEMINI_HOME") or str(Path.home() / ".gemini")
+        res = _profiles.uninstall_from_agy(Path(ghome), apply=apply)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            verb = "Would uninstall" if args.dry_run else "Uninstalled"
+            print(f"{verb} agy plugin at {res['plugin_dest']} (removed={res['plugin_removed']})")
+            print(f"  mcp_config: {res['mcp_config']} (council_removed={res['mcp_removed']}, preserved={res['preserved_mcp_servers']})")
         return 0
     if args.command == "stats":
         from . import audit as _audit

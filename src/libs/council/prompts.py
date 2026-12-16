@@ -94,7 +94,7 @@ _ARBITER_CONTRACT = (
     "- finding_dispositions: optional array reconciling EVERY critic finding with {id, persona, disposition: CONFIRMED_BLOCKER|CONFIRMED_WARNING|FALSE_POSITIVE_WITH_EVIDENCE|OUT_OF_SCOPE_LOGGED, evidence}.\n"
     "- dropped_bugs: optional array of findings dismissed or missed ({file, lines, source_critic, summary} or {id, reason}).\n"
     "- fix_plan: optional array/string specifying concrete fixes required when verdict is deny or conditional.\n"
-    "- autonomous_decisions: optional array of {finding_id, status (FIXED|ACCEPTED_TRADEOFF|NOT_APPLICABLE|DEFERRED_NON_BLOCKING), "
+    "- autonomous_decisions: optional array of {finding_id, status (FIXED|FIX_REQUIRED|OPEN|ACCEPTED_TRADEOFF|NOT_APPLICABLE|DEFERRED_NON_BLOCKING), "
     "problem_statement, options_available, option_chosen, detailed_rationale, why_others_rejected} for full autonomous ADR recording.\n"
     "Output contract: arbiter JSON."
 )

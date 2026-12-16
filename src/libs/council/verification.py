@@ -107,6 +107,10 @@ _SUBCOMMAND_ALLOW = {
 
 # Shell operators we split a pipeline on so we can validate each segment.
 _SHELL_SPLIT = ("&&", "||", "|", ";")
+# Operators that mask prior exit codes (refused fail-closed in validate_command).
+_FORBIDDEN_CHAIN_OPS = ("||", ";")
+# Trailing segments that always return 0 and mask upstream failures.
+_TRAILING_ALWAYS_TRUE_VERBS = frozenset({"true", "echo", ":"})
 
 # Always-forbidden tokens anywhere in a command (defense in depth against a verb
 # on the allowlist being used to mutate / exfiltrate). A command containing any of
@@ -538,9 +542,14 @@ def _segment_ok(segment: str) -> tuple[bool, str]:
     return _check_segment_path_confinement(verb, tokens)
 
 
-def _split_shell_segments(command: str) -> list[str] | None:
-    """Split shell command on &&, ||, |, ; only outside single/double quotes."""
+def _split_shell_segments_with_ops(command: str) -> tuple[list[str], list[str]] | None:
+    """Split shell command on &&, ||, |, ; only outside single/double quotes.
+
+    Returns `(segments, operators)` where `len(operators) == len(segments) - 1`,
+    or `None` on unclosed quote / trailing escape.
+    """
     segments: list[str] = []
+    operators: list[str] = []
     buf: list[str] = []
     in_single = False
     in_double = False
@@ -588,11 +597,13 @@ def _split_shell_segments(command: str) -> list[str] | None:
             continue
         if command.startswith("&&", i) or command.startswith("||", i):
             segments.append("".join(buf))
+            operators.append(command[i : i + 2])
             buf.clear()
             i += 2
             continue
         if ch in ("|", ";"):
             segments.append("".join(buf))
+            operators.append(ch)
             buf.clear()
             i += 1
             continue
@@ -601,7 +612,38 @@ def _split_shell_segments(command: str) -> list[str] | None:
     if escaped or in_single or in_double:
         return None
     segments.append("".join(buf))
-    return segments
+    return segments, operators
+
+
+def _split_shell_segments(command: str) -> list[str] | None:
+    """Split shell command on &&, ||, |, ; only outside single/double quotes."""
+    res = _split_shell_segments_with_ops(command)
+    return res[0] if res is not None else None
+
+
+def _has_unquoted_shell_meta(command: str) -> bool:
+    """Return True when command contains unquoted glob/subshell/expansion characters."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for ch in command:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            continue
+        if not in_single and not in_double and ch in ("*", "?", "~", "$", "(", ")", "{", "}", "[", "]", "&", "|", ";"):
+            return True
+        if in_double and ch in ("$", "`"):
+            return True
+    return False
 
 
 def validate_command(command: str) -> tuple[bool, str]:
@@ -618,16 +660,28 @@ def validate_command(command: str) -> tuple[bool, str]:
     for bad in _FORBIDDEN_SUBSTRINGS:
         if bad in low:
             return False, f"forbidden token: {bad.strip()!r}"
-    # split into pipeline segments (quote-aware) and validate each leading verb
-    segments = _split_shell_segments(command)
-    if segments is None:
+    # split into pipeline segments (quote-aware) and validate operators + every leading verb
+    split_res = _split_shell_segments_with_ops(command)
+    if split_res is None:
         return False, "unclosed quote or trailing escape in command"
+    segments, operators = split_res
+    for op in operators:
+        if op in _FORBIDDEN_CHAIN_OPS:
+            return False, f"exit-code-masking shell operator {op!r} not allowed"
+    if not any(seg.strip() for seg in segments):
+        return False, "empty pipeline segment not allowed"
     for seg in segments:
-        if not seg.strip():
-            continue
-        ok, reason = _segment_ok(seg)
+        seg_s = seg.strip()
+        if not seg_s:
+            return False, "empty pipeline segment not allowed"
+        ok, reason = _segment_ok(seg_s)
         if not ok:
             return False, reason
+    last_tokens = shlex.split(segments[-1], comments=False, posix=True)
+    if last_tokens:
+        last_verb = os.path.basename(last_tokens[0]).lower()
+        if last_verb in _TRAILING_ALWAYS_TRUE_VERBS:
+            return False, f"trailing always-true segment {last_verb!r} masks exit status"
     return True, ""
 
 
@@ -1087,6 +1141,40 @@ def _venv_binary_confined(cand: Path, venv_base: Path) -> bool:
     )
 
 
+_RELOCATABLE_PY_MODULES = {
+    "pytest": "pytest",
+    "ruff": "ruff",
+    "mypy": "mypy",
+    "pyright": "pyright",
+    "flake8": "flake8",
+    "pylint": "pylint",
+    "isort": "isort",
+    "black": "black",
+}
+
+
+def _venv_script_shebang_relocated(cand: Path, venv_base: Path) -> bool:
+    """Return True if `cand` is a `#!` script pointing to a python interpreter outside `venv_base`."""
+    try:
+        with open(cand, "rb") as fh:
+            first_line = fh.readline(512)
+    except OSError:
+        return False
+    if not first_line.startswith(b"#!"):
+        return False
+    shebang = first_line[2:].decode("utf-8", errors="replace").strip()
+    if not shebang:
+        return False
+    interp = shebang.split()[0]
+    interp_path = Path(interp)
+    if "python" not in interp_path.name.lower():
+        return False
+    try:
+        return not Path(os.path.abspath(str(interp_path))).is_relative_to(Path(os.path.abspath(str(venv_base))))
+    except (OSError, ValueError):
+        return False
+
+
 def _resolve_single_venv_segment(
     segment: str,
     sub_wd_path: Path,
@@ -1105,6 +1193,18 @@ def _resolve_single_venv_segment(
             continue
         cand = venv_base / "bin" / bin_name
         if _venv_binary_confined(cand, venv_base):
+            if bin_name in _RELOCATABLE_PY_MODULES and _venv_script_shebang_relocated(cand, venv_base):
+                # Guard against relocated venv console scripts with stale shebangs
+                # pointing to another workspace's `.venv/bin/python`.
+                venv_py = venv_base / "bin" / "python"
+                if _venv_binary_confined(venv_py, venv_base):
+                    rewritten = re.sub(
+                        r"^" + re.escape(bin_name) + r"(?=\s|$)",
+                        f"./{venv_dir}/bin/python -m {_RELOCATABLE_PY_MODULES[bin_name]}",
+                        stripped,
+                        count=1,
+                    )
+                    return lead_ws + rewritten, True, sub_wd_path
             rewritten = re.sub(
                 r"^" + re.escape(bin_name) + r"(?=\s|$)",
                 f"./{venv_dir}/bin/{bin_name}",
@@ -1121,6 +1221,17 @@ def _resolve_single_venv_segment(
             if _venv_binary_confined(cand, venv_base):
                 rel_exec = os.path.relpath(cand, sub_wd_path).replace("\\", "/")
                 if re.fullmatch(r"(?:\.\./){1,2}(?:\.venv|venv)/bin/[A-Za-z0-9._-]+", rel_exec):
+                    if bin_name in _RELOCATABLE_PY_MODULES and _venv_script_shebang_relocated(cand, venv_base):
+                        venv_py = venv_base / "bin" / "python"
+                        if _venv_binary_confined(venv_py, venv_base):
+                            rel_py = os.path.relpath(venv_py, sub_wd_path).replace("\\", "/")
+                            rewritten = re.sub(
+                                r"^" + re.escape(bin_name) + r"(?=\s|$)",
+                                f"{rel_py} -m {_RELOCATABLE_PY_MODULES[bin_name]}",
+                                stripped,
+                                count=1,
+                            )
+                            return lead_ws + rewritten, True, root_path
                     rewritten = re.sub(
                         r"^" + re.escape(bin_name) + r"(?=\s|$)",
                         rel_exec,
@@ -1193,6 +1304,27 @@ def resolve_confined_venv_command(
     return ("".join(out_parts) if any_bound else cmd), any_bound, resolved_root
 
 
+def _kill_process_group(pid: int) -> None:
+    """Terminate an entire process group cleanly (SIGTERM then SIGKILL)."""
+    import signal
+
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        return
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pid, 0)
+        except (ProcessLookupError, PermissionError, OSError):
+            return
+        time.sleep(0.05)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError) as exc:
+        logger.debug("process-group SIGKILL skipped for pid %s: %s", pid, exc)
+
+
 def _run_one(
     criterion_id: str,
     command: str,
@@ -1220,28 +1352,72 @@ def _run_one(
             ephemeral_root=ephemeral_root,
         )
         vr_path = Path(venv_root) if venv_root is not None and str(venv_root).strip() else None
-        preexec_fn, ll_abi = _build_landlock_preexec(Path(workdir), ephemeral_root, venv_root=vr_path)
-        sandbox_label = f"landlock_v{ll_abi}" if preexec_fn is not None else "env_only"
-        proc = subprocess.run(  # nosec B602 — shell=True is needed for pipelines;
-            command,            # every segment is allowlist-validated above and the
-            shell=True,         # forbidden-substring scan blocks redirection/subshells.
+        ll_preexec, ll_abi = _build_landlock_preexec(Path(workdir), ephemeral_root, venv_root=vr_path)
+        sandbox_label = f"landlock_v{ll_abi}" if ll_preexec is not None else "env_only"
+
+        def _preexec_psgroup_and_sandbox() -> None:
+            # Put command and all children/pipelines in a dedicated process group BEFORE applying Landlock so timeouts kill the whole process tree cleanly.
+            os.setsid()
+            if ll_preexec is not None:
+                ll_preexec()
+
+        split_res = _split_shell_segments_with_ops(command)
+        has_ops = bool(split_res and split_res[1])
+        use_direct_argv = not has_ops and not _has_unquoted_shell_meta(command)
+        popen_cmd: list[str] | str
+        use_shell = False
+        if use_direct_argv:
+            try:
+                popen_cmd = shlex.split(command, comments=False, posix=True)
+            except ValueError:
+                popen_cmd = command
+                use_shell = True
+        else:
+            bash_bin = shutil.which("bash") or ("/bin/bash" if os.path.exists("/bin/bash") else None)
+            if bash_bin:
+                # Execute pipelines with `-o pipefail` so failing upstream commands (e.g. `pytest | cat`) never mask exit code 0.
+                popen_cmd = [bash_bin, "-o", "pipefail", "-c", command]
+            else:
+                popen_cmd = command
+                use_shell = True
+
+        proc = subprocess.Popen(  # nosec B602 — every segment is allowlist-validated above and single-segment commands avoid shell=True.
+            popen_cmd,
+            shell=use_shell,
             cwd=workdir,
             env=env,
-            preexec_fn=preexec_fn,
-            capture_output=True,
+            preexec_fn=_preexec_psgroup_and_sandbox,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
-            check=False,
         )
+        try:
+            out_s, err_s = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc.pid)
+            try:
+                rem_out, rem_err = proc.communicate(timeout=2.0)
+            except Exception:
+                rem_out, rem_err = "", ""
+            raw_out = rem_out or ""
+            raw_err = rem_err or ""
+            msg = f"timed out after {timeout}s"
+            combined_err = (raw_err.rstrip() + "\n" + msg).strip() if raw_err.strip() else msg
+            return Receipt(
+                criterion_id, command, "timeout", None,
+                _tail(raw_out, output_cap), _tail(combined_err, output_cap),
+                time.monotonic() - started, ran_at, sandbox=sandbox_label,
+            )
         dur = time.monotonic() - started
-        status = "pass" if proc.returncode == 0 else "fail"
+        rc = proc.returncode
+        status = "pass" if rc == 0 else ("error" if rc == 127 else "fail")
         return Receipt(
-            criterion_id, command, status, proc.returncode,
-            _tail(proc.stdout, output_cap), _tail(proc.stderr, output_cap), dur, ran_at,
+            criterion_id, command, status, rc,
+            _tail(out_s, output_cap), _tail(err_s, output_cap), dur, ran_at,
             sandbox=sandbox_label,
         )
-    except subprocess.TimeoutExpired:
-        return Receipt(criterion_id, command, "timeout", None, "", f"timed out after {timeout}s",
+    except FileNotFoundError as exc:
+        return Receipt(criterion_id, command, "error", None, "", str(exc)[:300],
                        time.monotonic() - started, ran_at, sandbox=sandbox_label)
     except Exception as exc:  # noqa: BLE001 — a broken check must never crash the gate
         return Receipt(criterion_id, command, "error", None, "", str(exc)[:300],

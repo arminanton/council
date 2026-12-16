@@ -30,6 +30,8 @@ is explicit and opt-in (``apply=True``); a dry run reports the plan.
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -516,6 +518,42 @@ def install_into_copilot(copilot_home: Path, *, apply: bool = False) -> dict[str
     }
 
 
+def _resolve_mcp_python(src_root: Path) -> str:
+    """Return an unresolved Python executable path preserving venv symlinks (pyvenv.cfg).
+
+    NEVER call `.resolve()` on a venv Python binary — resolving symlinks points directly to
+    the base interpreter (e.g. `/usr/bin/python3` or `~/.local/share/uv/python/...`), which
+    strips `pyvenv.cfg` and hides `mcp` / project packages at startup.
+    """
+    repo_root = src_root.parent
+    for venv_dir in (".venv", "venv"):
+        cand = repo_root / venv_dir / "bin" / "python"
+        if cand.exists() and os.access(cand, os.X_OK):
+            return os.path.abspath(str(cand))
+    return os.path.abspath(sys.executable)
+
+
+def _smoke_check_mcp_python(mcp_python: str, libs_dir: Path, timeout: float = 10.0) -> tuple[bool, str]:
+    """Verify the configured MCP Python interpreter can actually import `mcp` and `council.server`."""
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "").strip()
+    env["PYTHONPATH"] = f"{libs_dir}{os.pathsep}{existing_pp}" if existing_pp else str(libs_dir)
+    try:
+        proc = subprocess.run(
+            [mcp_python, "-c", "import mcp, council.server; print('MCP_SMOKE_OK')"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        ok = proc.returncode == 0 and "MCP_SMOKE_OK" in proc.stdout
+        out = (proc.stdout or proc.stderr or "").strip()
+        return ok, out[:500]
+    except Exception as exc:
+        return False, str(exc)[:500]
+
+
 def install_into_agy(
     gemini_home: Path,
     *,
@@ -535,7 +573,6 @@ def install_into_agy(
     import json as _json
     import shutil as _shutil
     import subprocess as _subprocess
-    import sys as _sys
 
     ghome = Path(gemini_home).expanduser().resolve()
     src_root = (council_src or Path(__file__).resolve().parents[2]).resolve()
@@ -551,6 +588,22 @@ def install_into_agy(
     action = "copy" if copy_plugin else "symlink"
     validated: bool | None = None
     validation_output = ""
+    mcp_smoke_ok: bool | None = None
+    mcp_smoke_output = ""
+    warnings: list[str] = []
+    agy_bin = _shutil.which("agy-bin")
+    if not agy_bin:
+        for cand in (Path.home() / ".local" / "bin" / "agy-bin", Path("/usr/local/bin/agy-bin")):
+            if cand.exists():
+                agy_bin = str(cand)
+                break
+    if not agy_bin:
+        warnings.append(
+            "agy-bin was not found on PATH or standard bin dirs; plugin validation and agy backend will remain unavailable until installed."
+        )
+
+    mcp_python = _resolve_mcp_python(src_root)
+    doctor_summary: dict[str, Any] | None = None
 
     if apply:
         plugins_dir.mkdir(parents=True, exist_ok=True)
@@ -579,32 +632,39 @@ def install_into_agy(
             except (ValueError, OSError):
                 mcp_data = {}
         servers = mcp_data.setdefault("mcpServers", {})
-        if isinstance(servers, dict):
-            agy_cli = os.environ.get("AGY_CLI", "").strip() or _shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
-            servers["council"] = {
-                "command": str(Path(_sys.executable).resolve()),
-                "args": ["-m", "council.server"],
-                "env": {
-                    "PYTHONPATH": str(src_root / "libs"),
-                    "COUNCIL_SRC": str(src_root),
-                    "COUNCIL_WORKSPACE": str(ws_root),
-                    "COUNCIL_PROVIDER": "agy",
-                    "AGY_CLI": agy_cli,
-                    "COUNCIL_BUDGET_PROFILE": (budget_profile or "production").strip().lower() or "production",
-                    "COUNCIL_REASONING_EFFORT": "high",
-                    "COUNCIL_VERIFIER": "1",
-                    "COUNCIL_VERIFIER_RUNNER": "tmux",
-                    "COUNCIL_GATE_MODE": "deep",
-                    "COUNCIL_GATE_PANEL": "ceo_gate",
-                    "COUNCIL_LEGACY_TOOL_NAMES": "0",
-                },
-            }
+        if not isinstance(servers, dict):
+            servers = {}
+            mcp_data["mcpServers"] = servers
+        agy_cli = (
+            os.environ.get("AGY_CLI", "").strip()
+            or agy_bin
+            or _shutil.which("agy")
+            or str(Path.home() / ".local" / "bin" / "agy-bin")
+        )
+        servers["council"] = {
+            "command": mcp_python,
+            "args": ["-m", "council.server"],
+            "env": {
+                "PYTHONPATH": str(src_root / "libs"),
+                "COUNCIL_SRC": str(src_root),
+                "COUNCIL_WORKSPACE": str(ws_root),
+                "COUNCIL_PROVIDER": "agy",
+                "AGY_CLI": agy_cli,
+                "COUNCIL_BUDGET_PROFILE": (budget_profile or "production").strip().lower() or "production",
+                "COUNCIL_REASONING_EFFORT": "high",
+                "COUNCIL_VERIFIER": "1",
+                "COUNCIL_VERIFIER_RUNNER": "tmux",
+                "COUNCIL_GATE_MODE": "deep",
+                "COUNCIL_GATE_PANEL": "ceo_gate",
+                "COUNCIL_LEGACY_TOOL_NAMES": "0",
+            },
+        }
         mcp_cfg_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_mcp = mcp_cfg_path.with_suffix(".json.tmp")
         tmp_mcp.write_text(_json.dumps(mcp_data, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp_mcp, mcp_cfg_path)
 
-        agy_bin = _shutil.which("agy-bin")
+        mcp_smoke_ok, mcp_smoke_output = _smoke_check_mcp_python(mcp_python, src_root / "libs")
         if agy_bin:
             try:
                 proc = _subprocess.run(
@@ -620,15 +680,86 @@ def install_into_agy(
                 validated = False
                 validation_output = str(exc)
 
+        try:
+            from . import cli as _cli
+
+            doctor_summary = _cli.doctor()
+        except Exception as exc:
+            doctor_summary = {"error": str(exc)}
+
     return {
         "gemini_home": str(ghome),
         "plugin_source": str(plugin_src),
         "plugin_dest": str(plugin_dest),
         "mcp_config": str(mcp_cfg_path),
+        "mcp_python": mcp_python,
+        "mcp_smoke_ok": mcp_smoke_ok,
+        "mcp_smoke_output": mcp_smoke_output,
         "mode": action,
         "applied": apply,
         "validated": validated,
         "validation_output": validation_output,
+        "warnings": warnings,
+        "doctor": doctor_summary,
+    }
+
+
+def uninstall_from_agy(gemini_home: Path, *, apply: bool = False) -> dict[str, Any]:
+    """Remove the ``the-council`` plugin link/directory and ONLY the ``council`` entry in ``mcp_config.json``.
+
+    All other MCP servers in ``mcp_config.json`` are preserved untouched.
+    """
+    import json as _json
+    import shutil as _shutil
+
+    ghome = Path(gemini_home).expanduser().resolve()
+    plugins_dir = ghome / "config" / "plugins"
+    plugin_dest = plugins_dir / "the-council"
+    mcp_cfg_path = ghome / "config" / "mcp_config.json"
+
+    plugin_present = plugin_dest.is_symlink() or plugin_dest.exists()
+    plugin_removed = False
+    mcp_had_council = False
+    mcp_removed = False
+    other_servers: list[str] = []
+
+    mcp_data: dict[str, Any] = {}
+    if mcp_cfg_path.is_file():
+        try:
+            loaded = _json.loads(mcp_cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                mcp_data = loaded
+        except (ValueError, OSError):
+            mcp_data = {}
+    servers = mcp_data.get("mcpServers")
+    if isinstance(servers, dict):
+        mcp_had_council = "council" in servers
+        other_servers = sorted(k for k in servers if k != "council")
+        if apply and mcp_had_council:
+            del servers["council"]
+            tmp_mcp = mcp_cfg_path.with_suffix(".json.tmp")
+            tmp_mcp.write_text(_json.dumps(mcp_data, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_mcp, mcp_cfg_path)
+            mcp_removed = True
+
+    if apply and plugin_present:
+        if plugin_dest.is_symlink() or plugin_dest.is_file():
+            plugin_dest.unlink()
+            plugin_removed = True
+        elif plugin_dest.is_dir():
+            _shutil.rmtree(plugin_dest)
+            plugin_removed = True
+
+    return {
+        "gemini_home": str(ghome),
+        "plugin_dest": str(plugin_dest),
+        "plugin_present": plugin_present,
+        "plugin_removed": plugin_removed,
+        "mcp_config": str(mcp_cfg_path),
+        "mcp_had_council": mcp_had_council,
+        "mcp_removed": mcp_removed,
+        "preserved_mcp_servers": other_servers,
+        "applied": apply,
     }
 
 

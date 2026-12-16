@@ -685,21 +685,113 @@ _ALL_SKIPPED_RE = re.compile(
 )
 
 
+_STAGE0_CANONICAL_CID_CATEGORY = {
+    "stage0_ui": "browser",
+    "stage0_browser": "browser",
+    "stage0_vet": "vet",
+    "stage0_lint": "lint",
+    "stage0_ruff_diff": "lint",
+    "stage0_clippy": "lint",
+    "stage0_test": "test",
+    "stage0_type": "type",
+    "stage0_mypy_diff": "type",
+    "stage0_pyright_diff": "type",
+    "stage0_tsc_diff": "type",
+    "stage0_build": "build",
+}
+
+
 def _classify_receipt_category(receipt: dict[str, Any]) -> str:
+    """Classify a receipt strictly by executed `command` argv/prefix.
+
+    NEVER substring-match `criterion_id` when `command` is present — only allow
+    explicit canonical Stage 0 ID fallback when `command` is empty.
+    """
+    import shlex as _shlex
+
     cid = str(receipt.get("criterion_id") or "").strip().lower()
-    cmd = str(receipt.get("command") or "").strip().lower()
-    if re.search(r"(?:^|[^a-z0-9])ui(?:$|[^a-z0-9])", cid) or "browser" in cid or cmd.startswith("browser:"):
+    raw_cmd = str(receipt.get("command") or "").strip()
+    cmd = raw_cmd.lower()
+    if not cmd:
+        return _STAGE0_CANONICAL_CID_CATEGORY.get(cid, "other")
+
+    if cmd.startswith("browser:"):
         return "browser"
-    if "vet" in cid or "go vet" in cmd:
-        return "vet"
-    if "lint" in cid or any(t in cmd for t in ("ruff", "eslint", "flake8", "pylint", "clippy", "golangci-lint", "gofmt", "prettier", "stylelint", "npm run lint", "pnpm run lint", "yarn run lint", "make lint")):
-        return "lint"
-    if "test" in cid or any(t in cmd for t in ("pytest", "unittest", "cargo test", "go test", "npm test", "pnpm test", "yarn test", "vitest", "jest", "mocha", "tox", "nox", "make test", "make check", "ctest")):
-        return "test"
-    if "type" in cid or any(t in cmd for t in ("mypy", "pyright", "tsc")):
-        return "type"
-    if "build" in cid or any(t in cmd for t in ("cargo build", "cargo check", "go build", "npm run build", "pnpm run build", "pnpm build", "yarn run build", "yarn build")):
-        return "build"
+    if cmd.startswith(("read_file ", "read ")) or cmd == "web_search" or cmd.startswith("web_search:"):
+        return "other"
+
+    from . import verification as _verif
+
+    split_res = _verif._split_shell_segments_with_ops(raw_cmd)
+    segments = [s.strip() for s in (split_res[0] if split_res is not None else [raw_cmd]) if s.strip()]
+    for seg in segments:
+        try:
+            tokens = _shlex.split(seg, comments=False, posix=True)
+        except ValueError:
+            tokens = seg.split()
+        if not tokens:
+            continue
+        exe = os.path.basename(tokens[0]).lower()
+        rest = [t.lower() for t in tokens[1:]]
+
+        if exe in ("python", "python3") or re.fullmatch(r"python3(?:\.\d+)?", exe):
+            for idx, arg in enumerate(rest[:-1]):
+                if arg == "-m":
+                    mod = rest[idx + 1]
+                    if mod in ("pytest", "unittest", "nose2", "tox", "nox"):
+                        return "test"
+                    if mod in ("ruff", "flake8", "pylint", "black", "isort"):
+                        return "lint"
+                    if mod in ("mypy", "pyright"):
+                        return "type"
+        if exe in ("pytest", "py.test", "unittest", "vitest", "jest", "mocha", "tox", "nox", "ctest", "phpunit", "rspec"):
+            return "test"
+        if exe in ("ruff", "eslint", "flake8", "pylint", "golangci-lint", "gofmt", "prettier", "stylelint", "shellcheck", "yamllint", "hadolint"):
+            return "lint"
+        if exe in ("mypy", "pyright", "tsc"):
+            return "type"
+        if exe == "cargo" and rest:
+            sub = next((a for a in rest if not a.startswith("-")), "")
+            if sub == "test":
+                return "test"
+            if sub == "clippy":
+                return "lint"
+            if sub in ("build", "check"):
+                return "build"
+        if exe == "go" and rest:
+            sub = next((a for a in rest if not a.startswith("-")), "")
+            if sub == "vet":
+                return "vet"
+            if sub == "test":
+                return "test"
+            if sub == "build":
+                return "build"
+        if exe in ("npm", "pnpm", "yarn", "bun") and rest:
+            non_flags = [a for a in rest if not a.startswith("-")]
+            sub = non_flags[1] if (len(non_flags) >= 2 and non_flags[0] == "run") else (non_flags[0] if non_flags else "")
+            if sub == "lint" or sub.startswith("lint:"):
+                return "lint"
+            if sub in ("test", "vitest", "jest") or sub.startswith("test:"):
+                return "test"
+            if sub in ("typecheck", "types"):
+                return "type"
+            if sub == "build" or sub.startswith("build:"):
+                return "build"
+        if exe == "make" and rest:
+            target = next((a for a in rest if not a.startswith("-") and "=" not in a), "")
+            if "lint" in target:
+                return "lint"
+            if "test" in target or "check" in target:
+                return "test"
+            if "type" in target:
+                return "type"
+            if "build" in target:
+                return "build"
+        if exe in ("gradle", "gradlew", "./gradlew", "mvn"):
+            if any(a in ("test", "check", "verify") for a in rest):
+                return "test"
+            if any("build" in a or a == "compile" for a in rest):
+                return "build"
     return "other"
 
 
@@ -1562,9 +1654,42 @@ def run_council(
     try:
         from . import verifier_agent as _va
 
-        if _va.verification_enabled(provider, mode) and not [d for d in deliberations if d.get("error")]:
+        delib_errors = [d for d in deliberations if d.get("error")]
+        if not _va.verification_enabled(provider, mode):
+            verification_payload = {
+                "ran": False,
+                "strategy": "",
+                "brief": [],
+                "findings": [],
+                "error": "",
+                "verification_incomplete": False,
+                "verification_skipped_reason": "verification_disabled",
+            }
+        elif delib_errors:
+            verification_payload = {
+                "ran": False,
+                "strategy": "",
+                "brief": [],
+                "findings": [],
+                "error": "",
+                "verification_incomplete": False,
+                "verification_skipped_reason": "deliberator_errors",
+            }
+            if mode in ("deep", "gate") or tool_name == "gate":
+                evidence_quality = min(evidence_quality, 0.45)
+        else:
             brief = _va.build_brief(question, deliberations)
-            if brief:
+            if not brief:
+                verification_payload = {
+                    "ran": False,
+                    "strategy": "",
+                    "brief": [],
+                    "findings": [],
+                    "error": "",
+                    "verification_incomplete": False,
+                    "verification_skipped_reason": "empty_brief",
+                }
+            else:
                 _phase("verifying")
                 _va_wd = _resolve_stage0_workdir(workdir)
                 vres = _va.run_verification(
@@ -1716,12 +1841,22 @@ def run_council(
                         stage0_data["stage0_blockers"] = existing_blockers
                         stage0_data["stage0_all_passed"] = False
                         stage0_data["receipt_quality"] = evidence_quality
+                else:
+                    verification_payload = {
+                        **vres,
+                        "verification_skipped_reason": str(vres.get("strategy") or "no_receipts"),
+                    }
     except CouncilCancelled:
         raise
     except Exception as exc:
         logger.warning("council verification pass failed unexpectedly: %s", exc, exc_info=True)
         verr = str(exc)[:200]
-        verification_payload = {"ran": False, "error": verr, "verification_incomplete": True}
+        verification_payload = {
+            "ran": False,
+            "error": verr,
+            "verification_incomplete": True,
+            "verification_skipped_reason": "verifier_exception",
+        }
         evidence_quality = min(evidence_quality, 0.45)
         if stage0_data is not None:
             existing_blockers = list(stage0_data.get("stage0_blockers") or [])
@@ -1975,8 +2110,11 @@ def run_council(
             "findings": verification_payload.get("findings", []),
             "error": verification_payload.get("error", ""),
             "verification_incomplete": bool(verification_payload.get("verification_incomplete", False)),
+            "verification_skipped_reason": verification_payload.get("verification_skipped_reason", ""),
         }
         result["meta"]["verification_ran"] = bool(verification_payload.get("ran"))
+        if verification_payload.get("verification_skipped_reason"):
+            result["meta"]["verification_skipped_reason"] = verification_payload["verification_skipped_reason"]
 
     if record_ledger:
         try:

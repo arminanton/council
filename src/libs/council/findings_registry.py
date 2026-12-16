@@ -53,15 +53,30 @@ def compute_finding_key(
     title: str = "",
     explicit_id: str = "",
 ) -> str:
-    norm_file = (file_path or "").strip().replace("\\", "/")
+    norm_file = (file_path or "").strip().replace("\\", "/").lstrip("./")
     norm_cat = re.sub(r"[^a-z0-9_]+", "_", (symbol_or_category or "").strip().lower()).strip("_")
-    norm_title = re.sub(r"\s+", " ", (title or "").strip().lower())[:140]
-    seed = f"{norm_file}|{norm_cat}|{norm_title or explicit_id}"
+    raw_title = (title or "").strip()
+    # Extract concrete code identifiers (snake_case / dotted attrs / backticked symbols)
+    # so different critic phrasings of the same bug in the same file/category deduplicate cleanly.
+    sym_tokens = re.findall(r"`([A-Za-z0-9_.-]+)`|\b([a-z_][a-z0-9]*(?:_[a-z0-9]+)+)\b", raw_title)
+    syms: list[str] = []
+    for bt, sn in sym_tokens:
+        tok = (bt or sn).strip().lower()
+        if tok and tok not in syms:
+            syms.append(tok)
+    if syms:
+        bucket = ",".join(sorted(syms[:3]))
+    else:
+        stop = {"still", "keeps", "drops", "only", "when", "with", "from", "that", "this", "also", "even", "instead", "without", "never"}
+        words = [w for w in re.findall(r"[a-z0-9_]{3,}", raw_title.lower()) if w not in stop]
+        bucket = ",".join(words[:5]) if words else (explicit_id or "").strip().lower()
+    seed = f"{norm_file}|{norm_cat}|{bucket or explicit_id}"
     return hashlib.sha256(seed.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
 _VALID_STATUSES = frozenset({
     "OPEN",
+    "FIX_REQUIRED",
     "FIXED",
     "ACCEPTED_TRADEOFF",
     "NOT_APPLICABLE",
@@ -158,6 +173,7 @@ def record_findings_from_adjudication(
     decision_id: str,
     commit_sha: str = "",
     stage0_passed: bool = False,
+    touched_files: list[str] | None = None,
     findings_json_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Persist critic findings and autonomous Arbiter dispositions into the registry."""
@@ -175,20 +191,25 @@ def record_findings_from_adjudication(
         if isinstance(ad, dict) and ad.get("finding_id"):
             auto_by_id[str(ad["finding_id"])] = ad
 
+    verdict_allow = stage0_passed and str(arbiter_verdict.get("verdict") or "").strip().lower() == "allow"
     recorded: list[dict[str, Any]] = []
+    handled_fids: set[str] = set()
     # Reconcile finding_dispositions
     for fd in arbiter_verdict.get("finding_dispositions") or []:
         if not isinstance(fd, dict):
             continue
         fid = str(fd.get("id") or "").strip()
+        if fid:
+            handled_fids.add(fid)
         disp = str(fd.get("disposition") or "").strip().upper()
         meta = by_id.get(fid, {})
         auto = auto_by_id.get(fid, {})
         auto_status = str(auto.get("status") or "").strip().upper()
         if auto_status in _VALID_STATUSES:
-            status = auto_status
+            # Never persist FIXED when the final verdict is not allow or Stage 0 failed
+            status = "OPEN" if (auto_status == "FIXED" and not verdict_allow) else auto_status
         elif disp == "CONFIRMED_BLOCKER":
-            status = "FIXED" if (stage0_passed and str(arbiter_verdict.get("verdict") or "").lower() == "allow") else "OPEN"
+            status = "FIXED" if verdict_allow else "OPEN"
         elif disp == "CONFIRMED_WARNING":
             status = "DEFERRED_NON_BLOCKING"
         elif disp == "FALSE_POSITIVE_WITH_EVIDENCE":
@@ -224,10 +245,12 @@ def record_findings_from_adjudication(
 
     # Also persist any standalone autonomous_decisions not in finding_dispositions
     for fid, auto in auto_by_id.items():
-        if any(r.get("finding_key") == compute_finding_key(explicit_id=fid) for r in recorded):
+        if fid in handled_fids:
             continue
         meta = by_id.get(fid, {})
         title = str(auto.get("problem_statement") or meta.get("claim") or fid)[:300]
+        raw_auto_st = str(auto.get("status") or "DEFERRED_NON_BLOCKING").strip().upper()
+        auto_st = "OPEN" if (raw_auto_st == "FIXED" and not verdict_allow) else raw_auto_st
         fkey = compute_finding_key(
             file_path=str(meta.get("file") or ""),
             symbol_or_category=str(meta.get("category") or fid),
@@ -241,7 +264,7 @@ def record_findings_from_adjudication(
                 finding_key=fkey,
                 title=title,
                 severity=str(meta.get("severity") or "warning"),
-                status=str(auto.get("status") or "DEFERRED_NON_BLOCKING"),
+                status=auto_st,
                 file_path=str(meta.get("file") or ""),
                 symbol_or_category=str(meta.get("category") or fid),
                 decision_adr_id=decision_id,
@@ -253,8 +276,16 @@ def record_findings_from_adjudication(
             )
         )
 
-    # If final verdict is allow and Stage 0 passed, mark any previously OPEN findings for touched files FIXED
-    if stage0_passed and str(arbiter_verdict.get("verdict") or "").strip().lower() == "allow":
+    # If final verdict is allow and Stage 0 passed, mark previously OPEN findings
+    # FIXED ONLY for explicitly touched non-empty files with a valid commit_sha.
+    norm_touched = sorted({
+        f.strip().replace("\\", "/").lstrip("./")
+        for f in (touched_files or [])
+        if isinstance(f, str) and f.strip()
+    })
+    clean_sha = (commit_sha or "").strip()[:64]
+    if verdict_allow and clean_sha and norm_touched:
+        placeholders = ", ".join("?" for _ in norm_touched)
         with sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None) as conn:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA busy_timeout=15000;")
@@ -262,9 +293,10 @@ def record_findings_from_adjudication(
             try:
                 init_findings_table(conn)
                 conn.execute(
-                    "UPDATE findings_registry SET status='FIXED', decision_adr_id=?, commit_sha=?, updated_at=? "
-                    "WHERE project_root=? AND status='OPEN'",
-                    (decision_id, commit_sha[:64], datetime.now(UTC).isoformat(), project_root),
+                    f"UPDATE findings_registry SET status='FIXED', decision_adr_id=?, commit_sha=?, updated_at=? "
+                    f"WHERE project_root=? AND status IN ('OPEN', 'FIX_REQUIRED') "
+                    f"AND file_path != '' AND file_path IN ({placeholders})",
+                    (decision_id, clean_sha, datetime.now(UTC).isoformat(), project_root, *norm_touched),
                 )
                 conn.execute("COMMIT")
             except Exception:

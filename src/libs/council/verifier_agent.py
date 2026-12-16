@@ -796,16 +796,16 @@ def _run_local_readonly_verification(
                 continue
             seen_files.add(fp)
             ok_read, snippet = _safe_read_within(wd, fp, max_bytes=600)
-            st = "pass" if ok_read else "fail"
+            st = "unverified" if ok_read else "fail"
             findings.append({
                 "label": item[:200],
                 "status": st,
                 "detail": snippet[:300],
-                "command": f"read {fp}",
+                "command": f"read_file {fp}",
             })
             receipts.append({
                 "criterion_id": f"file:{fp}"[:80],
-                "command": f"read {fp}",
+                "command": f"read_file {fp}",
                 "status": st,
                 "exit_code": 0 if ok_read else 1,
                 "stdout_tail": snippet[:300] if ok_read else "",

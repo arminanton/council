@@ -741,22 +741,27 @@ def record_decision(
                 )
             except OSError as ledger_exc:
                 logger.warning("ledger: markdown goal ledger append failed (%s); SQLite decision %s remains committed", ledger_exc, decision_id)
+        findings_registry_error = ""
         try:
             from .findings_registry import record_findings_from_adjudication
 
             s0_ok = stage0_status in ("checked", "passed", "ok", "allow")
+            stage0_obj = result.get("stage0") or {}
+            touched_files = list(stage0_obj.get("diff_files") or []) if isinstance(stage0_obj, dict) else []
             record_findings_from_adjudication(
                 db_path,
                 project_root=proj,
-                arbiter_verdict=arb,
+                arbiter_verdict=arb if isinstance(arb, dict) else {},
                 deliberations=[d for d in (result.get("deliberations") or []) if isinstance(d, dict)],
                 decision_id=decision_id,
                 commit_sha=resolved_git_hash[:12],
                 stage0_passed=s0_ok,
+                touched_files=touched_files,
                 findings_json_path=proj_dir / "findings.json",
             )
         except Exception as reg_exc:
-            logger.debug("findings_registry update skipped: %s", reg_exc)
+            findings_registry_error = str(reg_exc)[:300]
+            logger.warning("findings_registry update failed: %s", reg_exc)
     except Exception:
         if not committed:
             try:
@@ -773,6 +778,7 @@ def record_decision(
         "diff_hash": diff_hash,
         "git_state_hash": resolved_git_hash,
         "session_id": eff_sid,
+        "findings_registry_error": findings_registry_error,
         "adr_path": str(adr_path),
         "dossier_json_path": str(dossier_json_path),
         "dossier_sha256": dossier_sha256,

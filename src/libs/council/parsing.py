@@ -562,6 +562,10 @@ def coerce_arbiter(
         record["forensic_audit"] = p["forensic_audit"]
     if isinstance(p.get("finding_dispositions"), list):
         record["finding_dispositions"] = p["finding_dispositions"]
+    if isinstance(p.get("autonomous_decisions"), list):
+        record["autonomous_decisions"] = [
+            item for item in p["autonomous_decisions"] if isinstance(item, dict)
+        ]
     if isinstance(p.get("dropped_bugs"), list):
         record["dropped_bugs"] = p["dropped_bugs"]
     if isinstance(p.get("false_positives"), list):
