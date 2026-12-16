@@ -178,7 +178,7 @@ def build_brief_attributed(
 
     def _add(text: Any, persona: str, kind: str, *, req_id: str = "", target: str = "", check_type: str = "", falsifies: str = "") -> None:
         s = str(text or "").strip()
-        if not s or len(s) < 8:
+        if not s or (len(s) < 8 and not req_id):
             return
         key = s.lower()[:120]
         if key not in by_item:
@@ -202,8 +202,13 @@ def build_brief_attributed(
 
     # 1. Stage 1 explicit verification_requests[] take highest priority
     for d in deliberations or []:
+        if not isinstance(d, dict):
+            continue
         pid = str(d.get("persona") or d.get("role") or "critic")
-        for vr in (d.get("verification_requests") or []):
+        raw_vrs = d.get("verification_requests")
+        if not isinstance(raw_vrs, (list, tuple)):
+            continue
+        for vr in raw_vrs:
             if isinstance(vr, dict):
                 instr = str(vr.get("instruction") or vr.get("check") or "").strip()
                 if instr:
@@ -211,7 +216,7 @@ def build_brief_attributed(
                         instr,
                         pid,
                         "verification_request",
-                        req_id=str(vr.get("id") or "").strip(),
+                        req_id=str(vr.get("id") or vr.get("request_id") or "").strip(),
                         target=str(vr.get("target") or "").strip(),
                         check_type=str(vr.get("check_type") or "").strip(),
                         falsifies=str(vr.get("falsifies") or "").strip(),
@@ -961,7 +966,7 @@ def run_verification(
 
     if audit_dir is None:
         base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.council/workspace")
-        audit_dir = Path(base) / "audit"
+        audit_dir = Path(base).expanduser().resolve() / "audit"
     from .watchdog import _ensure_private_dir
 
     try:
@@ -1285,7 +1290,7 @@ def run_deep_verifier_tmux(
 
     if audit_dir is None:
         base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.council/workspace")
-        audit_dir = Path(base) / "audit"
+        audit_dir = Path(base).expanduser().resolve() / "audit"
     _ensure_private_dir(audit_dir)
     log_path = audit_dir / f"verifier-{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}.log"
 

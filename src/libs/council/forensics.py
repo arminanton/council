@@ -304,27 +304,45 @@ def _open_private_log(path: Path):
     return os.fdopen(fd, "rb")
 
 
-def _extract_expected_request_ids(deliberations: list[dict[str, Any]]) -> list[str]:
-    """Collect unique Stage 1 critic verification_requests IDs in first-seen order."""
-    seen_instr: set[str] = set()
-    out: list[str] = []
-    seen_ids: set[str] = set()
+def _extract_expected_request_ids(
+    deliberations: list[dict[str, Any]],
+    *,
+    max_items: int = 12,
+) -> list[str]:
+    """Collect canonical Stage 1 critic verification_requests IDs matching build_brief_attributed."""
+    order: list[str] = []
+    by_item: dict[str, list[str]] = {}
     for d in deliberations or []:
         if not isinstance(d, dict):
             continue
-        for vr in d.get("verification_requests") or []:
-            if not isinstance(vr, dict):
-                continue
-            rid = str(vr.get("id") or vr.get("request_id") or "").strip()
-            instr = str(vr.get("instruction") or vr.get("check") or "").strip()
-            if instr and len(instr) >= 8:
-                key = instr.lower()[:120]
-                if key in seen_instr:
+        raw_vrs = d.get("verification_requests")
+        if not isinstance(raw_vrs, (list, tuple)):
+            continue
+        for vr in raw_vrs:
+            if isinstance(vr, dict):
+                instr = str(vr.get("instruction") or vr.get("check") or "").strip()
+                rid = str(vr.get("id") or vr.get("request_id") or "").strip()
+                if not instr or (len(instr) < 8 and not rid):
                     continue
-                seen_instr.add(key)
-            if rid and rid not in seen_ids:
-                seen_ids.add(rid)
-                out.append(rid)
+                key = instr.lower()[:120]
+                if key not in by_item:
+                    by_item[key] = []
+                    order.append(key)
+                if rid and rid not in by_item[key]:
+                    by_item[key].append(rid)
+            elif isinstance(vr, str):
+                s = vr.strip()
+                if len(s) < 8:
+                    continue
+                key = s.lower()[:120]
+                if key not in by_item:
+                    by_item[key] = []
+                    order.append(key)
+
+    out: list[str] = []
+    for idx, key in enumerate(order[:max_items], 1):
+        rids = by_item[key]
+        out.append(rids[0] if rids else f"REQ-{idx}")
     return out
 
 
@@ -340,6 +358,8 @@ def _is_confined_path(
     reject_root: Path | None = None,
     reject_symlinks: bool = False,
 ) -> bool:
+    if not cand.is_absolute():
+        return False
     try:
         if reject_symlinks and cand.is_symlink():
             return False
@@ -360,10 +380,12 @@ def _is_confined_path(
                 if reject_symlinks:
                     cur = cand
                     while True:
+                        if cur.resolve() == ar_res:
+                            break
                         if cur.is_symlink():
                             return False
-                        if cur == ar or cur == ar_res or cur.parent == cur:
-                            break
+                        if cur.parent == cur:
+                            return False
                         cur = cur.parent
                 return True
         except OSError:
@@ -757,8 +779,13 @@ def audit_verifier_manifest(
     provider = str(verifier_result.get("provider") or "")
     searchable_log = ""
     has_valid_header = False
+    eff_reject_root = (
+        None
+        if (root is not None and (eff_audit_root == root or eff_audit_root.is_relative_to(root)))
+        else root
+    )
     if lp is not None:
-        if not _is_confined_path(lp, [eff_audit_root], reject_root=root, reject_symlinks=True):
+        if not _is_confined_path(lp, [eff_audit_root], reject_root=eff_reject_root, reject_symlinks=True):
             issues.append("Verifier log_path outside trusted audit root")
         elif lp.is_file():
             has_valid_header = _file_has_valid_header(lp, provider=provider)
@@ -784,10 +811,18 @@ def audit_verifier_manifest(
     seen_manifest_ids: set[str] = set()
 
     if not manifest:
-        if strategy in {"local_readonly", "search"}:
+        if expected_request_ids:
+            issues.append(
+                f"Verifier manifest omitted expected request_ids: {', '.join(expected_request_ids)}"
+            )
+        elif strategy in {"local_readonly", "search"}:
             valid_fallback_receipts = [
                 r for r in receipts_list
-                if isinstance(r, dict) and str(r.get("status") or "").lower() in {"pass", "fail"}
+                if isinstance(r, dict)
+                and str(r.get("criterion_id") or "").strip()
+                and str(r.get("command") or "").strip()
+                and str(r.get("status") or "").lower() in {"pass", "fail"}
+                and (str(r.get("stdout_tail") or "").strip() or str(r.get("stderr_tail") or "").strip())
             ]
             if verifier_result.get("ran") is not True or not valid_fallback_receipts:
                 issues.append(f"Verifier {strategy} fallback produced no verified receipts (ran={verifier_result.get('ran')!r})")
@@ -802,8 +837,17 @@ def audit_verifier_manifest(
         if rid and rid != "?":
             seen_manifest_ids.add(rid)
         st = str(item.get("status") or "").strip().upper()
-        for ap in item.get("artifact_paths") or []:
-            ap_str = str(ap or "").strip()
+        raw_aps = item.get("artifact_paths")
+        if raw_aps is not None and not isinstance(raw_aps, (list, tuple)):
+            issues.append(f"Verifier {rid}: artifact_paths has invalid type")
+            aps_iter: list[Any] = []
+        else:
+            aps_iter = list(raw_aps or [])
+        for ap in aps_iter:
+            if not isinstance(ap, str):
+                issues.append(f"Verifier {rid}: artifact_path entry has invalid type")
+                continue
+            ap_str = ap.strip()
             if not ap_str:
                 continue
             cand = Path(ap_str)
@@ -817,6 +861,8 @@ def audit_verifier_manifest(
             excerpt = str(item.get("observed_excerpt") or "").strip()
             if not excerpt:
                 issues.append(f"Verifier {rid}: missing observed_excerpt")
+            elif len(excerpt) < 4:
+                issues.append(f"Verifier {rid}: observed_excerpt too short")
             elif not searchable_log:
                 issues.append(f"Verifier {rid}: verifier log missing or contains no tool-output evidence")
             elif _normalize_ws(excerpt[:80]) not in searchable_log:
@@ -837,20 +883,10 @@ def audit_verifier_manifest(
     if manifest and verified == 0 and not issues:
         issues.append("Verifier manifest has zero verified entries")
 
-    if expected_request_ids:
-        if manifest:
-            uncovered = [eid for eid in expected_request_ids if eid not in seen_manifest_ids]
-            if uncovered:
-                issues.append(f"Verifier manifest omitted expected request_ids: {', '.join(uncovered)}")
-        elif strategy in {"local_readonly", "search"}:
-            valid_fallback_receipts = [
-                r for r in receipts_list
-                if isinstance(r, dict) and str(r.get("status") or "").lower() in {"pass", "fail"}
-            ]
-            if verifier_result.get("ran") is not True or not valid_fallback_receipts:
-                issues.append(
-                    f"Verifier {strategy} fallback did not verify expected request_ids: {', '.join(expected_request_ids)}"
-                )
+    if expected_request_ids and manifest:
+        uncovered = [eid for eid in expected_request_ids if eid not in seen_manifest_ids]
+        if uncovered:
+            issues.append(f"Verifier manifest omitted expected request_ids: {', '.join(uncovered)}")
 
     return {"ok": len(issues) == 0, "issues": issues, "verified_entries": verified}
 

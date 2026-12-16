@@ -707,9 +707,23 @@ def _run_subprocess_watchdog(
         )
 
     proc_start_time = _proc_start_time(proc.pid)
-    proc_kill_needed = proc.poll() is None and (
-        proc_start_time is not None or not os.path.isdir("/proc")
-    )
+    proc_kill_needed = proc.poll() is None
+
+    def _terminate_child() -> None:
+        if proc.poll() is not None:
+            return
+        if proc_start_time is not None or not os.path.isdir("/proc"):
+            _kill_process_tree(proc.pid, expected_start_time=proc_start_time)
+        else:
+            try:
+                proc.kill()
+            except OSError as exc:
+                logger.debug("watchdog proc.kill skipped for pid %s: %s", proc.pid, exc)
+        try:
+            proc.wait(timeout=2.0)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.debug("watchdog proc.wait skipped for pid %s: %s", proc.pid, exc)
+
     last_progress = time.monotonic()
     last_log_size = -1
     last_cpu = -1
@@ -736,7 +750,7 @@ def _run_subprocess_watchdog(
                 )
             if (now - started) >= max_wall_s:
                 if proc_kill_needed:
-                    _kill_process_tree(proc.pid, expected_start_time=proc_start_time)
+                    _terminate_child()
                 proc_kill_needed = False
                 fh.close()
                 stdout = _read_tail(log_path)
@@ -759,7 +773,7 @@ def _run_subprocess_watchdog(
                 last_cpu = cpu
             if (now - last_progress) >= stall_s:
                 if proc_kill_needed:
-                    _kill_process_tree(proc.pid, expected_start_time=proc_start_time)
+                    _terminate_child()
                 proc_kill_needed = False
                 fh.close()
                 stdout = _read_tail(log_path)
@@ -778,6 +792,6 @@ def _run_subprocess_watchdog(
             heartbeats += 1
     finally:
         if proc_kill_needed and proc.poll() is None:
-            _kill_process_tree(proc.pid, expected_start_time=proc_start_time)
+            _terminate_child()
         if not fh.closed:
             fh.close()

@@ -762,7 +762,7 @@ def test_verifier_stream_json_watchdog_env_i_and_forensics_multiline(
     assert ok_audit["verified_entries"] == 1
 
     # Result-only zero-tool NDJSON cannot self-attest
-    self_only_log = tmp_path / "verifier_self_only.log"
+    self_only_log = audit_dir / "verifier_self_only.log"
     self_only_log.write_text(
         json.dumps({"event": "init", "conversation_id": "cid-self"})
         + "\n"
@@ -786,6 +786,8 @@ def test_verifier_stream_json_watchdog_env_i_and_forensics_multiline(
     )
     assert self_audit["ok"] is False
     assert self_audit["verified_entries"] == 0
+    assert not any("outside trusted audit root" in iss for iss in self_audit["issues"])
+    assert any("no tool-output evidence" in iss for iss in self_audit["issues"])
 
     # Blank excerpt and missing log fail closed
     blank_audit = forensics.audit_verifier_manifest(
@@ -1127,7 +1129,7 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(
     assert str_st == "fabricated"
 
     # 1. agy DONE tool event with token ONLY in command/parameters -> fail closed
-    agy_cmd_only = tmp_path / "agy_cmd_only.log"
+    agy_cmd_only = audit_dir / "agy_cmd_only.log"
     agy_cmd_only.write_text(
         json.dumps({"event": "init", "conversation_id": "c1"})
         + "\n"
@@ -1149,9 +1151,10 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(
     )
     assert res_cmd["ok"] is False
     assert res_cmd["verified_entries"] == 0
+    assert not any("outside trusted audit root" in iss for iss in res_cmd["issues"])
 
     # 2. agy ACTIVE-only tool event -> fail closed
-    agy_active = tmp_path / "agy_active.log"
+    agy_active = audit_dir / "agy_active.log"
     agy_active.write_text(
         json.dumps({"event": "init", "conversation_id": "c2"})
         + "\n"
@@ -1173,6 +1176,7 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(
     )
     assert res_active["ok"] is False
     assert res_active["verified_entries"] == 0
+    assert not any("outside trusted audit root" in iss for iss in res_active["issues"])
 
     # 3. Zero-tool Codex JSONL, Claude JSONL, Gemini JSON, and bare JSON manifest -> fail closed
     for name, prov, content in (
@@ -1203,7 +1207,7 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(
             json.dumps({"manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "SELF_TOKEN"}]}),
         ),
     ):
-        lp = tmp_path / name
+        lp = audit_dir / name
         lp.write_text(content, encoding="utf-8")
         r = forensics.audit_verifier_manifest(
             {"provider": prov, "log_path": str(lp), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "SELF_TOKEN"}]},
@@ -1211,6 +1215,7 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(
         )
         assert r["ok"] is False, f"{name} should not self-attest"
         assert r["verified_entries"] == 0
+        assert not any("outside trusted audit root" in iss for iss in r["issues"])
 
     # 4. Real Codex command_execution (aggregated_output) & Claude tool_result pass; Codex command-only fails
     codex_ok = audit_dir / "codex_ok.log"
@@ -1284,7 +1289,7 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(
             {"provider": "copilot"},
         ),
     ):
-        vp = tmp_path / name
+        vp = audit_dir / name
         vp.write_text(content, encoding="utf-8")
         vr = forensics.audit_verifier_manifest(
             {**extra, "log_path": str(vp), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "ZERO_VEC"}]},
@@ -1292,9 +1297,10 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(
         )
         assert vr["ok"] is False, f"{name} must fail closed"
         assert vr["verified_entries"] == 0
+        assert not any("outside trusted audit root" in iss for iss in vr["issues"])
 
     # 6. AGY step_update with omitted/empty state & omitted/empty/whitespace provider fail closed
-    agy_no_state = tmp_path / "agy_no_state.log"
+    agy_no_state = audit_dir / "agy_no_state.log"
     agy_no_state.write_text(
         json.dumps({"event": "init", "conversation_id": "c-ns"})
         + "\n"
@@ -1311,6 +1317,7 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(
     )
     assert ns_audit["ok"] is False
     assert ns_audit["verified_entries"] == 0
+    assert not any("outside trusted audit root" in iss for iss in ns_audit["issues"])
 
     for bad_prov in (None, "", "   "):
         p_payload: dict[str, object] = {
@@ -1474,6 +1481,12 @@ def test_verifier_agent_codex_json_failed_receipt_raw_ndjson_clear_and_bounded_l
         + json.dumps({"event": "result", "result": {"conversation_id": "c-s4", "response": {"manifest": [{"id": "X"}]}}}),
         strict_stream_result=True,
     ) == ('{"manifest": [{"id": "X"}]}', "c-s4")
+    assert _client._extract_agy_json_response(
+        json.dumps({"event": "init", "conversation_id": "c-s5"})
+        + "\n"
+        + json.dumps({"event": "result", "result": {"conversation_id": "c-s5", "status": "ERROR", "response": "SHOULD_CLEAR"}}),
+        strict_stream_result=True,
+    ) == ("", "c-s5")
 
     # 4. _read_log_bounded preserves leading init line and discards truncated partial first line
     big_log = tmp_path / "big.log"
@@ -1758,7 +1771,13 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
         {"provider": "agy", "log_path": str(symlink_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT"}]},
         {"provider": "agy", "manifest": [{"request_id": "VR-1", "status": "BOGUS_STATUS"}]},
         {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "UNVERIFIABLE_WITH_REASON", "observed_excerpt": "reason"}]},
+        {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "e"}]},
+        {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT", "artifact_paths": 123}]},
+        {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT", "artifact_paths": "pkg/mod.py"}]},
+        {"provider": "agy", "log_path": str(valid_audit_log), "manifest": ["not-a-dict"]},
+        {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT"}, {"request_id": "VR-2", "status": "UNVERIFIABLE_WITH_REASON", "observed_excerpt": ""}]},
         {"provider": "agy", "manifest": [{"request_id": "VR-1", "status": "UNVERIFIABLE_WITH_REASON", "observed_excerpt": "no log"}]},
+        {"provider": "agy", "strategy": "local_readonly", "ran": True, "receipts": [{"status": "pass"}], "manifest": []},
     ):
         assert forensics.audit_verifier_manifest(bad_vr, repo_root=repo_eff)["ok"] is False
 
@@ -1775,33 +1794,73 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
     assert "artifact_path outside allowed roots" in ext_real["issues"][0]
     assert "artifact_path outside allowed roots" in ext_fake["issues"][0]
 
-    # Partial VR-1 only fails when expected_request_ids=['VR-1', 'VR-2']
+    # Partial VR-1 only & bare local_readonly stub both fail when expected_request_ids=['VR-1', 'VR-2']
     assert forensics.audit_verifier_manifest(
         {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT"}]},
         repo_root=repo_eff,
         expected_request_ids=["VR-1", "VR-2"],
     )["ok"] is False
+    assert forensics.audit_verifier_manifest(
+        {"provider": "agy", "strategy": "local_readonly", "ran": True, "receipts": [{"criterion_id": "c1", "command": "pytest", "status": "pass", "stdout_tail": "ok"}], "manifest": []},
+        repo_root=repo_eff,
+        expected_request_ids=["VR-1", "VR-2"],
+    )["ok"] is False
 
     assert forensics.audit_verifier_manifest(
-        {"provider": "agy", "strategy": "local_readonly", "ran": True, "receipts": [{"criterion_id": "c1", "status": "pass"}], "manifest": []},
+        {"provider": "agy", "strategy": "local_readonly", "ran": True, "receipts": [{"criterion_id": "c1", "command": "git status --short", "status": "pass", "stdout_tail": "clean"}], "manifest": []},
         repo_root=repo_eff,
     )["ok"] is True
 
-    # _read_tail_complete_lines 513B single line & 100B+413B two-line boundary
+    # Symlinked COUNCIL_WORKSPACE ancestor is accepted, internal symlink inside audit/ is rejected
+    real_ws = tmp_path / "real_ws"
+    (real_ws / "audit").mkdir(parents=True, exist_ok=True)
+    sym_ws = tmp_path / "sym_ws"
+    sym_ws.symlink_to(real_ws)
+    sym_ws_log = sym_ws / "audit" / "verifier-anc.log"
+    sym_ws_log.write_text(valid_audit_log.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(sym_ws))
+    assert forensics.audit_verifier_manifest(
+        {"provider": "agy", "log_path": str(sym_ws_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT"}]},
+        repo_root=repo_eff,
+    )["ok"] is True
+    (real_ws / "audit" / "sub_real").mkdir(exist_ok=True)
+    (real_ws / "audit" / "sub_real" / "v.log").write_text(valid_audit_log.read_text(encoding="utf-8"), encoding="utf-8")
+    (real_ws / "audit" / "sub_sym").symlink_to(real_ws / "audit" / "sub_real")
+    assert forensics.audit_verifier_manifest(
+        {"provider": "agy", "log_path": str(sym_ws / "audit" / "sub_sym" / "v.log"), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT"}]},
+        repo_root=repo_eff,
+    )["ok"] is False
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(tmp_path))
+
+    # _extract_expected_request_ids alignment (non-list guard, id-less/string synthesis, prefix non-shadowing, max_items=12 cap)
+    assert forensics._extract_expected_request_ids([{"verification_requests": 123}]) == []
+    assert forensics._extract_expected_request_ids([
+        {"verification_requests": ["Verify foo.py behavior"]},
+        {"verification_requests": [{"instruction": "Run pytest on bar.py"}]},
+    ]) == ["REQ-1", "REQ-2"]
+    assert forensics._extract_expected_request_ids([
+        {"verification_requests": [{"instruction": "Run pytest on bar.py"}]},
+        {"verification_requests": [{"id": "VR-2", "instruction": "Run pytest on bar.py"}]},
+    ]) == ["VR-2"]
+    fifteen_reqs = [{"id": f"VR-{i}", "instruction": f"Check module_{i}.py carefully"} for i in range(1, 16)]
+    assert len(forensics._extract_expected_request_ids([{"verification_requests": fifteen_reqs}])) == 12
+
+    # _read_tail_complete_lines 513B + trailing 1024B line & 100B+413B + trailing 1024B line
+    l1024 = b'{"z":"' + b"z" * (1024 - 9) + b'"}\n'
     l513 = b'{"a":"' + b"x" * (513 - 9) + b'"}\n'
-    assert len(l513) == 513
+    assert len(l513) == 513 and len(l1024) == 1024
     p513 = tmp_path / "l513.bin"
-    p513.write_bytes(l513)
+    p513.write_bytes(l513 + l1024)
     with p513.open("rb") as fh513:
-        assert forensics._read_tail_complete_lines(fh513, 513, 512) == b""
+        assert forensics._read_tail_complete_lines(fh513, len(l513) + len(l1024), 512) == b""
 
     la = b'{"a":"' + b"x" * (100 - 9) + b'"}\n'
     lb = b'{"b":"' + b"y" * (413 - 9) + b'"}\n'
     assert len(la) == 100 and len(lb) == 413
     p513_2 = tmp_path / "l513_two.bin"
-    p513_2.write_bytes(la + lb)
+    p513_2.write_bytes(la + lb + l1024)
     with p513_2.open("rb") as fh2:
-        assert forensics._read_tail_complete_lines(fh2, len(la) + len(lb), 512) == lb
+        assert forensics._read_tail_complete_lines(fh2, len(la) + len(lb) + len(l1024), 512) == lb
 
     # _read_tail_complete_lines exact max_bytes (512-byte) line & two consecutive >max_bytes lines
     exact_log = tmp_path / "exact_512.log"
@@ -1833,8 +1892,9 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
     subprocess.run(["git", "add", "."], cwd=repo_d, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo_d, check=True, capture_output=True)
     monkeypatch.setenv("COUNCIL_LEDGER_DIR", str(tmp_path / "ledger"))
-    fake_vlog = tmp_path / "fake_v.log"
+    fake_vlog = audit_ws_dir / "fake_v.log"
     fake_vlog.write_text("not structured\n", encoding="utf-8")
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(tmp_path / "ws"))
     env_d = deliberation.prepare_blind_envelope(repo_path=str(repo_d), panel="ceo_gate", arbiter_profile="true_ceo")
     critics_d = [
         {"persona": p, "verdict": "allow", "confidence": 0.9, "claim": "ok", "evidence": [], "findings": [], "grounded_citations": []}
@@ -1858,6 +1918,30 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
     )
     assert adj_mcp["verdict"] == "deny"
     assert "verifier forensic audit failed" in (adj_mcp["meta"].get("forensic_error") or "")
+    assert "outside trusted audit root" not in (adj_mcp["meta"].get("forensic_error") or "")
+
+    for idless_vr in (
+        [{"target": "a.py", "instruction": "Check a.py callers"}],
+        ["Check a.py callers directly"],
+    ):
+        critics_idless = [
+            {**c, **({"verification_requests": idless_vr} if idx == 0 else {})}
+            for idx, c in enumerate(critics_d)
+        ]
+        adj_idless = deliberation.adjudicate_verdicts(
+            repo_path=str(repo_d),
+            git_state_hash=env_d["git_state_hash"],
+            stage0_report=env_d["stage0_report"],
+            critic_verdicts=critics_idless,
+            arbiter_verdict={"verdict": "allow", "confidence": 0.9, "finding_dispositions": []},
+            critic_session_audits=audits_d,
+            panel="ceo_gate",
+            arbiter_profile="true_ceo",
+            record_ledger=False,
+            verifier_result=None,
+        )
+        assert adj_idless["verdict"] == "deny"
+        assert "Missing mandatory Stage 2 verifier_result" in (adj_idless["meta"].get("forensic_error") or "")
 
     critics_with_req = [
         {**c, **({"verification_requests": [{"id": "VR-1", "instruction": "Check a.py"}]} if idx == 0 else {})}
@@ -1910,8 +1994,17 @@ def test_watchdog_remain_on_exit_teardown_no_pid_kill_and_symlink_rejection(
     monkeypatch.undo()
 
     # 2. _run_subprocess_watchdog kills subprocess and closes fh when cancel_check raises
+    import signal
+    from contextlib import suppress
+
     sub_kills: list[int] = []
-    monkeypatch.setattr(watchdog, "_kill_process_tree", lambda pid, **_kw: sub_kills.append(pid))
+
+    def _spy_and_kill(pid: int, **_kw) -> None:
+        sub_kills.append(pid)
+        with suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+
+    monkeypatch.setattr(watchdog, "_kill_process_tree", _spy_and_kill)
 
     class _CancelNow(RuntimeError):
         pass
