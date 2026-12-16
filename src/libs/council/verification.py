@@ -677,11 +677,12 @@ def validate_command(command: str) -> tuple[bool, str]:
         ok, reason = _segment_ok(seg_s)
         if not ok:
             return False, reason
-    last_tokens = shlex.split(segments[-1], comments=False, posix=True)
-    if last_tokens:
-        last_verb = os.path.basename(last_tokens[0]).lower()
-        if last_verb in _TRAILING_ALWAYS_TRUE_VERBS:
-            return False, f"trailing always-true segment {last_verb!r} masks exit status"
+    if len(segments) > 1:
+        last_tokens = shlex.split(segments[-1], comments=False, posix=True)
+        if last_tokens:
+            last_verb = os.path.basename(last_tokens[0]).lower()
+            if last_verb in _TRAILING_ALWAYS_TRUE_VERBS:
+                return False, f"trailing always-true segment {last_verb!r} masks exit status"
     return True, ""
 
 
@@ -1132,13 +1133,26 @@ def _venv_binary_confined(cand: Path, venv_base: Path) -> bool:
         resolved_cand = cand.resolve()
     except OSError:
         return False
-    return resolved_cand.is_relative_to(venv_base.resolve()) or (
-        str(resolved_cand.parent) in _ALLOWED_ABS_BIN_DIRS
-        and (
-            resolved_cand.name == cand.name
-            or (cand.name.startswith("python") and resolved_cand.name.startswith("python"))
-        )
-    )
+    if resolved_cand.is_relative_to(venv_base.resolve()):
+        return True
+    if str(resolved_cand.parent) in _ALLOWED_ABS_BIN_DIRS and (
+        resolved_cand.name == cand.name
+        or (cand.name.startswith("python") and resolved_cand.name.startswith("python"))
+    ):
+        return True
+    if cand.name.startswith("python") and resolved_cand.name.startswith("python"):
+        try:
+            if resolved_cand.is_relative_to(Path(sys.base_prefix).resolve()):
+                return True
+        except OSError as exc:
+            logger.debug("base_prefix confinement check skipped for %s: %s", cand, exc)
+        try:
+            home_res = Path.home().resolve()
+            if resolved_cand.is_relative_to(home_res) and _is_safe_ro_toolchain_path(resolved_cand.parent, Path.home()):
+                return True
+        except OSError as exc:
+            logger.debug("home toolchain confinement check skipped for %s: %s", cand, exc)
+    return False
 
 
 _RELOCATABLE_PY_MODULES = {

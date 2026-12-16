@@ -676,6 +676,10 @@ def install_into_agy(
                 )
                 validated = proc.returncode == 0
                 validation_output = (proc.stdout or proc.stderr or "").strip()
+            except (PermissionError, FileNotFoundError) as exc:
+                validated = None
+                validation_output = str(exc)
+                warnings.append(f"agy-bin could not execute ({exc}); plugin validation skipped.")
             except Exception as exc:
                 validated = False
                 validation_output = str(exc)

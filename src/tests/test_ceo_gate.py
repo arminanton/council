@@ -266,7 +266,10 @@ def test_grounded_veto_blocks_allow_while_ungrounded_veto_is_downgraded():
         diff_files=["src/real.py"],
     )
     assert fabricated["veto"] is False
-    assert fabricated["parse_ok"] is False
+    assert fabricated["parse_ok"] is True
+    assert fabricated["has_fabricated_citations"] is True
+    assert fabricated["fabricated_citations"] == ["R99", "nonexistent/file.py:12"]
+    assert fabricated["confidence"] <= 0.40
 
     # Valid citation -> veto honored and forces deny on high risk
     valid = parsing.coerce_deliberator(

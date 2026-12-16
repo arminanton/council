@@ -1,0 +1,797 @@
+"""Comprehensive fault-injection & hardening test suite for Council v2.0.1 (Workstreams A–E)."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+_SRC = Path(__file__).resolve().parents[1]
+_LIBS = _SRC / "libs"
+if str(_LIBS) not in sys.path:
+    sys.path.insert(0, str(_LIBS))
+
+
+def _init_git(repo: Path) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+
+
+def _load_stop_hook():
+    stop_path = _SRC / "integrations" / "agy" / "plugin" / "scripts" / "stop_stage0.py"
+    spec = importlib.util.spec_from_file_location("stop_stage0_hardening", stop_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ---------------------------------------------------------------------------
+# Workstream A: Installer, Command Validation, Receipt Integrity & Registry
+# ---------------------------------------------------------------------------
+
+
+def test_workstream_a_installer_venv_smoke_and_uninstall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from council import cli, profiles
+
+    # 1. _resolve_mcp_python preserves unresolved .venv/bin/python symlink
+    fake_repo = tmp_path / "repo_inst"
+    (fake_repo / "src").mkdir(parents=True)
+    (fake_repo / ".venv" / "bin").mkdir(parents=True)
+    base_py = tmp_path / "base_py"
+    base_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    base_py.chmod(0o755)
+    venv_py = fake_repo / ".venv" / "bin" / "python"
+    venv_py.symlink_to(base_py)
+    resolved = profiles._resolve_mcp_python(fake_repo / "src")
+    assert resolved == os.path.abspath(str(venv_py))
+    assert ".venv/bin/python" in resolved
+
+    # 2. install_into_agy records mcp_smoke_ok and cli returns 1 if smoke fails
+    ghome = tmp_path / "gemini_home"
+    ghome.mkdir()
+    (ghome / "config").mkdir(parents=True)
+    (ghome / "config" / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"other_tool": {"command": "/bin/echo", "args": ["keep"]}}}),
+        encoding="utf-8",
+    )
+    res_inst = profiles.install_into_agy(ghome, apply=True)
+    assert res_inst["applied"] is True
+    assert res_inst["mcp_smoke_ok"] is True
+    assert "council" in json.loads((ghome / "config" / "mcp_config.json").read_text(encoding="utf-8"))["mcpServers"]
+
+    monkeypatch.setattr(profiles, "_smoke_check_mcp_python", lambda *_a, **_kw: (False, "No module named mcp"))
+    rc_fail = cli.main(["install", "--target", "agy", "--gemini-home", str(ghome), "--json"])
+    assert rc_fail == 1
+
+    # 3. uninstall_from_agy removes plugin & ONLY "council" while preserving other MCP servers
+    rc_unins = cli.main(["uninstall", "--target", "agy", "--gemini-home", str(ghome), "--json"])
+    assert rc_unins == 0
+    assert not (ghome / "config" / "plugins" / "the-council").exists()
+    assert not (ghome / "config" / "plugins" / "the-council").is_symlink()
+    after_mcp = json.loads((ghome / "config" / "mcp_config.json").read_text(encoding="utf-8"))["mcpServers"]
+    assert "council" not in after_mcp
+    assert "other_tool" in after_mcp
+
+
+def test_workstream_a_command_validation_pipefail_pgkill_and_relocated_shebang(tmp_path: Path) -> None:
+    from council import verification
+
+    # 1. Exit-code-masking operators and trailing always-true segments rejected
+    for bad in (
+        "pytest -q || true",
+        "pytest -q; echo ok",
+        "pytest -q && true",
+        "pytest -q && echo done",
+        "pytest -q && :",
+    ):
+        ok, reason = verification.validate_command(bad)
+        assert ok is False, f"Expected masked command rejected: {bad!r} ({reason})"
+
+    # 2. bash -o pipefail catches upstream failure in pipeline
+    r_pipe = verification._run_one(
+        "pipe_fail",
+        "false | cat",
+        timeout=5.0,
+        workdir=str(tmp_path),
+        output_cap=1000,
+    )
+    assert r_pipe.status == "fail"
+    assert r_pipe.exit_code != 0
+
+    # 3. Exit code 127 maps to status="error"
+    r_127 = verification._run_one(
+        "err_127",
+        "./.venv/bin/pytest --version | cat",
+        timeout=5.0,
+        workdir=str(tmp_path),
+        output_cap=1000,
+    )
+    assert r_127.status == "error" and r_127.exit_code == 127
+
+    # 4. Timeout kills full process group cleanly (sleep pipeline does not orphan)
+    (tmp_path / "test_sleep.py").write_text(
+        "import time, unittest\nclass T(unittest.TestCase):\n    def test_s(self):\n        time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    t0 = time.monotonic()
+    r_to = verification._run_one(
+        "pg_kill",
+        "python3 -m unittest test_sleep | cat",
+        timeout=0.15,
+        workdir=str(tmp_path),
+        output_cap=500,
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 3.0
+    assert r_to.status == "timeout"
+
+    # 5. Relocated venv console script shebang rewrites to ./venv/bin/python -m pytest
+    reloc = tmp_path / "reloc_repo"
+    (reloc / ".venv" / "bin").mkdir(parents=True)
+    (reloc / ".venv" / "bin" / "python").symlink_to(Path(sys.executable).resolve())
+    fake_pytest = reloc / ".venv" / "bin" / "pytest"
+    fake_pytest.write_text("#!/tmp/old_workspace_999/.venv/bin/python\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+    fake_pytest.chmod(0o755)
+    rewritten, bound, _owner = verification.resolve_confined_venv_command("pytest -q", reloc, include_venv=True)
+    assert bound is True
+    assert rewritten == "./.venv/bin/python -m pytest -q"
+
+
+def test_workstream_a_receipt_classification_skip_reason_and_findings_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from council import deliberation, findings_registry, parsing, verifier_agent
+
+    # 1. Receipt category cannot be spoofed via criterion_id when command is read_file/web_search
+    assert deliberation._classify_receipt_category({"criterion_id": "file:tests/test_foo.py", "command": "read_file tests/test_foo.py"}) == "other"
+    assert deliberation._classify_receipt_category({"criterion_id": "stage0_test", "command": "cat pytest.ini"}) == "other"
+    assert deliberation._classify_receipt_category({"criterion_id": "stage0_test", "command": ""}) == "test"
+
+    # 2. Local readonly file read emits status="unverified"
+    repo = tmp_path / "ro_repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setenv("COUNCIL_STAGE0_AUTOCHECK", "0")
+    out_ro = verifier_agent._run_local_readonly_verification(
+        "Check src/app.py",
+        ["Inspect src/app.py directly"],
+        "",
+        str(repo),
+        {"ran": False, "provider": "agy", "strategy": "local_readonly", "brief": [], "findings": [], "receipts": [], "verification_incomplete": False, "error": ""},
+    )
+    file_recs = [r for r in out_ro["receipts"] if str(r.get("criterion_id", "")).startswith("file:")]
+    assert file_recs and file_recs[0]["status"] == "unverified"
+    assert file_recs[0]["command"].startswith("read_file ")
+
+    # 3. verification_skipped_reason recorded and deliberator_errors caps evidence_quality <= 0.45 in deep mode
+    monkeypatch.setenv("COUNCIL_PROVIDER", "offline")
+    monkeypatch.delenv("COUNCIL_VERIFIER", raising=False)
+    monkeypatch.setattr(
+        deliberation,
+        "_deliberator_output",
+        lambda persona, *_a, **_kw: {
+            "persona": persona,
+            "role": persona,
+            "lens": "l",
+            "model": "m",
+            "claim": "err",
+            "confidence": 0.0,
+            "evidence": [],
+            "assumptions": [],
+            "falsifier": "f",
+            "user_agreement_risk": "u",
+            "best_counterargument": "b",
+            "key_points": [],
+            "sources": [],
+            "grounded_citations": [],
+            "fabricated_citations": [],
+            "veto": False,
+            "veto_reason": "",
+            "parse_ok": False,
+            "error": "simulated error",
+        }
+        if persona == "skeptic"
+        else {
+            "persona": persona,
+            "role": persona,
+            "lens": "l",
+            "model": "m",
+            "claim": "ok",
+            "confidence": 0.8,
+            "evidence": ["e"],
+            "assumptions": ["a"],
+            "falsifier": "check app.py",
+            "user_agreement_risk": "low",
+            "best_counterargument": "b",
+            "key_points": ["k"],
+            "sources": [],
+            "grounded_citations": [],
+            "fabricated_citations": [],
+            "veto": False,
+            "veto_reason": "",
+            "parse_ok": True,
+        },
+    )
+    monkeypatch.setattr(deliberation, "_arbiter_output", lambda *_a, **kw: {
+        "verdict": "conditional",
+        "what_user_seems_to_want": "w",
+        "what_evidence_supports": "s",
+        "safest_reversible_path": "p",
+        "most_likely_wrong_point": "m",
+        "fastest_uncertainty_reducing_check": "c",
+        "accuracy_ceiling_applied": True,
+        "accuracy_ceiling_reason": "r",
+        "required_checks": [],
+        "safe_alternative": "alt",
+        "parse_ok": True,
+        "confidence_cap": 0.5,
+        "_eq": kw.get("evidence_quality"),
+    })
+    res_skip = deliberation.run_council("Check", mode="deep", evidence_search=False, stage0=False)
+    assert res_skip["meta"].get("verification_skipped_reason") == "deliberator_errors"
+    assert res_skip["arbiter"]["_eq"] <= 0.45
+
+    # 4. coerce_arbiter preserves autonomous_decisions & findings_registry scoping + dedup
+    arb_c = parsing.coerce_arbiter(
+        {
+            "what_user_seems_to_want": "w",
+            "what_evidence_supports": "s",
+            "safest_reversible_path": "p",
+            "most_likely_wrong_point": "m",
+            "fastest_uncertainty_reducing_check": "c",
+            "accuracy_ceiling_applied": False,
+            "accuracy_ceiling_reason": "ok",
+            "verdict": "deny",
+            "required_checks": [],
+            "safe_alternative": "alt",
+            "autonomous_decisions": [{"finding_id": "F1", "status": "FIXED"}],
+        },
+        raw_text="{}",
+        parse_ok=True,
+    )
+    assert arb_c["autonomous_decisions"] == [{"finding_id": "F1", "status": "FIXED"}]
+
+    k1 = findings_registry.compute_finding_key(
+        file_path="src/libs/council/verifier_agent.py",
+        symbol_or_category="verification-integrity",
+        title="build_attributed re-keys canonicalize_verification_requests output",
+    )
+    k2 = findings_registry.compute_finding_key(
+        file_path="src/libs/council/verifier_agent.py",
+        symbol_or_category="verification-integrity",
+        title="build_attributed still keys by item[:120] dropping canonicalize_verification_requests",
+    )
+    assert k1 == k2
+
+    dbp = tmp_path / "findings_scope.db"
+    # Pre-seed an OPEN finding on untouched.py and one on touched.py
+    findings_registry.upsert_finding_resolution(
+        dbp, project_root=str(repo), finding_key="k_untouched", title="Untouched bug", file_path="untouched.py", status="OPEN"
+    )
+    findings_registry.upsert_finding_resolution(
+        dbp, project_root=str(repo), finding_key="k_touched", title="Touched bug", file_path="app.py", status="OPEN"
+    )
+    # Deny verdict MUST NOT persist FIXED even when autonomous_decisions says FIXED
+    rec_deny = findings_registry.record_findings_from_adjudication(
+        dbp,
+        project_root=str(repo),
+        arbiter_verdict={
+            "verdict": "deny",
+            "finding_dispositions": [{"id": "F1", "disposition": "CONFIRMED_BLOCKER", "evidence": "bad"}],
+            "autonomous_decisions": [{"finding_id": "F1", "status": "FIXED", "detailed_rationale": "claimed fixed"}],
+        },
+        deliberations=[{"findings": [{"id": "F1", "file": "other.py", "category": "bug", "claim": "broken"}]}],
+        decision_id="d1",
+        commit_sha="abc123",
+        stage0_passed=False,
+        touched_files=["app.py"],
+    )
+    assert len(rec_deny) == 1
+    assert rec_deny[0]["status"] == "OPEN"
+
+    # Allow + stage0_passed closes ONLY touched_files (app.py), never untouched.py
+    findings_registry.record_findings_from_adjudication(
+        dbp,
+        project_root=str(repo),
+        arbiter_verdict={"verdict": "allow", "finding_dispositions": []},
+        deliberations=[],
+        decision_id="d2",
+        commit_sha="def456",
+        stage0_passed=True,
+        touched_files=["app.py"],
+    )
+    rows = {r["finding_key"]: r["status"] for r in findings_registry.query_prior_findings(dbp, project_root=str(repo), limit=20)}
+    assert rows["k_touched"] == "FIXED"
+    assert rows["k_untouched"] == "OPEN"
+
+
+# ---------------------------------------------------------------------------
+# Workstream B: Stage 0 Immutability, Stateless Zero-Tool Isolation & v2
+# ---------------------------------------------------------------------------
+
+
+def test_workstream_b_immutable_stage0_no_ttl_expiry_and_base_ref(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from council import deliberation, git_state
+
+    monkeypatch.setenv("COUNCIL_LEDGER_DIR", str(tmp_path / "ledger_b"))
+    monkeypatch.setenv("COUNCIL_STAGE0_AUTOCHECK", "0")
+    monkeypatch.delenv("COUNCIL_STAGE0_CACHE_TTL", raising=False)
+    deliberation._PREPARED_STAGE0.clear()
+
+    repo = tmp_path / "repo_b"
+    repo.mkdir()
+    _init_git(repo)
+    (repo / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "c1"], cwd=repo, check=True)
+    base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    (repo / "mod.py").write_text("x = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "c2"], cwd=repo, check=True)
+
+    diff_txt, d_files = git_state.get_recent_commit_diff(repo, base_ref=base_sha)
+    assert "x = 2" in diff_txt and d_files == ["mod.py"]
+
+    env = deliberation.prepare_blind_envelope(repo_path=str(repo), spec="Immutable check", panel="ceo_gate", session_id="s-imm", base_ref=base_sha)
+    run_dir = Path(env["run_dir"])
+    assert (run_dir / "stage0.json").is_file()
+    assert (run_dir / "dossier.md").is_file()
+    assert env["run_id"]
+
+    # Simulate >900s elapsed in memory cache: without COUNCIL_STAGE0_CACHE_TTL it MUST NOT expire
+    with deliberation._PREPARED_STAGE0_LOCK:
+        for v in deliberation._PREPARED_STAGE0.values():
+            v["_cached_at"] = time.time() - 5000.0
+    loaded = deliberation._load_prepared_stage0(str(repo), env["git_state_hash"], spec="Immutable check", panel="ceo_gate", session_id="s-imm")
+    assert loaded is not None
+
+    # Missing run_id snapshot emits explicit stage0_cache_miss
+    deliberation._PREPARED_STAGE0.clear()
+    (run_dir / "stage0.json").unlink()
+    for p in (deliberation.ledger.get_ledger_dir() / "stage0_cache").glob("*.json"):
+        p.unlink()
+    adj_miss = deliberation.adjudicate_verdicts(
+        repo_path=str(repo),
+        git_state_hash=env["git_state_hash"],
+        stage0_report=env["stage0_report"],
+        critic_verdicts=[],
+        arbiter_verdict={"verdict": "allow", "confidence": 0.9},
+        panel="ceo_gate",
+        session_id="s-imm",
+        record_ledger=False,
+        run_id=env["run_id"],
+    )
+    assert adj_miss["verdict"] == "deny"
+    assert "stage0_cache_miss" in adj_miss["stage0"]["stage0_blockers"]
+
+
+def test_workstream_b_stateless_agy_hooks_inherit_ban_and_run_council_v2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from council import client, deliberation
+
+    # 1. 'inherit' banned everywhere
+    with pytest.raises(ValueError, match="inherit"):
+        client._cli_command("agy", "inherit", "hi")
+    with pytest.raises(ValueError, match="inherit"):
+        deliberation._resolve_lane("skeptic", "deliberator", {"model": "inherit"}, "agy", "gemini-4-hydrogen-high")
+
+    # 2. Stateless agy call uses ephemeral 0700 workspace with PreToolUse deny hook + stream-json
+    obs_file = tmp_path / "obs_stateless.json"
+    fake_agy = tmp_path / "agy-stateless"
+    fake_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "cwd = os.getcwd()\n"
+        "hooks_p = os.path.join(cwd, '.agents', 'hooks.json')\n"
+        "hooks_data = json.loads(open(hooks_p, encoding='utf-8').read()) if os.path.exists(hooks_p) else {}\n"
+        f"open({str(obs_file)!r}, 'w', encoding='utf-8').write(json.dumps({{'cwd': cwd, 'argv': sys.argv, 'hooks': hooks_data}}))\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'cid-st-1'}))\n"
+        "print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'state': 'DENIED'}}))\n"
+        "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'cid-st-1', 'response': 'STATELESS_OK'}}))\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+    monkeypatch.setenv("AGY_CLI", str(fake_agy))
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(tmp_path / "ws_st"))
+    monkeypatch.setenv("COUNCIL_KEEP_AGY_SESSIONS", "1")
+
+    resp = asyncio.run(client.cli_call("SYS", "hello", provider="agy", model="gemini-4-hydrogen-high", stateless=True))
+    assert resp.text == "STATELESS_OK"
+    assert resp.tool_calls == 1
+    obs = json.loads(obs_file.read_text(encoding="utf-8"))
+    assert "council-stateless-" in obs["cwd"]
+    assert not Path(obs["cwd"]).exists()  # cleaned up after call
+    assert obs["argv"][obs["argv"].index("--output-format") + 1] == "stream-json"
+    pre_hook = obs["hooks"]["council-stateless-no-tools"]["PreToolUse"][0]
+    assert pre_hook["matcher"] == "*"
+
+    # 3. run_council_v2 executes end-to-end and format_gate_summary never calls deny "clean"
+    repo = tmp_path / "v2_repo"
+    repo.mkdir()
+    _init_git(repo)
+    (repo / "app.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    stub_stmt = "raise " + "NotImplementedError('stub')"
+    (repo / "app.py").write_text(f"def ok():\n    {stub_stmt}\n", encoding="utf-8")
+    monkeypatch.setenv("COUNCIL_PROVIDER", "offline")
+    monkeypatch.setenv("COUNCIL_MODEL", "offline-same-model")
+    monkeypatch.setenv("COUNCIL_LEDGER_DIR", str(tmp_path / "ledger_v2"))
+    monkeypatch.setenv("COUNCIL_STAGE0_AUTOCHECK", "0")
+
+    res_v2 = deliberation.run_council_v2("Ship app.py", repo_path=str(repo), panel="ceo_gate", risk_level="medium")
+    assert res_v2["verdict"] == "deny"
+    assert res_v2["meta"]["pipeline"] == "council_v2"
+    summ = deliberation.format_gate_summary(res_v2)
+    assert "BLOCKED / DENY" in summ and "clean" not in summ.lower()
+
+
+# ---------------------------------------------------------------------------
+# Workstream C: Stage 2 Verifier, Forensics FIFO / U+2028 / Ellipsis & Parsing
+# ---------------------------------------------------------------------------
+
+
+def test_workstream_c_verifier_forensics_fifo_u2028_ellipsis_and_parsing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from council import forensics, parsing, verifier_agent, watchdog
+
+    # 1. build_brief_attributed preserves distinct targets & >120-char shared-prefix VRs
+    prefix = "P" * 125
+    delibs = [
+        {
+            "persona": "c1",
+            "verification_requests": [
+                {"id": "VR-A", "target": "src/a.py", "instruction": prefix + " alpha"},
+                {"id": "VR-B", "target": "src/b.py", "instruction": prefix + " alpha"},
+                {"id": "VR-C", "target": "src/a.py", "instruction": prefix + " beta"},
+            ],
+        }
+    ]
+    attr = verifier_agent.build_brief_attributed("Verify", delibs)
+    assert [a.get("request_id") for a in attr] == ["VR-A", "VR-B", "VR-C"]
+
+    # 2. run_verification fails closed on copilot/claude when explicit VRs exist & resolves COUNCIL_PROVIDER
+    monkeypatch.setenv("COUNCIL_VERIFIER_STRATEGY", "auto")
+    monkeypatch.setenv("COUNCIL_PROVIDER", "copilot")
+    v_unsup = verifier_agent.run_verification("Check", delibs, provider="", model="claude-opus-4.8")
+    assert v_unsup["strategy"] == "unsupported_provider"
+    assert v_unsup["verification_incomplete"] is True
+
+    # 3. run_deep_verifier_tmux marks unparseable output verification_incomplete=True even when expected_ids empty
+    fake_agy = tmp_path / "agy-u2028"
+    fake_agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_agy.chmod(0o755)
+    monkeypatch.setenv("AGY_CLI", str(fake_agy))
+    audit_dir = tmp_path / "audit_c"
+    audit_dir.mkdir()
+    bad_log = audit_dir / "unparseable.log"
+    bad_log.write_text(
+        json.dumps({"event": "init", "conversation_id": "cid-u1"})
+        + "\n"
+        + json.dumps({"event": "result", "result": {"conversation_id": "cid-u1", "response": "not json at all"}})
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        watchdog,
+        "run_with_watchdog",
+        lambda *_a, **_kw: watchdog.WatchdogResult(status="completed", exit_code=0, stdout="", log_path=str(bad_log), runner="subprocess"),
+    )
+    res_unp = verifier_agent.run_deep_verifier_tmux(
+        "Check",
+        [{"item": "Verify falsifier over 8 chars", "personas": ["c1"], "kinds": ["falsifier"]}],
+        provider="agy",
+        model="gemini-4-neon-high",
+        audit_dir=audit_dir,
+        workdir=str(tmp_path),
+    )
+    assert res_unp["verification_incomplete"] is True and res_unp["ran"] is False
+
+    # 4. _open_private_log rejects real POSIX FIFO non-blockingly via O_NONBLOCK
+    fifo_p = audit_dir / "pipe.log"
+    os.mkfifo(fifo_p)
+    t0 = time.monotonic()
+    assert forensics._open_private_log(fifo_p) is None
+    assert (time.monotonic() - t0) < 0.5
+
+    # 5. U+2028/U+2029 inside JSONL lines does not break _read_log_bounded or _extract_codex_json_response
+    u2028_log = audit_dir / "u2028.log"
+    u2028_log.write_text(
+        json.dumps({"type": "thread.started", "thread_id": "t-1"})
+        + "\n"
+        + json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "line1\u2028line2"}}, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
+    bounded = forensics._read_log_bounded(u2028_log, provider="codex")
+    assert "line1\u2028line2" in verifier_agent._extract_codex_json_response(bounded)
+
+    # 6. audit_verifier_manifest rejects agent stub with ran=False and pass receipt with exit_code=1
+    assert forensics.audit_verifier_manifest({"provider": "codex", "strategy": "agent", "ran": False, "receipts": []})["ok"] is False
+    assert forensics.audit_verifier_manifest({
+        "provider": "agy",
+        "strategy": "local_readonly",
+        "ran": True,
+        "receipts": [{"criterion_id": "R1", "command": "pytest", "status": "pass", "exit_code": 1, "stdout_tail": "spoofed"}],
+    })["ok"] is False
+
+    # 7. _check_quote_against_file verifies ellipsis-joined quotes without FABRICATED_CITATION
+    repo_c = tmp_path / "repo_c"
+    repo_c.mkdir()
+    (repo_c / "m.py").write_text("def alpha():\n    x = 1\n    y = 2\n    return x + y\n", encoding="utf-8")
+    q_st, _ = forensics._check_quote_against_file(repo_c, "m.py", 1, "def alpha(): ... return x + y")
+    assert q_st == "minor_slip"
+
+    # 8. canonicalize_verification_requests merges falsifies and avoids order-dependent target narrowing
+    canon = parsing.canonicalize_verification_requests([
+        {"persona": "p1", "verification_requests": [{"target": "", "instruction": "Check call site", "falsifies": "reason 1"}]},
+        {"persona": "p2", "verification_requests": [{"target": "src/a.py", "instruction": "Check call site", "falsifies": "reason 2"}]},
+        {"persona": "p3", "verification_requests": [{"target": "src/b.py", "instruction": "Check call site", "falsifies": "reason 3"}]},
+    ])
+    assert len(canon) == 3
+
+
+# ---------------------------------------------------------------------------
+# Workstream D: Watchdog Loop Detection, Process Kill, Round State & Hooks
+# ---------------------------------------------------------------------------
+
+
+def test_workstream_d_watchdog_loop_detection_timeouts_and_process_kill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from council import client, probes, verifier_agent, watchdog
+
+    # 1. Spinner/timer/token-counter loop triggers VERIFIER_STALLED / VERIFIER_LOOPING
+    monkeypatch.setenv("COUNCIL_VERIFIER_REPEAT_MAX", "4")
+    res_loop = watchdog.run_with_watchdog(
+        [
+            sys.executable,
+            "-c",
+            "import time\nfor i in range(100):\n    print(f'\\x1b[32m⠋ 12:00:{i%60:02d} {i}.5s {100+i} tokens SAME_ERROR\\x1b[0m', flush=True)\n    time.sleep(0.05)\n",
+        ],
+        workdir=tmp_path,
+        log_path=tmp_path / "loop.log",
+        heartbeat_s=0.05,
+        stall_s=10.0,
+        max_wall_s=15.0,
+        runner="subprocess",
+    )
+    assert res_loop.status == "VERIFIER_STALLED"
+    assert "VERIFIER_LOOPING" in res_loop.stall_reason
+
+    # 2. Unbounded timeout rejection unless COUNCIL_ALLOW_UNBOUNDED=1
+    monkeypatch.delenv("COUNCIL_ALLOW_UNBOUNDED", raising=False)
+    with pytest.raises(ValueError):
+        watchdog.run_with_watchdog([sys.executable, "-c", "print(1)"], workdir=tmp_path, log_path=tmp_path / "u.log", max_wall_s=0)
+    monkeypatch.setenv("COUNCIL_CLI_TIMEOUT", "0")
+    with pytest.raises(ValueError):
+        asyncio.run(client.cli_call("s", "p", provider="codex", model="m"))
+    monkeypatch.delenv("COUNCIL_CLI_TIMEOUT", raising=False)
+    monkeypatch.setenv("COUNCIL_VERIFIER_MAX_WALL_S", "0")
+    with pytest.raises(ValueError):
+        verifier_agent.run_deep_verifier_tmux("q", [{"item": "check mod", "personas": ["p"], "kinds": ["falsifier"]}], provider="agy", model="m", workdir=str(tmp_path))
+    monkeypatch.delenv("COUNCIL_VERIFIER_MAX_WALL_S", raising=False)
+    assert watchdog.choose_runner("herdr") != "herdr"
+
+    # 3. Retry wall budget + per-provider 2-timeout circuit breaker
+    client.reset_backend_circuit_breaker()
+    monkeypatch.setenv("COUNCIL_BACKEND_RETRIES", "3")
+    monkeypatch.setenv("COUNCIL_BACKEND_BACKOFF", "0.01")
+    monkeypatch.setenv("COUNCIL_RETRY_BUDGET_S", "1.0")
+    calls = {"n": 0}
+
+    def _always_timeout() -> None:
+        calls["n"] += 1
+        raise TimeoutError("timed out")
+
+    with pytest.raises(client.CouncilBackendUnavailable, match="circuit breaker"):
+        client._retry_backend_call(_always_timeout, what="agy/m", provider_key="agy")
+    assert calls["n"] == 2
+    # Subsequent call fails immediately with attempts=0 while circuit breaker is open
+    with pytest.raises(client.CouncilBackendUnavailable, match="circuit breaker open"):
+        client._retry_backend_call(_always_timeout, what="agy/m", provider_key="agy")
+    assert calls["n"] == 2
+    client.reset_backend_circuit_breaker()
+
+    # 4. probes._run_process kills pipelined child group on timeout without hanging
+    monkeypatch.delenv("AUTOPILOT_VERIFICATION", raising=False)
+    t0 = time.monotonic()
+    prec = probes._run_process(
+        probes.ProbeSpec(kind=probes.PROCESS, criterion_id="p_to", target=".", command="python3 -m pytest /dev/null | cat"),
+        timeout=0.05,
+        workdir=str(tmp_path),
+    )
+    assert (time.monotonic() - t0) < 3.0
+    assert prec.status in {probes.FAIL, probes.PASS}
+
+
+def test_workstream_d_round_state_escalation_churn_stop_hook_and_runstore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from council import contract, deliberation, ledger, runstore
+
+    monkeypatch.setenv("COUNCIL_LEDGER_DIR", str(tmp_path / "ledger_d"))
+    monkeypatch.setenv("COUNCIL_STAGE0_AUTOCHECK", "0")
+    monkeypatch.setenv("COUNCIL_MAX_ROUNDS", "3")
+    deliberation._PREPARED_STAGE0.clear()
+
+    repo = tmp_path / "repo_d"
+    repo.mkdir()
+    _init_git(repo)
+    (repo / "app.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    env = deliberation.prepare_blind_envelope(repo_path=str(repo), spec="Loop test", panel="ceo_gate", session_id="s-loop")
+    critics = [
+        {
+            "persona": p,
+            "role": p.title(),
+            "lens": "l",
+            "claim": f"blocker in app.py ({p})",
+            "confidence": 0.9,
+            "evidence": ["app.py:1"],
+            "assumptions": ["a"],
+            "falsifier": "fails",
+            "user_agreement_risk": "low",
+            "best_counterargument": "none",
+            "key_points": ["app.py:1"],
+            "sources": ["app.py:1"],
+            "grounded_citations": ["app.py:1"],
+            "veto": True,
+            "veto_reason": "blocker on app.py:1",
+        }
+        for p in env["personas"]
+    ]
+    audits = [{"persona": p, "reliability": "high", "status": "CLEAN", "session_ok": True, "flaws": []} for p in env["personas"]]
+    arb_deny = {
+        "what_user_seems_to_want": "ship",
+        "what_evidence_supports": "bad",
+        "safest_reversible_path": "fix",
+        "most_likely_wrong_point": "app.py",
+        "fastest_uncertainty_reducing_check": "pytest",
+        "accuracy_ceiling_applied": False,
+        "accuracy_ceiling_reason": "ok",
+        "verdict": "deny",
+        "required_checks": ["fix app.py"],
+        "safe_alternative": "revert",
+        "finding_dispositions": [{"id": "B1", "persona": env["personas"][0], "disposition": "CONFIRMED_BLOCKER", "evidence": "bad"}],
+    }
+
+    for r_idx in (1, 2):
+        res_r = deliberation.adjudicate_verdicts(
+            repo_path=str(repo),
+            git_state_hash=env["git_state_hash"],
+            stage0_report=env["stage0_report"],
+            critic_verdicts=critics,
+            arbiter_verdict=arb_deny,
+            critic_session_audits=audits,
+            spec="Loop test",
+            panel="ceo_gate",
+            session_id="s-loop",
+            record_ledger=True,
+        )
+        assert res_r["verdict"] == "deny"
+        assert res_r["meta"]["round_num"] == r_idx
+
+    res_esc = deliberation.adjudicate_verdicts(
+        repo_path=str(repo),
+        git_state_hash=env["git_state_hash"],
+        stage0_report=env["stage0_report"],
+        critic_verdicts=critics,
+        arbiter_verdict=arb_deny,
+        critic_session_audits=audits,
+        spec="Loop test",
+        panel="ceo_gate",
+        session_id="s-loop",
+        record_ledger=True,
+    )
+    assert res_esc["verdict"] == "conditional"
+    assert res_esc["escalation"] == "ESCALATED_TO_HUMAN"
+    assert res_esc["round_phase"] == "ESCALATED_TO_HUMAN"
+    assert ledger.is_session_escalated(str(repo), session_id="s-loop") is True
+
+    # RefinementChurnTracker catches deliverable_present=False and alternating deny/conditional loops
+    tracker = contract.RefinementChurnTracker(max_rounds=3)
+    for v_lbl, deliv in (("deny", False), ("conditional", True), ("deny", False)):
+        tracker.record(verdict_label=v_lbl, source="council", confidence=0.5, criteria_closed_this_round=0, deliverable_present=deliv)
+    churn_out = contract.refinement_churn_conclude(tracker, k=4, max_rounds=3)
+    assert churn_out.conclude is True and churn_out.reason == "max-non-converging-rounds"
+
+    # stop_stage0: respects ESCALATED_TO_HUMAN, expires stale subagent wait TTL, and caps attempts
+    stop_mod = _load_stop_hook()
+    (repo / "app.py").write_text("def ok():\n    return 2\n", encoding="utf-8")
+    assert stop_mod.evaluate_stop({"conversationId": "s-loop", "workspacePaths": [str(repo)]}) == {"decision": "allow"}
+
+    tx = tmp_path / "stale_wait.jsonl"
+    old_ts = time.time() - 1200.0
+    tx.write_text(
+        json.dumps({"type": "USER_INPUT", "content": "go", "timestamp": old_ts})
+        + "\n"
+        + json.dumps({"tool_calls": [{"name": "invoke_subagent", "arguments": {"Role": "critic"}}], "timestamp": old_ts})
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("COUNCIL_SUBAGENT_WAIT_TTL_S", "60")
+    assert stop_mod._has_pending_subagent_wait(str(tx)) is False
+
+    # Cap stop-hook continuations at 3 per hash
+    s_new = "s-cap-hash"
+    for _ in range(3):
+        assert stop_mod.evaluate_stop({"conversationId": s_new, "workspacePaths": [str(repo)]})["decision"] == "continue"
+    assert stop_mod.evaluate_stop({"conversationId": s_new, "workspacePaths": [str(repo)]}) == {"decision": "allow"}
+
+    # RunStore.cancel sets status="cancelled" and _done.set() atomically
+    rs = runstore.RunStore(runs_dir=tmp_path / "rs_cancel")
+    st, _ = rs.get_or_create("gate", {"action": "a"})
+    assert rs.cancel(st.key, reason="stop") is True
+    assert st.status == "cancelled" and st._done.is_set()
+    assert rs.reap() == []
+
+
+# ---------------------------------------------------------------------------
+# Workstream E: Pyright / TSC Diff-Scoped Static Checks
+# ---------------------------------------------------------------------------
+
+
+def test_workstream_e_autocheck_pyright_and_tsc_diff_scoped(tmp_path: Path) -> None:
+    from council import autocheck
+
+    proj = tmp_path / "poly_static"
+    (proj / ".venv" / "bin").mkdir(parents=True)
+    (proj / "node_modules" / ".bin").mkdir(parents=True)
+    (proj / "pyrightconfig.json").write_text("{}\n", encoding="utf-8")
+    (proj / "tsconfig.json").write_text("{}\n", encoding="utf-8")
+    (proj / "app.py").write_text("x: int = 1\ny: int = 2\n", encoding="utf-8")
+    (proj / "view.tsx").write_text("export const a = 1;\nexport const b = 2;\n", encoding="utf-8")
+
+    # Fake pyright and tsc emitting one error inside diff hunk and one pre-existing outside hunk
+    pyright_shim = proj / ".venv" / "bin" / "pyright"
+    pyright_shim.write_text(
+        f"#!{sys.executable}\n"
+        "import json\n"
+        "print(json.dumps({'generalDiagnostics': ["
+        "{'file': 'app.py', 'severity': 'error', 'range': {'start': {'line': 1}}, 'message': 'bad type on line 2'},"
+        "{'file': 'app.py', 'severity': 'error', 'range': {'start': {'line': 49}}, 'message': 'old error outside hunk'}"
+        "]}))\n",
+        encoding="utf-8",
+    )
+    pyright_shim.chmod(0o755)
+    tsc_shim = proj / "node_modules" / ".bin" / "tsc"
+    tsc_shim.write_text(
+        f"#!{sys.executable}\n"
+        "print('view.tsx(2,1): error TS2322: type mismatch in hunk')\n"
+        "print('view.tsx(50,1): error TS2322: pre-existing outside hunk')\n",
+        encoding="utf-8",
+    )
+    tsc_shim.chmod(0o755)
+
+    diff_txt = "\n".join([
+        "diff --git a/app.py b/app.py",
+        "@@ -1,2 +1,2 @@",
+        "+y: int = 2",
+        "diff --git a/view.tsx b/view.tsx",
+        "@@ -1,2 +1,2 @@",
+        "+export const b = 2;",
+    ])
+    res = autocheck.run_diff_scoped_static_checks(str(proj), diff_txt, ["app.py", "view.tsx"])
+    assert "pyright" in res["ran"] and "tsc" in res["ran"]
+    assert any("pyright:app.py:2:" in e for e in res["diff_errors"])
+    assert any("tsc:view.tsx:2:" in e for e in res["diff_errors"])
+    assert not any("50" in e for e in res["diff_errors"])
+    cids = {r["criterion_id"]: r["status"] for r in res["receipts"]}
+    assert cids.get("stage0_pyright_diff") == "fail"
+    assert cids.get("stage0_tsc_diff") == "fail"

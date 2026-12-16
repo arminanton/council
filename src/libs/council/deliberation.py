@@ -599,7 +599,7 @@ def _arbiter_output(
         response = None
     parsed = parsing.extract_json_object(response.text) if response else None
     parse_ok = parsing.has_required(parsed, arbiter=True)
-    if response is not None and not parse_ok:
+    if response is not None and not parse_ok and (strict_sources or "{" in (response.text or "")):
         # Transport succeeded with unparseable output: perform one parse-repair retry only (never multiply transport timeouts).
         try:
             repair_prompt = "Your previous output was not schema-valid arbiter JSON. Return ONLY valid JSON matching the exact keys:\n\n" + user
