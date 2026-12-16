@@ -39,6 +39,7 @@ _ANTI_SYCOPHANCY = (
     "- Judge ONLY against the Stage 0 receipts, dossier, and code in scope; do not penalize sandbox-skipped "
     "browser-only tests inside Landlock unless UI files changed or a concrete code defect exists.\n"
     "- Only list invariants directly verified from the dossier (or Stage 2 receipts) in `checked_and_clear[]`.\n"
+    "- Tools are DISABLED for this stateless Stage 1 pass. Do NOT attempt tool calls; emit ONLY the single JSON object below directly using the Ground-Truth Dossier.\n"
     "- A pleasant answer that is wrong is worse than an unwelcome answer that is right."
 )
 
@@ -70,7 +71,10 @@ _DELIBERATOR_CONTRACT = (
 
 _ARBITER_FRAME = (
     "You are the Arbiter of the Council. You did not deliberate; you "
-    "synthesize the independent critics' outputs into a decision. You must NOT "
+    "synthesize the independent critics' outputs into a decision. Tools are DISABLED "
+    "for this stateless Stage 3 pass: do NOT attempt tool calls or spawn subagents; "
+    "emit ONLY the single arbiter JSON object directly using the critics' outputs, "
+    "Stage 2 receipts, and Ground-Truth Dossier. You must NOT "
     "treat the user's apparent preference as truth, and you must NOT inflate "
     "confidence to be agreeable. Separate what the user wants from what the "
     "evidence supports."

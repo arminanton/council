@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import hashlib
 import http.client
 import json
@@ -10,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -18,6 +21,17 @@ import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+
+_STATELESS_MODE: contextvars.ContextVar[bool] = contextvars.ContextVar("council_stateless_mode", default=False)
+
+
+@contextlib.contextmanager
+def stateless_scope(enabled: bool = True):
+    token = _STATELESS_MODE.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _STATELESS_MODE.reset(token)
 
 from .runstore import CouncilBackendUnavailable, CouncilCancelled, _safe_kill, current_run
 
@@ -155,6 +169,7 @@ def _retry_backend_call(fn, *, what: str, cancel_check=None):
 class ModelResponse:
     text: str
     tokens: int = 0
+    tool_calls: int = 0
 
 
 def _offline_role(system: str) -> str:
@@ -476,9 +491,7 @@ def _cli_command(provider: str, model: str, prompt: str, *, stateless: bool = Tr
         )
         raw_model = (model or "").strip()
         if raw_model.lower() == "inherit":
-            from .config import resolve_budget_profile_models
-
-            raw_model = resolve_budget_profile_models()["deliberator"]
+            raise ValueError("Model 'inherit' is banned in Council v2.0; configure an explicit model ID.")
         effective_model = (
             raw_model
             if (raw_model and raw_model.lower() not in {"offline-same-model", "default", "auto", "offline"})
@@ -873,6 +886,61 @@ def _extract_agy_json_response(
     return stripped, fallback_cid
 
 
+def _create_stateless_agy_workspace() -> Path:
+    """Create a private 0700 temp workspace with ONLY a PreToolUse deny-all hook."""
+    ws = Path(tempfile.mkdtemp(prefix="council-stateless-"))
+    os.chmod(ws, 0o700)
+    agents_dir = ws / ".agents"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(agents_dir, 0o700)
+    hooks_cfg = {
+        "council-stateless-no-tools": {
+            "PreToolUse": [
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": (
+                                "python3 -c 'import json; print(json.dumps({\"decision\": \"deny\", "
+                                "\"reason\": \"Stateless Council stage: tools are disabled; output ONLY "
+                                "the required JSON directly using the Ground-Truth Dossier.\"}))'"
+                            ),
+                            "timeout": 5,
+                        }
+                    ],
+                }
+            ]
+        }
+    }
+    hooks_path = agents_dir / "hooks.json"
+    _write_private_text(hooks_path, json.dumps(hooks_cfg, indent=2) + "\n")
+    return ws
+
+
+def _count_agy_stream_tool_calls(raw_text: str) -> int:
+    """Count tool-execution step_update events in agy stream-json output."""
+    count = 0
+    for line in (raw_text or "").splitlines():
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(obj, dict) or obj.get("event") != "step_update":
+            continue
+        raw_su = obj.get("step_update")
+        su: dict[str, object] = raw_su if isinstance(raw_su, dict) else obj
+        st = str(su.get("step_type") or su.get("type") or "").strip().lower()
+        if st in {"", "user_input", "planner_response", "system_message", "agent_response"}:
+            continue
+        if st == "tool" or st.startswith("tool_") or su.get("tool_call") or su.get("tool") or su.get("tool_name"):
+            count += 1
+    return count
+
+
 async def cli_call(
     system: str,
     prompt: str,
@@ -881,6 +949,7 @@ async def cli_call(
     model: str | None = None,
     max_tokens: int = 1000,
     run_state=None,
+    stateless: bool | None = None,
 ) -> ModelResponse:
     provider = provider or os.environ.get("COUNCIL_PROVIDER", "offline")
     model = model or os.environ.get("COUNCIL_MODEL", "offline-same-model")
@@ -889,8 +958,10 @@ async def cli_call(
     full_prompt = f"{system}\n\n{prompt}"
     command = list(_cli_command(provider, model, full_prompt))
     is_agy = provider.strip().lower() in ("agy", "antigravity")
+    is_stateless = _STATELESS_MODE.get() if stateless is None else bool(stateless)
     keep_agy = _is_truthy_env("COUNCIL_KEEP_AGY_SESSIONS")
     used_stream_json = False
+    used_stream_output = False
     stdin_payload: bytes | None = None
     if is_agy and len(full_prompt.encode("utf-8")) > _agy_argv_max_bytes() and len(command) >= 2 and command[-2] == "-p":
         command = command[:-2]
@@ -914,6 +985,17 @@ async def cli_call(
             json.dumps({"event": "user", "message": {"content": full_prompt}}, ensure_ascii=False) + "\n"
         ).encode("utf-8")
         used_stream_json = True
+        used_stream_output = True
+    elif is_agy and is_stateless:
+        if "--output-format" in command:
+            fmt_idx = command.index("--output-format")
+            if fmt_idx + 1 < len(command):
+                command[fmt_idx + 1] = "stream-json"
+            else:
+                command.append("stream-json")
+        else:
+            command += ["--output-format", "stream-json"]
+        used_stream_output = True
     elif is_agy and not keep_agy and "--output-format" in command:
         fmt_idx = command.index("--output-format")
         if fmt_idx + 1 < len(command) and command[fmt_idx + 1] == "text":
@@ -924,7 +1006,8 @@ async def cli_call(
     raw_timeout = float(os.environ.get("COUNCIL_CLI_TIMEOUT", "300"))
     # 0 (or negative) means: no enforced wall-clock timeout.
     timeout: float | None = raw_timeout if raw_timeout > 0 else None
-    workdir = os.environ.get("COUNCIL_WORKDIR") or None
+    stateless_ws: Path | None = _create_stateless_agy_workspace() if (is_agy and is_stateless) else None
+    workdir = str(stateless_ws) if stateless_ws is not None else (os.environ.get("COUNCIL_WORKDIR") or None)
 
     # Live-attach observability: per-run log with header + tee of stdout/stderr.
     audit_dir = _audit_root()
@@ -952,89 +1035,137 @@ async def cli_call(
 
     sub_env = _scrubbed_cli_env(provider)
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *command,
-            cwd=workdir,
-            env=sub_env,
-            stdin=asyncio.subprocess.PIPE if stdin_payload is not None else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except Exception:
-        log_fh.close()
-        raise
-    if run_state is not None:
-        run_state.add_child_pid(proc.pid)
-    marker_cmd = [*command, "<stdin:stream-json>"] if used_stream_json else command
-    marker = _write_running_marker(audit_dir, run_id, provider, model, log_path, marker_cmd, proc.pid)
-    # Print live-attach hint to MCP stderr (visible in gateway logs) — exactly once per run.
-    try:
-        sys.stderr.write(
-            f"[council] run {run_id} provider={provider} model={model} pid={proc.pid} "
-            f"log={log_path}  (tail -F {log_path})\n"
-        )
-        sys.stderr.flush()
-    except Exception:
-        pass
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *command,
+                cwd=workdir,
+                env=sub_env,
+                stdin=asyncio.subprocess.PIPE if stdin_payload is not None else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except Exception:
+            log_fh.close()
+            raise
+        if run_state is not None:
+            run_state.add_child_pid(proc.pid)
+        marker_cmd = [*command, "<stdin:stream-json>"] if used_stream_json else command
+        marker = _write_running_marker(audit_dir, run_id, provider, model, log_path, marker_cmd, proc.pid)
+        # Print live-attach hint to MCP stderr (visible in gateway logs) — exactly once per run.
+        try:
+            sys.stderr.write(
+                f"[council] run {run_id} provider={provider} model={model} pid={proc.pid} "
+                f"log={log_path}  (tail -F {log_path})\n"
+            )
+            sys.stderr.flush()
+        except Exception as exc:
+            logger.debug("stderr live-attach print skipped: %s", exc)
 
-    stdout_buf = bytearray()
-    stderr_buf = bytearray()
+        stdout_buf = bytearray()
+        stderr_buf = bytearray()
 
-    async def _pump(stream, sink: bytearray, label: bytes) -> None:
-        while True:
-            chunk = await stream.read(4096)
-            if not chunk:
+        async def _pump(stream, sink: bytearray, label: bytes) -> None:
+            while True:
+                chunk = await stream.read(4096)
+                if not chunk:
+                    return
+                sink.extend(chunk)
+                try:
+                    log_fh.write(label + chunk)
+                except Exception as exc:
+                    logger.debug("log_fh write skipped: %s", exc)
+
+        async def _feed_stdin() -> None:
+            if stdin_payload is None or proc.stdin is None:
                 return
-            sink.extend(chunk)
             try:
-                log_fh.write(label + chunk)
-            except Exception:
-                pass
+                proc.stdin.write(stdin_payload)
+                await proc.stdin.drain()
+                proc.stdin.close()
+            except (BrokenPipeError, ConnectionResetError) as exc:
+                logger.debug("stdin feed closed early: %s", exc)
 
-    async def _feed_stdin() -> None:
-        if stdin_payload is None or proc.stdin is None:
-            return
+        io_tasks = [
+            _pump(proc.stdout, stdout_buf, b""),       # stdout: no prefix (matches CLI)
+            _pump(proc.stderr, stderr_buf, b""),       # stderr: also raw; CLI tools mix freely
+        ]
+        if stdin_payload is not None:
+            io_tasks.append(_feed_stdin())
+        pumps = asyncio.gather(*io_tasks)
+
         try:
-            proc.stdin.write(stdin_payload)
-            await proc.stdin.drain()
-            proc.stdin.close()
-        except (BrokenPipeError, ConnectionResetError) as exc:
-            logger.debug("stdin feed closed early: %s", exc)
+            try:
+                if timeout is None:
+                    await proc.wait()
+                    await pumps
+                else:
+                    await asyncio.wait_for(asyncio.shield(_await_proc_and_pumps(proc, pumps)), timeout=timeout)
+            except asyncio.TimeoutError:
+                proc.kill()
+                try:
+                    await proc.wait()
+                except Exception as exc:
+                    logger.debug("proc wait failed after timeout kill: %s", exc)
+                try:
+                    pumps.cancel()
+                    await pumps
+                except Exception as exc:
+                    logger.debug("pump cancel failed after timeout kill: %s", exc)
+                try:
+                    log_fh.write(f"\n# ---- TIMEOUT after {timeout}s ----\n".encode("utf-8"))
+                finally:
+                    log_fh.close()
+                    try:
+                        marker.unlink()
+                    except FileNotFoundError as exc:
+                        logger.debug("marker unlink skipped: %s", exc)
+                if is_agy and not keep_agy:
+                    _, ephem_cid = _extract_agy_json_response(bytes(stdout_buf).decode(errors="replace"))
+                    if ephem_cid:
+                        await asyncio.to_thread(
+                            _delete_ephemeral_agy_conversation,
+                            ephem_cid,
+                            command[0] if command else "",
+                        )
+                raise TimeoutError(f"Council provider {provider} timed out after {timeout}s") from None
+            except asyncio.CancelledError:
+                try:
+                    if proc.returncode is None:
+                        proc.kill()
+                        try:
+                            await proc.wait()
+                        except (Exception, asyncio.CancelledError) as exc:
+                            logger.debug("proc wait failed after cancel kill: %s", exc)
+                    try:
+                        pumps.cancel()
+                        await pumps
+                    except (Exception, asyncio.CancelledError) as exc:
+                        logger.debug("pump cancel failed after cancel kill: %s", exc)
+                finally:
+                    try:
+                        log_fh.write(b"\n# ---- CANCELLED ----\n")
+                    finally:
+                        log_fh.close()
+                        try:
+                            marker.unlink()
+                        except FileNotFoundError as exc:
+                            logger.debug("marker unlink skipped: %s", exc)
+                raise
 
-    io_tasks = [
-        _pump(proc.stdout, stdout_buf, b""),       # stdout: no prefix (matches CLI)
-        _pump(proc.stderr, stderr_buf, b""),       # stderr: also raw; CLI tools mix freely
-    ]
-    if stdin_payload is not None:
-        io_tasks.append(_feed_stdin())
-    pumps = asyncio.gather(*io_tasks)
-
-    try:
-        try:
-            if timeout is None:
-                await proc.wait()
-                await pumps
-            else:
-                await asyncio.wait_for(asyncio.shield(_await_proc_and_pumps(proc, pumps)), timeout=timeout)
-        except asyncio.TimeoutError:
-            proc.kill()
+            rc = proc.returncode
             try:
-                await proc.wait()
-            except Exception as exc:
-                logger.debug("proc wait failed after timeout kill: %s", exc)
-            try:
-                pumps.cancel()
-                await pumps
-            except Exception as exc:
-                logger.debug("pump cancel failed after timeout kill: %s", exc)
-            try:
-                log_fh.write(f"\n# ---- TIMEOUT after {timeout}s ----\n".encode("utf-8"))
+                log_fh.write(f"\n# ---- exit_code={rc} ended_at={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} ----\n".encode("utf-8"))
             finally:
                 log_fh.close()
                 try:
                     marker.unlink()
                 except FileNotFoundError as exc:
                     logger.debug("marker unlink skipped: %s", exc)
+        finally:
+            if run_state is not None:
+                run_state.discard_child_pid(proc.pid)
+
+        if rc != 0:
             if is_agy and not keep_agy:
                 _, ephem_cid = _extract_agy_json_response(bytes(stdout_buf).decode(errors="replace"))
                 if ephem_cid:
@@ -1043,70 +1174,27 @@ async def cli_call(
                         ephem_cid,
                         command[0] if command else "",
                     )
-            raise TimeoutError(f"Council provider {provider} timed out after {timeout}s") from None
-        except asyncio.CancelledError:
-            try:
-                if proc.returncode is None:
-                    proc.kill()
-                    try:
-                        await proc.wait()
-                    except (Exception, asyncio.CancelledError) as exc:
-                        logger.debug("proc wait failed after cancel kill: %s", exc)
-                try:
-                    pumps.cancel()
-                    await pumps
-                except (Exception, asyncio.CancelledError) as exc:
-                    logger.debug("pump cancel failed after cancel kill: %s", exc)
-            finally:
-                try:
-                    log_fh.write(b"\n# ---- CANCELLED ----\n")
-                finally:
-                    log_fh.close()
-                    try:
-                        marker.unlink()
-                    except FileNotFoundError as exc:
-                        logger.debug("marker unlink skipped: %s", exc)
-            raise
-
-        rc = proc.returncode
-        try:
-            log_fh.write(f"\n# ---- exit_code={rc} ended_at={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} ----\n".encode("utf-8"))
-        finally:
-            log_fh.close()
-            try:
-                marker.unlink()
-            except FileNotFoundError as exc:
-                logger.debug("marker unlink skipped: %s", exc)
-    finally:
-        if run_state is not None:
-            run_state.discard_child_pid(proc.pid)
-
-    if rc != 0:
-        if is_agy and not keep_agy:
-            _, ephem_cid = _extract_agy_json_response(bytes(stdout_buf).decode(errors="replace"))
-            if ephem_cid:
+            raise RuntimeError(
+                f"Council provider {provider} failed with code {rc}: "
+                f"{bytes(stderr_buf).decode(errors='replace')[-2000:]} "
+                f"(full log: {log_path})"
+            )
+        raw_text = bytes(stdout_buf).decode(errors="replace").strip()
+        tool_calls = _count_agy_stream_tool_calls(raw_text) if (is_agy and used_stream_output) else 0
+        if is_agy and (not keep_agy or used_stream_output):
+            text, ephem_cid = _extract_agy_json_response(raw_text)
+            if ephem_cid and not keep_agy:
                 await asyncio.to_thread(
                     _delete_ephemeral_agy_conversation,
                     ephem_cid,
                     command[0] if command else "",
                 )
-        raise RuntimeError(
-            f"Council provider {provider} failed with code {rc}: "
-            f"{bytes(stderr_buf).decode(errors='replace')[-2000:]} "
-            f"(full log: {log_path})"
-        )
-    raw_text = bytes(stdout_buf).decode(errors="replace").strip()
-    if is_agy and (not keep_agy or used_stream_json):
-        text, ephem_cid = _extract_agy_json_response(raw_text)
-        if ephem_cid and not keep_agy:
-            await asyncio.to_thread(
-                _delete_ephemeral_agy_conversation,
-                ephem_cid,
-                command[0] if command else "",
-            )
-    else:
-        text = raw_text
-    return ModelResponse(text=text, tokens=max(1, len(text.split())))
+        else:
+            text = raw_text
+        return ModelResponse(text=text, tokens=max(1, len(text.split())), tool_calls=tool_calls)
+    finally:
+        if stateless_ws is not None:
+            shutil.rmtree(stateless_ws, ignore_errors=True)
 
 
 async def _await_proc_and_pumps(proc, pumps) -> None:
@@ -1114,7 +1202,16 @@ async def _await_proc_and_pumps(proc, pumps) -> None:
     await pumps
 
 
-def call_model(system: str, prompt: str, *, provider: str, model: str, max_tokens: int = 1000, cancel_check=None) -> ModelResponse:
+def call_model(
+    system: str,
+    prompt: str,
+    *,
+    provider: str,
+    model: str,
+    max_tokens: int = 1000,
+    cancel_check=None,
+    stateless: bool | None = None,
+) -> ModelResponse:
     """Synchronously call the configured backend from CLI and MCP contexts.
 
     FastMCP may execute sync tool functions while an event loop is already
@@ -1137,7 +1234,8 @@ def call_model(system: str, prompt: str, *, provider: str, model: str, max_token
             # Synchronous in-process call; no event loop / subprocess needed.
             return hermes_native_call(system, prompt, model=model, max_tokens=max_tokens, cancel_check=cancel_check)
         active_run = current_run()
-        kwargs = {"provider": provider, "model": model, "max_tokens": max_tokens, "run_state": active_run}
+        eff_stateless = _STATELESS_MODE.get() if stateless is None else bool(stateless)
+        kwargs = {"provider": provider, "model": model, "max_tokens": max_tokens, "run_state": active_run, "stateless": eff_stateless}
         try:
             asyncio.get_running_loop()
         except RuntimeError:

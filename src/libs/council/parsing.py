@@ -387,9 +387,10 @@ def coerce_deliberator(
         "checked_and_clear": as_list(p.get("checked_and_clear")),
         "grounded_citations": valid_citations,
         "fabricated_citations": fabricated_citations,
+        "has_fabricated_citations": bool(fabricated_citations),
         "veto": veto_raw,
         "veto_reason": veto_reason,
-        "parse_ok": bool(parse_ok and parsed is not None and not fabricated_citations),
+        "parse_ok": bool(parse_ok and parsed is not None),
     }
     if p.get("verdict"):
         record["verdict"] = as_text(p.get("verdict"), default="").lower()

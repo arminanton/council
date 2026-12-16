@@ -140,11 +140,13 @@ def test_explicit_budget_profiles_and_no_inherit(monkeypatch: pytest.MonkeyPatch
     assert qs["verifier"] == "gemini-4-hydrogen-xhigh"
 
     # Reject 'inherit' in both _resolve_lane and _cli_command
-    prov, mdl = deliberation._resolve_lane("security_investigator", "deliberator", {"model": "inherit"}, "agy", "inherit")
-    assert prov == "agy" and mdl != "inherit" and mdl == "gemini-4-hydrogen-medium"
+    with pytest.raises(ValueError, match="inherit") as exc_lane:
+        deliberation._resolve_lane("security_investigator", "deliberator", {"model": "inherit"}, "agy", "inherit")
+    assert "banned" in str(exc_lane.value).lower()
 
-    cmd = client._cli_command("agy", "inherit", "hello")
-    assert "--model" in cmd and cmd[cmd.index("--model") + 1] != "inherit"
+    with pytest.raises(ValueError, match="inherit") as exc_cmd:
+        client._cli_command("agy", "inherit", "hello")
+    assert "banned" in str(exc_cmd.value).lower()
 
     # snake_case aliases
     roster = personas.load_effective_roster()

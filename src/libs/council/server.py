@@ -197,6 +197,7 @@ def _tool_schemas_canonical() -> list[dict[str, Any]]:
                 "record_ledger": bool_prop,
                 "ui_url": text_prop,
                 "session_id": text_prop,
+                "use_v2": bool_prop,
             },
             ["diff"],
         ),
@@ -222,6 +223,7 @@ def _tool_schemas_canonical() -> list[dict[str, Any]]:
                 "record_ledger": bool_prop,
                 "ui_url": text_prop,
                 "session_id": text_prop,
+                "use_v2": bool_prop,
             },
             ["action"],
         ),
@@ -378,6 +380,7 @@ def _call_tool_inprocess(name: str, args: dict[str, Any]) -> dict[str, Any]:
             record_ledger=kw.get("record_ledger", True),
             session_id=(kw.get("session_id") or "").strip(),
             ui_url=(kw.get("ui_url") or "").strip(),
+            use_v2=kw.get("use_v2"),
         ),
         "gate": lambda **kw: gate(
             kw.get("action", ""),
@@ -398,6 +401,7 @@ def _call_tool_inprocess(name: str, args: dict[str, Any]) -> dict[str, Any]:
             record_ledger=kw.get("record_ledger", True),
             session_id=(kw.get("session_id") or "").strip(),
             ui_url=(kw.get("ui_url") or "").strip(),
+            use_v2=kw.get("use_v2"),
         ),
         "preflight": lambda **kw: preflight(
             kw.get("action", ""),

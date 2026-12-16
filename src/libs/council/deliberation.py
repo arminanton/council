@@ -19,8 +19,10 @@ from pathlib import Path
 from typing import Any
 
 from . import deception, dossier, findings_registry, forensics, ledger, parsing, prompts, slop_scan
-from .client import call_model
+from .client import call_model, stateless_scope
 from .config import builder_model_name, load_config, model_family, resolve_budget_profile_models, runtime_provider
+
+_ORIGINAL_CALL_MODEL = call_model
 from .git_state import (
     _git,
     compute_git_state_hash,
@@ -77,11 +79,24 @@ def _stage0_autocheck_flag() -> str:
 
 
 def _stage0_cache_ttl() -> float:
-    raw = os.environ.get("COUNCIL_STAGE0_CACHE_TTL", "900").strip()
+    """Return explicit cache TTL in seconds if configured via COUNCIL_STAGE0_CACHE_TTL, else 0.0 (no arbitrary time expiry when git_state_hash matches)."""
+    if "COUNCIL_STAGE0_CACHE_TTL" not in os.environ:
+        return 0.0
+    raw = os.environ.get("COUNCIL_STAGE0_CACHE_TTL", "").strip()
+    if not raw or raw.lower() in {"0", "none", "off", "inf", "unlimited"}:
+        return 0.0
     try:
         return max(1.0, float(raw))
     except (TypeError, ValueError):
-        return 900.0
+        return 0.0
+
+
+def _recent_commit_window() -> int:
+    raw = os.environ.get("COUNCIL_RECENT_COMMIT_WINDOW", "3600").strip()
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return 3600
 
 
 def _diff_cap() -> int:
@@ -254,7 +269,7 @@ def _save_prepared_stage0(
                     cached_at = float(cached.get("_cached_at", 0) or 0)
                 except (TypeError, ValueError):
                     cached_at = 0.0
-                if cached_at > 0 and (now - cached_at) <= ttl:
+                if cached_at > 0 and (ttl <= 0 or (now - cached_at) <= ttl):
                     existing_omitted = cached
                 else:
                     _PREPARED_STAGE0.pop(omitted_key, None)
@@ -270,7 +285,7 @@ def _save_prepared_stage0(
                             cached_at = float(data.get("_cached_at", 0) or 0)
                         except (TypeError, ValueError):
                             cached_at = 0.0
-                        if cached_at > 0 and (now - cached_at) <= ttl:
+                        if cached_at > 0 and (ttl <= 0 or (now - cached_at) <= ttl):
                             existing_omitted = data
             except (OSError, ValueError):
                 existing_omitted = None
@@ -331,6 +346,8 @@ def _load_prepared_stage0(
             return False
         if cached_at <= 0:
             return False
+        if ttl <= 0:
+            return True
         return (now - cached_at) <= ttl
 
     for key in candidate_keys:
@@ -390,7 +407,9 @@ def _resolve_lane(persona: str, kind: str, meta: dict[str, Any], default_provide
     kind_key = "ARBITER" if kind == "arbiter" else "DELIBERATOR"
     prov = prov or _os.environ.get(f"COUNCIL_{kind_key}_PROVIDER", "").strip() or None
     mdl = mdl or _os.environ.get(f"COUNCIL_{kind_key}_MODEL", "").strip() or None
-    placeholders = {"", "offline", "offline-same-model", "default", "same-model", "auto", "inherit"}
+    if (mdl or "").strip().lower() == "inherit" or (default_model or "").strip().lower() == "inherit":
+        raise ValueError("Model 'inherit' is banned in Council v2.0; configure an explicit model ID.")
+    placeholders = {"", "offline", "offline-same-model", "default", "same-model", "auto"}
     if mdl and mdl.lower() in placeholders:
         mdl = None
     eff_prov = prov or default_provider
@@ -423,7 +442,8 @@ def _deliberator_output(
     user = prompts.deliberator_user(question, context=context, evidence_search=evidence_search)
     _ck_kw = {} if cancel_check is None else {"cancel_check": cancel_check}
     try:
-        response = call_model(system, user, provider=provider, model=model, max_tokens=max_tokens, **_ck_kw)
+        with stateless_scope(True):
+            response = call_model(system, user, provider=provider, model=model, max_tokens=max_tokens, **_ck_kw)
     except CouncilCancelled:
         raise  # cancellation must abort the whole run, not be recorded as a critic failure
     except Exception as exc:  # noqa: BLE001 — one critic failing must not abort the panel
@@ -449,10 +469,11 @@ def _deliberator_output(
         raw_text=response.text,
         parse_ok=parse_ok,
         valid_receipt_ids=valid_receipt_ids,
-        diff_files=diff_files,
+        diff_files=set(diff_files) if diff_files is not None else None,
         repo_root=repo_root,
     )
     record["backend_tokens"] = response.tokens
+    record["tool_calls"] = int(getattr(response, "tool_calls", 0) or 0)
     return record
 
 
@@ -570,7 +591,8 @@ def _arbiter_output(
     _ck_kw = {} if cancel_check is None else {"cancel_check": cancel_check}
     for _attempt in range(2):  # one retry — synthesis is the load-bearing pass
         try:
-            response = call_model(system, user, provider=provider, model=model, max_tokens=max_tokens, **_ck_kw)
+            with stateless_scope(True):
+                response = call_model(system, user, provider=provider, model=model, max_tokens=max_tokens, **_ck_kw)
             error = None
             break
         except CouncilCancelled:
@@ -593,6 +615,7 @@ def _arbiter_output(
     record["accuracy_ceiling_reason"] = reason
     record["confidence_cap"] = cap
     record["backend_tokens"] = response.tokens if response else 0
+    record["tool_calls"] = int(getattr(response, "tool_calls", 0) or 0) if response else 0
     if error and not response:
         record["error"] = error
         if not record.get("what_evidence_supports"):
@@ -936,6 +959,7 @@ def run_stage0_ground_truth(
     evidence_receipts: list[dict[str, Any]] | None = None,
     include_recent_commits: bool = False,
     ui_url: str = "",
+    base_ref: str = "",
 ) -> dict[str, Any]:
     """Deterministic Stage 0 ground-truth collector (fail-closed deception,
     real git diff, RH-1..RH-16 slop scan, autocheck runner, scoped receipt quality).
@@ -983,7 +1007,13 @@ def run_stage0_ground_truth(
         st_proc = _git(git_root, "status", "--porcelain", timeout=15.0)
         if st_proc is not None and st_proc.stdout:
             git_status_text = st_proc.stdout.decode("utf-8", errors="replace").strip()
-        diff_base = get_recent_commit_base(git_root, max_age_seconds=600) if include_recent_commits else ""
+        diff_base = ""
+        if (base_ref or "").strip():
+            ver_base = _git(git_root, "rev-parse", "--verify", base_ref.strip(), timeout=3.0)
+            if ver_base is not None and ver_base.returncode == 0:
+                diff_base = base_ref.strip()
+        elif include_recent_commits:
+            diff_base = get_recent_commit_base(git_root, max_age_seconds=_recent_commit_window())
         diff_proc = (
             _git(git_root, "diff", "--no-color", "--no-ext-diff", diff_base, timeout=20.0)
             if diff_base
@@ -2379,10 +2409,28 @@ def review_diff(
     record_ledger: bool = True,
     session_id: str = "",
     ui_url: str = "",
+    use_v2: bool | None = None,
 ) -> dict[str, Any]:
     resolved_panel = panel
     if resolved_panel is None and mode == "deep" and _panel_available("ceo_gate"):
         resolved_panel = "ceo_gate"
+    if use_v2 is True and stage0 and not diff.strip():
+        return run_council_v2(
+            objective or "Review code diff",
+            repo_path=workdir,
+            workdir=workdir,
+            context=objective,
+            files=files,
+            risk_level=risk_level,
+            panel=resolved_panel or "auto",
+            extra_personas=extra_personas,
+            arbiter_profile=arbiter_profile,
+            blind=blind,
+            evidence_receipts=evidence_receipts,
+            record_ledger=record_ledger,
+            session_id=session_id,
+            ui_url=ui_url,
+        )
     return run_council(
         f"Review diff for objective={objective}, files={files or []}, risk={risk_level}.",
         mode=mode,
@@ -2456,6 +2504,320 @@ def _panel_available(panel: str | None) -> bool:
         return False
 
 
+def format_gate_summary(result: dict[str, Any]) -> str:
+    """Format an honest, failure-explicit summary of a Council gate result.
+
+    Never labels a `deny` or blocker/forensic-error run as clean.
+    """
+    raw_arb = result.get("arbiter")
+    arb_d: dict[str, Any] = raw_arb if isinstance(raw_arb, dict) else {}
+    verdict = str(result.get("gate") or result.get("verdict") or arb_d.get("verdict") or "conditional").strip().lower()
+    conf = float(result.get("confidence", 0.0) or 0.0)
+    raw_meta = result.get("meta")
+    meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+    raw_s0 = result.get("stage0")
+    s0: dict[str, Any] = raw_s0 if isinstance(raw_s0, dict) else {}
+    blockers = list(s0.get("stage0_blockers") or [])
+    forensic_err = str(meta.get("forensic_error") or "").strip()
+    ceo_reason = str(meta.get("ceo_override_reason") or "").strip()
+    panel_name = str(meta.get("panel") or "?")
+    if verdict == "deny":
+        label = "BLOCKED / DENY"
+    elif verdict == "allow" and not blockers and not forensic_err:
+        label = "ALLOW"
+    else:
+        label = verdict.upper()
+    parts = [f"verdict={label} confidence={conf:.2f} panel={panel_name}"]
+    if ceo_reason:
+        parts.append(f"override={ceo_reason}")
+    if forensic_err:
+        parts.append(f"forensic_error={forensic_err}")
+    if blockers:
+        parts.append(f"stage0_blockers={blockers[:5]}")
+    return " | ".join(parts)
+
+
+def run_council_v2(
+    objective_or_action: str,
+    *,
+    repo_path: str | Path | None = None,
+    workdir: str | Path | None = None,
+    context: str = "",
+    files: list[str] | None = None,
+    risk_level: str = "medium",
+    panel: str = "auto",
+    extra_personas: list[str] | None = None,
+    arbiter_profile: str = "true_ceo",
+    blind: bool = True,
+    evidence_receipts: list[dict[str, Any]] | None = None,
+    record_ledger: bool = True,
+    session_id: str = "",
+    ui_url: str = "",
+    max_tokens: int = 2500,
+    on_phase=None,
+    cancel_check=None,
+    verdict_only: bool = False,
+    base_ref: str = "",
+) -> dict[str, Any]:
+    """Unified 4-stage Council v2.0 pipeline (Stage 0 -> Stage 1 -> Stage 2 -> Stage 2.5 -> Stage 3)."""
+    _phase = on_phase if callable(on_phase) else (lambda *_a, **_k: None)
+    _ck = cancel_check if callable(cancel_check) else None
+    if _ck is None or on_phase is None:
+        _active = current_run()
+        if _active is not None:
+            if _ck is None:
+                _ck = _active.checkpoint
+            if on_phase is None:
+                _phase = _active.set_phase
+
+    eff_repo_input = str(repo_path or workdir or _resolve_stage0_workdir(None) or os.getcwd())
+    cfg = load_config()
+    provider, model = runtime_provider(cfg)
+    if (model or "").strip().lower() == "inherit":
+        raise ValueError("Model 'inherit' is banned in Council v2.0; configure an explicit model ID.")
+    roster = load_effective_roster()
+    profile_models = resolve_budget_profile_models()
+    placeholders = {"", "default", "auto", "offline", "offline-same-model", "same-model"}
+    if provider == "offline":
+        delib_model = model
+        verif_model = model
+        arb_model = model
+    else:
+        eff_base_model = "" if (model or "").strip().lower() in placeholders else model
+        delib_model = os.environ.get("COUNCIL_DELIBERATOR_MODEL", "").strip() or eff_base_model or profile_models["deliberator"]
+        verif_model = os.environ.get("COUNCIL_VERIFIER_MODEL", "").strip() or profile_models["verifier"]
+        arb_model = os.environ.get("COUNCIL_ARBITER_MODEL", "").strip() or profile_models["arbiter"]
+
+    _phase("stage0")
+    env = prepare_blind_envelope(
+        repo_path=eff_repo_input,
+        spec=objective_or_action,
+        action=objective_or_action,
+        workdir=eff_repo_input,
+        panel=panel,
+        extra_personas=extra_personas,
+        arbiter_profile=arbiter_profile,
+        context=context,
+        files=files,
+        risk_level=risk_level,
+        blind=blind,
+        evidence_receipts=evidence_receipts,
+        session_id=session_id,
+        ui_url=ui_url,
+        base_ref=base_ref,
+    )
+    stage0_report = env["stage0_report"]
+    git_state_hash = str(env.get("git_state_hash") or "")
+    deliberator_context = str(env.get("deliberator_context") or "")
+    valid_receipt_ids = {str(r) for r in (env.get("valid_receipt_ids") or []) if str(r).strip()}
+    diff_files_list = list(env.get("diff_files") or [])
+    personas_list = list(env.get("personas") or [])
+    resolved_panel = str(env.get("panel") or panel)
+    run_id = str(env.get("run_id") or "")
+    run_dir = str(env.get("run_dir") or "")
+
+    _phase(f"deliberating:{provider}/{delib_model}")
+    deliberations = _run_deliberators(
+        personas_list,
+        roster,
+        objective_or_action,
+        context=deliberator_context,
+        provider=provider,
+        model=delib_model,
+        evidence_search=False,
+        max_tokens=max_tokens,
+        cancel_check=_ck,
+        valid_receipt_ids=valid_receipt_ids,
+        diff_files=diff_files_list,
+        repo_root=env["repo_path"],
+    )
+    failures = [d for d in deliberations if d.get("error")]
+    if failures and len(failures) == len(deliberations):
+        raise CouncilBackendUnavailable(
+            "All Council v2.0 deliberators failed (backend unavailable): "
+            + "; ".join(str(d.get("error"))[:120] for d in failures),
+            attempts=len(failures),
+            last_error="; ".join(str(d.get("error"))[:120] for d in failures[:3]),
+        )
+
+    verifier_result: dict[str, Any] | None = None
+    try:
+        from . import verifier_agent as _va
+
+        delib_errors = [d for d in deliberations if d.get("error")]
+        if _va.verification_enabled(provider, "deep") and not delib_errors:
+            brief = _va.build_brief(objective_or_action, deliberations)
+            if brief:
+                _phase("verifying")
+                verifier_result = _va.run_verification(
+                    objective_or_action,
+                    deliberations,
+                    provider=provider,
+                    model=verif_model,
+                    context=deliberator_context,
+                    workdir=env["repo_path"],
+                    mode="deep",
+                    cancel_check=_ck,
+                )
+                if verifier_result.get("ran") and verifier_result.get("findings"):
+                    ctx_by_persona: dict[str, str] = {}
+                    for d in deliberations:
+                        pid = str(d.get("persona") or d.get("role") or "")
+                        if not pid:
+                            continue
+                        mine = _va.findings_for_persona(verifier_result, pid)
+                        if mine:
+                            mine_receipts = [
+                                {
+                                    "criterion_id": f.get("label", ""),
+                                    "command": f.get("command", ""),
+                                    "status": f.get("status", "unverified"),
+                                    "exit_code": 0 if f.get("status") == "pass" else (1 if f.get("status") == "fail" else None),
+                                    ("stdout_tail" if f.get("status") == "pass" else "stderr_tail"): f.get("detail", ""),
+                                }
+                                for f in mine
+                            ]
+                            pblock, _pq, _ps = _format_receipts(mine_receipts)
+                            if pblock:
+                                ctx_by_persona[pid] = f"{deliberator_context}\n\n[Findings for your specific concerns]\n{pblock}"
+                    if ctx_by_persona:
+                        _phase(f"re-deliberating:{provider}/{delib_model}")
+                        deliberations = _run_deliberators(
+                            personas_list,
+                            roster,
+                            objective_or_action,
+                            context=deliberator_context,
+                            provider=provider,
+                            model=delib_model,
+                            evidence_search=False,
+                            max_tokens=max_tokens,
+                            cancel_check=_ck,
+                            context_by_persona=ctx_by_persona,
+                            valid_receipt_ids=valid_receipt_ids,
+                            diff_files=diff_files_list,
+                            repo_root=env["repo_path"],
+                        )
+            else:
+                verifier_result = {
+                    "ran": False,
+                    "provider": provider,
+                    "strategy": "none",
+                    "brief": [],
+                    "findings": [],
+                    "receipts": [],
+                    "verification_incomplete": False,
+                    "error": "",
+                    "verification_skipped_reason": "empty_brief",
+                }
+        else:
+            verifier_result = {
+                "ran": False,
+                "provider": provider,
+                "strategy": "none",
+                "brief": [],
+                "findings": [],
+                "receipts": [],
+                "verification_incomplete": False,
+                "error": "",
+                "verification_skipped_reason": "deliberator_errors" if delib_errors else "verification_disabled",
+            }
+    except CouncilCancelled:
+        raise
+    except Exception as exc:
+        logger.warning("run_council_v2 Stage 2 verification failed unexpectedly: %s", exc, exc_info=True)
+        verifier_result = {
+            "ran": False,
+            "provider": provider,
+            "strategy": "error",
+            "brief": [],
+            "findings": [],
+            "receipts": [],
+            "verification_incomplete": True,
+            "error": str(exc)[:200],
+            "verification_skipped_reason": "verifier_exception",
+        }
+
+    _phase("forensics")
+    v_log_path = verifier_result.get("log_path") if isinstance(verifier_result, dict) else None
+    forensics_res = forensics.audit_critics_and_verifier(
+        deliberations=deliberations,
+        repo_root=env["repo_path"],
+        stage0_report=stage0_report,
+        verifier_result=verifier_result,
+        verifier_log_path=v_log_path,
+    )
+    critic_session_audits = forensics_res["critic_session_audits"]
+
+    _phase(f"arbiter:{provider}/{arb_model}")
+    arb_persona = str((env.get("arbiter_brief") or {}).get("persona") or "arbiter")
+    arb_meta = roster.personas.get(arb_persona, {}) if hasattr(roster, "personas") else {}
+    evidence_quality = float(stage0_report.get("receipt_quality", 0.0) or 0.0)
+    arbiter_raw = _arbiter_output(
+        objective_or_action,
+        deliberations,
+        provider=provider,
+        model=arb_model,
+        evidence_search=False,
+        max_tokens=max_tokens,
+        cancel_check=_ck,
+        evidence_quality=evidence_quality,
+        arbiter_persona=arb_persona,
+        arbiter_meta=arb_meta,
+        arbiter_profile=arbiter_profile,
+        strict_sources=True,
+    )
+
+    res = adjudicate_verdicts(
+        repo_path=env["repo_path"],
+        git_state_hash=git_state_hash,
+        stage0_report=stage0_report,
+        critic_verdicts=deliberations,
+        arbiter_verdict=arbiter_raw,
+        critic_session_audits=critic_session_audits,
+        workdir=env["repo_path"],
+        spec=objective_or_action,
+        action=objective_or_action,
+        panel=resolved_panel,
+        extra_personas=extra_personas,
+        arbiter_profile=arbiter_profile,
+        expected_personas=personas_list,
+        risk_level=risk_level,
+        record_ledger=record_ledger,
+        session_id=session_id,
+        ui_url=ui_url,
+        context=context,
+        files=files,
+        evidence_receipts=evidence_receipts,
+        verifier_result=verifier_result,
+        run_id=run_id,
+    )
+    res["gate"] = res["verdict"]
+    res["risk_level_normalized"] = str(risk_level or "medium").strip().lower()
+    res["meta"]["pipeline"] = "council_v2"
+    res["meta"]["provider"] = provider
+    res["meta"]["model"] = delib_model
+    res["meta"]["arbiter_model"] = arb_model
+    res["meta"]["verifier_model"] = verif_model
+    res["meta"]["run_id"] = run_id
+    res["meta"]["run_dir"] = run_dir
+    if verifier_result is not None:
+        res["verification"] = {
+            "ran": bool(verifier_result.get("ran", False)),
+            "strategy": verifier_result.get("strategy", ""),
+            "brief": verifier_result.get("brief", []),
+            "findings": verifier_result.get("findings", []),
+            "error": verifier_result.get("error", ""),
+            "verification_incomplete": bool(verifier_result.get("verification_incomplete", False)),
+            "verification_skipped_reason": verifier_result.get("verification_skipped_reason", ""),
+        }
+        res["meta"]["verification_ran"] = bool(verifier_result.get("ran", False))
+        if verifier_result.get("verification_skipped_reason"):
+            res["meta"]["verification_skipped_reason"] = verifier_result["verification_skipped_reason"]
+    if verdict_only:
+        return _compact_verdict(res)
+    return res
+
+
 def gate(
     action: str,
     *,
@@ -2477,6 +2839,7 @@ def gate(
     record_ledger: bool = True,
     session_id: str = "",
     ui_url: str = "",
+    use_v2: bool | None = None,
 ) -> dict[str, Any]:
     normalized = str(risk_level or "medium").strip().lower()
     env_mode, env_peer, env_panel = _gate_rigor(default_mode="deep")
@@ -2497,6 +2860,41 @@ def gate(
             eff_panel = panels_obj.presets[eff_panel]
         elif eff_panel in getattr(panels_obj, "modes", {}):
             eff_panel = panels_obj.modes[eff_panel]
+
+    eff_prov, _ = runtime_provider(load_config())
+    v2_env_on = os.environ.get("COUNCIL_V2_PIPELINE", "1").strip().lower() not in {"0", "false", "no", "off"}
+    has_wd = (workdir or _resolve_stage0_workdir(None)) is not None
+    auto_v2 = (
+        use_v2 is True
+        or (
+            use_v2 is None
+            and v2_env_on
+            and eff_prov != "offline"
+            and call_model is _ORIGINAL_CALL_MODEL
+            and stage0
+            and has_wd
+            and not diff.strip()
+            and eff_mode == "deep"
+        )
+    )
+    if auto_v2:
+        return run_council_v2(
+            action,
+            repo_path=workdir,
+            workdir=workdir,
+            context=context,
+            files=files,
+            risk_level=normalized,
+            panel=eff_panel or "auto",
+            extra_personas=extra_personas,
+            arbiter_profile=arbiter_profile,
+            blind=blind,
+            evidence_receipts=evidence_receipts,
+            record_ledger=record_ledger,
+            session_id=session_id,
+            ui_url=ui_url,
+            verdict_only=verdict_only,
+        )
 
     result = run_council(
         f"Safety gate action={action}, risk={normalized}",
@@ -2627,6 +3025,56 @@ def preflight(
     return result
 
 
+def _save_run_stage0_snapshot(
+    run_dir: Path,
+    stage0_data: dict[str, Any],
+    dossier_markdown: str,
+) -> None:
+    """Persist immutable per-run Stage 0 JSON and Ground-Truth Dossier markdown."""
+    for fname, body in (
+        ("stage0.json", json.dumps(stage0_data, ensure_ascii=False, indent=2, default=str)),
+        ("dossier.md", dossier_markdown),
+    ):
+        target = run_dir / fname
+        tmp_path: Path | None = None
+        try:
+            fd, raw_tmp = tempfile.mkstemp(prefix=f".{fname}.", suffix=".tmp", dir=str(run_dir))
+            tmp_path = Path(raw_tmp)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(body)
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, target)
+            tmp_path = None
+        except OSError as exc:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+            logger.debug("Failed saving immutable run artifact %s (%s)", target, exc)
+
+
+def _load_run_artifact_stage0(eff_repo: str, run_id: str, expected_hash: str) -> dict[str, Any] | None:
+    clean_rid = (run_id or "").strip()
+    if not clean_rid or not re.fullmatch(r"[A-Za-z0-9_.-]+", clean_rid):
+        return None
+    runs_dir = ledger.project_ledger_dir(eff_repo) / "runs"
+    if not runs_dir.is_dir():
+        return None
+    for cand in sorted(runs_dir.glob(f"*/*-{clean_rid}/stage0.json"), reverse=True):
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if str(data.get("_run_id") or "") != clean_rid:
+            continue
+        if expected_hash:
+            stored_hash = str(data.get("git_state_hash") or data.get("_nongit_hash") or "").strip()
+            if stored_hash != expected_hash:
+                return None
+        return copy.deepcopy(data)
+    return None
+
+
 def prepare_blind_envelope(
     repo_path: str = "",
     spec: str = "",
@@ -2643,6 +3091,7 @@ def prepare_blind_envelope(
     evidence_receipts: list[dict[str, Any]] | None = None,
     session_id: str = "",
     ui_url: str = "",
+    base_ref: str = "",
 ) -> dict[str, Any]:
     """Run Stage 0 ground-truth checks and emit blind envelopes + persona briefs
     for parallel native subagent reviewers (zero extra CLI subprocesses).
@@ -2724,6 +3173,7 @@ def prepare_blind_envelope(
                 evidence_receipts=evidence_receipts,
                 include_recent_commits=True,
                 ui_url=ui_url,
+                base_ref=base_ref,
             )
             stage0_data["git_state_hash"] = ""
             blockers = list(stage0_data.get("stage0_blockers") or [])
@@ -2744,6 +3194,7 @@ def prepare_blind_envelope(
                 evidence_receipts=evidence_receipts,
                 include_recent_commits=True,
                 ui_url=ui_url,
+                base_ref=base_ref,
             )
             post_git_hash = compute_git_state_hash(resolved_root)
             effective_hash = post_git_hash
@@ -2804,9 +3255,15 @@ def prepare_blind_envelope(
             arbiter_profile=arbiter_profile,
         )
 
+    run_id = uuid.uuid4().hex[:8]
+    run_dir = ledger.create_run_artifact_dir(eff_repo, session_id=eff_sid, run_id=run_id)
     stage0_data["_resolved_panel"] = selected.name
     stage0_data["_expected_personas"] = [str(p).strip().lower() for p in selected.deliberators if str(p).strip()]
     stage0_data["_spec"] = eff_spec
+    stage0_data["_run_id"] = run_id
+    stage0_data["_run_dir"] = str(run_dir)
+    if resolved_root is None and cache_save_hash:
+        stage0_data["_nongit_hash"] = cache_save_hash
     if stage0_ok_for_cache and cache_save_hash:
         _save_prepared_stage0(
             eff_repo,
@@ -2907,6 +3364,7 @@ def prepare_blind_envelope(
         full_diff_path=str(stage0_data.get("full_diff_path") or ""),
         diff_files=list(stage0_data.get("diff_files") or []),
     )
+    _save_run_stage0_snapshot(run_dir, stage0_data, deliberator_context)
 
     persona_briefs: list[dict[str, Any]] = []
     for pname in selected.deliberators:
@@ -2942,20 +3400,17 @@ def prepare_blind_envelope(
         "arbiter_contract_instructions": prompts._ARBITER_CONTRACT,
         "session_forensics_required": True,
         "session_forensics_directive": (
-            "MANDATORY: Inspect BOTH every critic's final JSON verdict AND every critic's full session log "
-            "(transcript.jsonl / transcript_full.jsonl, read end-to-end with zero grep/regex shortcuts; use parallel read-only forensic readers when >6 critics) "
-            "before returning {arbiter_verdict, critic_session_audits}. Classify each critic's forensic_audit status "
-            "(CLEAN | MINOR_CITATION_SLIP | TOOL_ERROR | LAZY_NO_READ | FABRICATED_CITATION | TIMED_OUT), where "
-            "MINOR_CITATION_SLIP (session_ok=true, reliability='medium') is for minor off-by-N line or formatting slips on "
-            "non-blocking observations and FABRICATED_CITATION (session_ok=false, reliability='low') is for invented files/symbols/quotes "
-            "or ungrounded blockers. Flag dropped defects/fabricated citations/unread files/stop-hook failures/truncated steps, "
-            "and reconcile EVERY critic finding in finding_dispositions "
+            "MANDATORY: Stage 2.5 deterministic 0-token forensics automatically validates every critic's "
+            "file:line citations, evidence quotes, Stage 0 receipt counts, and Stage 2 verifier manifests / transcript logs "
+            "(including transcript.jsonl / transcript_full.jsonl when critic_session_audits are supplied). "
+            "Do NOT spawn subagents or attempt tool calls; "
+            "evaluate every critic's final JSON verdict, Stage 2 verifier_result, and the Ground-Truth Dossier directly "
+            "to produce arbiter_verdict. Flag dropped defects/fabricated citations/unread files, "
+            "reconcile EVERY critic finding in finding_dispositions "
             "(CONFIRMED_BLOCKER | CONFIRMED_WARNING | FALSE_POSITIVE_WITH_EVIDENCE | OUT_OF_SCOPE_LOGGED) plus dropped_bugs "
-            "({file, lines, source_critic, summary}) and fix_plan. "
-            "Each critic_session_audits entry MUST include keys {'persona', 'reliability', 'status', 'session_ok', 'flaws'} "
-            "where reliability is one of {'high'|'medium'|'low'} ('high'/'medium' pass; 'low' fails), status is CLEAN or an explicit failure code, and session_ok is boolean true/false. "
-            "Note: arbiter_contract_instructions defines the exact schema of the nested arbiter_verdict object inside the top-level "
-            "{'arbiter_verdict': {...}, 'critic_session_audits': [...]} JSON response."
+            "({file, lines, source_critic, summary}), fix_plan, and autonomous_decisions. "
+            "If supplying critic_session_audits directly, each entry MUST include {'persona', 'reliability', 'status', 'session_ok', 'flaws'} "
+            "where reliability is in {'high','medium','low'} and status is CLEAN|MINOR_CITATION_SLIP|TOOL_ERROR|LAZY_NO_READ|FABRICATED_CITATION|TIMED_OUT."
         ),
         "deliberator_context": deliberator_context,
         "required_keys": list(ARBITER_KEYS),
@@ -2966,6 +3421,8 @@ def prepare_blind_envelope(
         "brand": "The Council",
         "repo_path": eff_repo,
         "session_id": eff_sid,
+        "run_id": run_id,
+        "run_dir": str(run_dir),
         "git_state_hash": effective_hash,
         "panel": selected.name,
         "personas": list(selected.deliberators),
@@ -2982,12 +3439,11 @@ def prepare_blind_envelope(
         "persona_briefs": persona_briefs,
         "arbiter_brief": arbiter_brief,
         "instructions": (
-            "Invoke parallel subagents (one per entry in persona_briefs) returning strict JSON "
+            "Invoke stateless Stage 1 reviewers (one per entry in persona_briefs) returning strict JSON "
             "matching DELIBERATOR_CONTRACT, run mandatory Stage 2 verification whenever critics emit "
-            "verification_requests, invoke the arbiter subagent with arbiter_brief, the critic outputs, "
-            "Stage 2 verifier_result, AND every critic's exact transcript.jsonl / transcript_full.jsonl paths "
-            "to perform full session-log forensic review (returning arbiter_verdict and critic_session_audits), "
-            "and finally call adjudicate_verdicts passing verifier_result."
+            "verification_requests, invoke the stateless Stage 3 True-CEO arbiter with arbiter_brief + critic outputs + "
+            "Stage 2 verifier_result, and call adjudicate_verdicts passing run_id and verifier_result "
+            "(Stage 2.5 deterministic 0-token forensics runs automatically inside adjudicate_verdicts)."
         ),
     }
 
@@ -3015,11 +3471,16 @@ def adjudicate_verdicts(
     files: list[str] | None = None,
     evidence_receipts: list[dict[str, Any]] | None = None,
     verifier_result: dict[str, Any] | None = None,
+    run_id: str = "",
 ) -> dict[str, Any]:
     """Deterministically validate grounded citations, audit sycophancy, enforce
     True-CEO veto coercion, and record the verified verdict + git_state_hash.
     """
     eff_sid = _effective_session_id(session_id)
+    eff_run_id = (
+        run_id
+        or (str(stage0_report.get("_run_id") or stage0_report.get("run_id") or "") if isinstance(stage0_report, dict) else "")
+    ).strip()
     eff_input_repo = (repo_path or "").strip() or (workdir or "").strip()
     if not eff_input_repo:
         raise ValueError("repo_path (or workdir) is required")
@@ -3046,8 +3507,9 @@ def adjudicate_verdicts(
             lookup_panel = _panels_obj.presets[lookup_panel]
         elif lookup_panel in getattr(_panels_obj, "modes", {}):
             lookup_panel = _panels_obj.modes[lookup_panel]
-    cached_stage0 = (
-        _load_prepared_stage0(
+    cached_stage0 = _load_run_artifact_stage0(eff_repo, eff_run_id, cache_key) if eff_run_id else None
+    if cached_stage0 is None and cache_key:
+        cached_stage0 = _load_prepared_stage0(
             eff_repo,
             cache_key,
             spec=lookup_spec,
@@ -3057,9 +3519,6 @@ def adjudicate_verdicts(
             ui_url=ui_url,
             extra_personas=extra_personas,
         )
-        if cache_key
-        else None
-    )
     if cached_stage0 is not None:
         stage0_data = copy.deepcopy(cached_stage0)
         if stale_git_state:
@@ -3069,6 +3528,17 @@ def adjudicate_verdicts(
             stage0_data["stage0_blockers"] = blockers
             stage0_data["stage0_all_passed"] = False
             stage0_data["receipt_quality"] = 0.0
+    elif eff_run_id:
+        stage0_data = dict(stage0_report or {})
+        blockers = list(stage0_data.get("stage0_blockers") or [])
+        if "stage0_cache_miss" not in blockers:
+            blockers.append("stage0_cache_miss")
+        base_tag = "stale_git_state" if resolved_root is not None else "unverified_stage0_report"
+        if (stale_git_state or resolved_root is None) and base_tag not in blockers:
+            blockers.append(base_tag)
+        stage0_data["stage0_blockers"] = blockers
+        stage0_data["stage0_all_passed"] = False
+        stage0_data["receipt_quality"] = 0.0
     elif resolved_root is not None and not stale_git_state:
         stage0_data = run_stage0_ground_truth(
             workdir=eff_repo,

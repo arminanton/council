@@ -331,7 +331,7 @@ def compute_git_state_hash(repo_path: str | Path) -> str:
     return h.hexdigest()
 
 
-def get_recent_commit_base(repo_path: str | Path, max_age_seconds: int = 600) -> str:
+def get_recent_commit_base(repo_path: str | Path, max_age_seconds: int = 3600) -> str:
     """Return the base ref/SHA prior to consecutive recent first-parent commits within ``max_age_seconds``, or ``""``."""
     root = resolve_git_root(repo_path)
     if not root:
@@ -368,12 +368,21 @@ def get_recent_commit_base(repo_path: str | Path, max_age_seconds: int = 600) ->
     return empty_sha or "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
-def get_recent_commit_diff(repo_path: str | Path, max_age_seconds: int = 600) -> tuple[str, list[str]]:
-    """If ``HEAD`` was committed within ``max_age_seconds``, return ``(diff_text, files)`` across the consecutive recent-commit window."""
+def get_recent_commit_diff(
+    repo_path: str | Path,
+    max_age_seconds: int = 3600,
+    *,
+    base_ref: str = "",
+) -> tuple[str, list[str]]:
+    """If ``base_ref`` is given or ``HEAD`` was committed within ``max_age_seconds``, return ``(diff_text, files)``."""
     root = resolve_git_root(repo_path)
     if not root:
         return "", []
-    base = get_recent_commit_base(root, max_age_seconds=max_age_seconds)
+    if (base_ref or "").strip():
+        ver = _git(root, "rev-parse", "--verify", base_ref.strip(), timeout=3.0)
+        base = base_ref.strip() if (ver is not None and ver.returncode == 0) else ""
+    else:
+        base = get_recent_commit_base(root, max_age_seconds=max_age_seconds)
     if not base:
         return "", []
     diff_proc = _git(root, "diff", f"{base}..HEAD", "--no-color", "--no-ext-diff", timeout=5.0)

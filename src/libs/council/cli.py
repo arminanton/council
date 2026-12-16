@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .deliberation import decision, evaluate, gate, preflight, review_claim, review_diff, review_plan, run_council
+from .deliberation import decision, evaluate, format_gate_summary, gate, preflight, review_claim, review_diff, review_plan, run_council
 from .paths import bootstrap_config, get_paths
 from .resources import resolve_resource_report
 
@@ -157,6 +157,7 @@ def _emit(result: dict[str, Any], as_json: bool) -> None:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         print(result.get("gate") or result.get("verdict") or result.get("arbiter", {}).get("verdict", "conditional"))
+        print(format_gate_summary(result))
         print(json.dumps(result.get("meta", {}), ensure_ascii=False, indent=2))
 
 
