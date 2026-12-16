@@ -191,32 +191,47 @@ def _check_quote_against_file(
     if _normalize_code_ws(q) in _normalize_code_ws(full_text):
         return "minor_slip", f"quote found elsewhere in {rel_file} (multiline/delimiter whitespace collapsed vs {line_spec})"
 
-    # Support ellipsis-joined quotes (`...` or `\u2026`): verify ordered presence of segments in target file
+    # Support ellipsis-joined quotes (`...` or `\u2026`): verify ordered presence of >=6-char segments within bounded proximity
     if "..." in q or "\u2026" in q:
-        norm_full_code = _normalize_code_ws(full_text)
         ellipsis_parts = [p.strip() for p in re.split(r"\.\.\.|\u2026", q) if p.strip()]
-        sig_parts = [p for p in ellipsis_parts if len(p) >= 4] or ellipsis_parts
-        if sig_parts:
+        if ellipsis_parts and all(len("".join(p.split())) >= 6 for p in ellipsis_parts):
+            bound_lines = lines[max(0, start_ln - 18) : min(total, end_ln + 68)] if start_ln > 1 or end_ln < total else lines
+            bound_text = "\n".join(bound_lines)
+            norm_bound = _normalize_code_ws(bound_text)
             pos = 0
+            first_idx = -1
+            last_end = 0
             all_found = True
-            for part in sig_parts:
+            for part in ellipsis_parts:
                 np = _normalize_code_ws(part)
-                idx = norm_full_code.find(np, pos)
+                idx = norm_bound.find(np, pos)
                 if idx == -1:
                     all_found = False
                     break
-                pos = idx + len(np)
-            if all_found:
+                if first_idx == -1:
+                    first_idx = idx
+                last_end = idx + len(np)
+                pos = last_end
+            if all_found and first_idx != -1 and (last_end - first_idx) <= 4000:
                 return "minor_slip", f"ellipsis-joined quote verified in {rel_file} (vs {line_spec})"
 
     return "fabricated", f"quote not found in {rel_file}: {q[:80]!r}"
 
 
+_BINARY_TRUNC_RE = re.compile(r"<truncated\s+\d+\s+bytes>", re.IGNORECASE)
+
+
 def _extract_stage0_counts(stage0_report: dict[str, Any]) -> tuple[set[int], set[int]]:
+    from . import deliberation as _delib
+
     passed_nums: set[int] = set()
     skipped_nums: set[int] = set()
     for r in stage0_report.get("receipts") or []:
         if not isinstance(r, dict):
+            continue
+        if r.get("trusted") is False:
+            continue
+        if _delib._classify_receipt_category(r) != "test":
             continue
         blob = f"{r.get('stdout_tail', '')}\n{r.get('stderr_tail', '')}"
         for m in _TEST_COUNT_RE.finditer(blob):
@@ -834,6 +849,12 @@ def audit_verifier_manifest(
         elif lp.is_file():
             has_valid_header, extracted = _inspect_private_log(lp, provider=provider)
             searchable_log = _normalize_ws(extracted) if extracted else ""
+            try:
+                raw_log_txt = lp.read_text(encoding="utf-8", errors="replace")
+                if _BINARY_TRUNC_RE.search(raw_log_txt):
+                    issues.append("Verifier log contains binary <truncated N bytes> marker")
+            except OSError:
+                pass
 
     raw_manifest = verifier_result.get("manifest")
     if raw_manifest is not None and not isinstance(raw_manifest, list):
@@ -1008,6 +1029,12 @@ def audit_critics_and_verifier(
             reliability = "low"
             session_ok = False
             flaws.append("critic returned schema-invalid or unparseable JSON")
+
+        if d.get("prompt_truncated") or _BINARY_TRUNC_RE.search(str(d.get("claim") or "")):
+            status = "TOOL_ERROR"
+            reliability = "low"
+            session_ok = False
+            flaws.append("binary_prompt_truncation_detected: agy <truncated N bytes> marker triggered")
 
         raw_tc = d.get("tool_calls")
         if raw_tc is not None and int(raw_tc or 0) > 0:

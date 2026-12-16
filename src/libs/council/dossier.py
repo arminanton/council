@@ -284,3 +284,163 @@ def build_ground_truth_dossier(
         "truncated": truncated,
         "sha256": digest,
     }
+
+
+def prompt_max_chars(provider: str = "agy") -> int:
+    """Return the prompt character budget before Adaptive Diff Sharding engages."""
+    p = (provider or "").strip().lower()
+    default_cap = 165_000 if p in {"agy", "antigravity"} else 120_000
+    raw = os.environ.get("COUNCIL_PROMPT_MAX_CHARS", "").strip()
+    if not raw:
+        return default_cap
+    try:
+        val = int(raw)
+    except ValueError:
+        return default_cap
+    if val <= 0:
+        if os.environ.get("COUNCIL_ALLOW_UNBOUNDED", "").strip().lower() in {"1", "true", "yes"}:
+            return 10_000_000
+        raise ValueError("COUNCIL_PROMPT_MAX_CHARS must be > 0 unless COUNCIL_ALLOW_UNBOUNDED=1")
+    return val
+
+
+def _extract_diff_block_file(block: str) -> str:
+    for line in block.splitlines()[:10]:
+        if line.startswith("+++ b/"):
+            return line[6:].strip()
+        if line.startswith("--- a/"):
+            return line[6:].strip()
+        if line.startswith("diff --git "):
+            parts = line.split()
+            if len(parts) >= 4 and parts[3].startswith("b/"):
+                return parts[3][2:]
+    return ""
+
+
+def _split_file_block_by_hunks(file_block: str, max_chars: int) -> list[str]:
+    """Split a single-file unified diff block on @@ hunk boundaries, then line boundaries if needed."""
+    lines = file_block.splitlines(keepends=True)
+    header_lines: list[str] = []
+    hunks: list[list[str]] = []
+    cur_hunk: list[str] | None = None
+    for ln in lines:
+        if ln.startswith("@@ "):
+            if cur_hunk is not None:
+                hunks.append(cur_hunk)
+            cur_hunk = [ln]
+        elif cur_hunk is None:
+            header_lines.append(ln)
+        else:
+            cur_hunk.append(ln)
+    if cur_hunk is not None:
+        hunks.append(cur_hunk)
+
+    header = "".join(header_lines)
+    if not hunks:
+        if len(file_block) <= max_chars:
+            return [file_block]
+        # Pure binary/header block: split by lines cleanly
+        out: list[str] = []
+        buf = ""
+        for ln in lines:
+            if len(buf) + len(ln) > max_chars and buf:
+                out.append(buf)
+                buf = ""
+            buf += ln
+        if buf:
+            out.append(buf)
+        return out or [file_block]
+
+    # Normalize huge single hunks into sub-hunks by lines with header+hunk continuation
+    expanded_hunks: list[str] = []
+    for h_lines in hunks:
+        h_text = "".join(h_lines)
+        if len(header) + len(h_text) <= max_chars:
+            expanded_hunks.append(h_text)
+            continue
+        h_head = h_lines[0]
+        cont_head = h_head.rstrip("\r\n") + " (shard continuation)\n"
+        body_budget = max(512, max_chars - len(header) - len(cont_head) - 16)
+        cur_chunk: list[str] = []
+        cur_len = 0
+        first = True
+        for bln in h_lines[1:]:
+            if cur_chunk and cur_len + len(bln) > body_budget:
+                prefix = h_head if first else cont_head
+                expanded_hunks.append(prefix + "".join(cur_chunk))
+                cur_chunk = []
+                cur_len = 0
+                first = False
+            cur_chunk.append(bln)
+            cur_len += len(bln)
+        if cur_chunk:
+            prefix = h_head if first else cont_head
+            expanded_hunks.append(prefix + "".join(cur_chunk))
+
+    pieces: list[str] = []
+    cur = header
+    for h_txt in expanded_hunks:
+        if cur != header and len(cur) + len(h_txt) > max_chars:
+            pieces.append(cur)
+            cur = header + h_txt
+        else:
+            cur += h_txt
+    if cur != header or not pieces:
+        pieces.append(cur)
+    return pieces
+
+
+def split_diff_into_shards(
+    full_diff: str,
+    *,
+    max_shard_diff_chars: int = 85_000,
+) -> list[dict[str, Any]]:
+    """Split a unified diff across file, hunk, and line boundaries with 100% coverage."""
+    text = full_diff or ""
+    if not text.strip():
+        return []
+    cap = max(1024, int(max_shard_diff_chars))
+    if len(text) <= cap:
+        files = [f for f in dict.fromkeys(_extract_diff_block_file(b) for b in re.split(r"(?=^diff --git )", text, flags=re.M) if b.strip()) if f]
+        return [{"index": 1, "total": 1, "diff": text, "files": files}]
+
+    raw_blocks = [b for b in re.split(r"(?=^diff --git )", text, flags=re.M) if b]
+    if not raw_blocks:
+        raw_blocks = [text]
+
+    unit_blocks: list[tuple[str, str]] = []
+    for blk in raw_blocks:
+        fname = _extract_diff_block_file(blk)
+        if len(blk) <= cap:
+            unit_blocks.append((fname, blk))
+        else:
+            for piece in _split_file_block_by_hunks(blk, cap):
+                unit_blocks.append((fname, piece))
+
+    packed: list[tuple[list[str], list[str]]] = []
+    cur_parts: list[str] = []
+    cur_files: list[str] = []
+    cur_len = 0
+    for fname, piece in unit_blocks:
+        if cur_parts and cur_len + len(piece) > cap:
+            packed.append((cur_parts, cur_files))
+            cur_parts = []
+            cur_files = []
+            cur_len = 0
+        cur_parts.append(piece)
+        cur_len += len(piece)
+        if fname and fname not in cur_files:
+            cur_files.append(fname)
+    if cur_parts:
+        packed.append((cur_parts, cur_files))
+
+    total = len(packed)
+    return [
+        {
+            "index": idx,
+            "total": total,
+            "diff": "".join(parts),
+            "files": files,
+        }
+        for idx, (parts, files) in enumerate(packed, 1)
+    ]

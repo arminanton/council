@@ -80,11 +80,27 @@ def create_run_artifact_dir(
     return out
 
 
+def _chmod_private_dir(path: Path) -> None:
+    try:
+        os.chmod(str(path), 0o700)
+    except OSError:
+        pass
+
+
+def _chmod_private_file(path: Path) -> None:
+    try:
+        if path.is_file():
+            os.chmod(str(path), 0o600)
+    except OSError:
+        pass
+
+
 def _update_index(base_dir: Path, project_root: str, proj_dir: Path) -> None:
     if not project_root:
         return
     idx_path = base_dir / "index.json"
     idx_path.parent.mkdir(parents=True, exist_ok=True)
+    _chmod_private_dir(base_dir)
     lock_path = base_dir / ".index.lock"
     with lock_path.open("a+", encoding="utf-8") as lfh:
         if _fcntl is not None:
@@ -102,8 +118,11 @@ def _update_index(base_dir: Path, project_root: str, proj_dir: Path) -> None:
             if isinstance(projects, dict):
                 projects[project_root] = str(proj_dir)
             tmp = idx_path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as tfh:
+                tfh.write(json.dumps(data, indent=2, sort_keys=True))
             os.replace(tmp, idx_path)
+            _chmod_private_file(idx_path)
         finally:
             if _fcntl is not None:
                 _fcntl.flock(lfh.fileno(), _fcntl.LOCK_UN)
@@ -132,6 +151,7 @@ def _init_db(db_path: Path) -> None:
     from .findings_registry import init_findings_table
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    _chmod_private_dir(db_path.parent)
     with sqlite3.connect(str(db_path), timeout=15.0) as conn:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA busy_timeout=15000;")
@@ -208,6 +228,7 @@ def _init_db(db_path: Path) -> None:
             conn.execute("ALTER TABLE round_state ADD COLUMN git_state_hash TEXT NOT NULL DEFAULT ''")
         init_findings_table(conn)
         conn.commit()
+    _chmod_private_file(db_path)
 
 
 def _goal_hash_for_round(goal: str = "", *, base_ref: str = "") -> str:
@@ -590,6 +611,10 @@ def record_decision(
     db_path = proj_dir / "ledger.db"
     adr_dir.mkdir(parents=True, exist_ok=True)
     goal_dir.mkdir(parents=True, exist_ok=True)
+    _chmod_private_dir(base_dir)
+    _chmod_private_dir(proj_dir)
+    _chmod_private_dir(adr_dir)
+    _chmod_private_dir(goal_dir)
     _init_db(db_path)
     if _ledger_layout() == "per_project":
         try:
@@ -699,6 +724,7 @@ def record_decision(
                 "verdict": str((result.get("arbiter") or {}).get("verdict") or verdict),
                 "required_checks": list(((result.get("arbiter") or {}).get("required_checks") or []))[:20],
                 "tool_calls": (result.get("arbiter") or {}).get("tool_calls"),
+                "autonomous_decisions": list(((result.get("arbiter") or {}).get("autonomous_decisions") or []))[:40],
             },
             "has_grounded_veto": any(bool(d.get("veto")) and bool(d.get("grounded_citations")) for d in delibs_raw if isinstance(d, dict)),
             "stage0": stage0_slim,
@@ -1319,6 +1345,16 @@ def has_fresh_verdict(
     if verdict not in ("allow", "conditional"):
         return None
     if require_stage0_pass:
+        raw_p = latest.get("payload_json")
+        if raw_p:
+            try:
+                p_obj = json.loads(raw_p) if isinstance(raw_p, str) else raw_p
+            except (TypeError, ValueError):
+                p_obj = None
+            if isinstance(p_obj, dict):
+                p_meta = p_obj.get("meta") if isinstance(p_obj.get("meta"), dict) else {}
+                if str(p_meta.get("pipeline") or "").strip().lower() == "council_v1":
+                    return None
         s0 = str(latest.get("stage0_status") or "").strip().lower()
         if s0 not in ("checked", "passed", "ok", "allow"):
             return None

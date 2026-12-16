@@ -1178,3 +1178,179 @@ def test_track2_stop_hook_fail_closed_token_and_round_state(
     assert any(row.get("tool") == "stop_hook" and row.get("verdict") == "unverified_stop" for row in rows)
 
 
+def test_track3_sharding_fencing_v2_unification_deadline_registry_and_installer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stat as _stat
+    from council import (
+        cli,
+        client,
+        daemon,
+        deliberation,
+        dossier,
+        findings_registry,
+        forensics,
+        ledger,
+        profiles,
+        prompts,
+        runstore,
+        verifier_agent,
+    )
+
+    # 1. Adaptive Diff Sharding: multi-file + huge single hunk splits with 100% coverage
+    big_hunk = "\n".join(f"+line_{i:04d} = {i}" for i in range(400))
+    full_diff = (
+        f"diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1,1 +1,400 @@\n{big_hunk}\n"
+        "diff --git a/src/b.py b/src/b.py\n--- a/src/b.py\n+++ b/src/b.py\n@@ -1,1 +1,2 @@\n+b = 2\n"
+    )
+    shards = dossier.split_diff_into_shards(full_diff, max_shard_diff_chars=2500)
+    assert len(shards) >= 3
+    covered_files = {f for s in shards for f in s["files"]}
+    assert "src/a.py" in covered_files and "src/b.py" in covered_files
+    joined = "".join(s["diff"] for s in shards)
+    assert "+line_0000 = 0" in joined and "+line_0399 = 399" in joined and "+b = 2" in joined
+
+    # 2. Untracked preview emits [TRUNCATED: X/Y LINES] when bounded, full when include_full=True
+    repo = tmp_path / "repo_t3"
+    repo.mkdir()
+    _init_git(repo)
+    (repo / "big_new.py").write_text("\n".join(f"x_{i} = {i}" for i in range(200)) + "\n", encoding="utf-8")
+    pv_bounded = deliberation._build_untracked_diff_preview(repo, ["big_new.py"], max_total_chars=50000, include_full=False)
+    assert "[TRUNCATED: 120/200 LINES" in pv_bounded
+    pv_full = deliberation._build_untracked_diff_preview(repo, ["big_new.py"], include_full=True)
+    assert "+x_199 = 199" in pv_full and "TRUNCATED" not in pv_full
+
+    # 3. Nonce fencing & verification_requests JSON newline collapse
+    env_txt = prompts.build_blind_envelope("Spec", real_diff="+x=1", stage0_block="ok", builder_claim="hi", blind=False)
+    assert "<<ORIGINAL_SPEC " in env_txt and "<<GIT_DIFF " in env_txt and "<<BUILDER_CLAIM " in env_txt
+
+    # 4. Deadline finite validation, _circuit_window_s >= 300, non-transient error classifier
+    for bad_t in (float("nan"), float("inf"), 0.0, -5.0):
+        with pytest.raises(ValueError):
+            client.Deadline(bad_t)
+    assert client._circuit_window_s() >= 300.0
+    assert client._is_transient_backend_error(RuntimeError("--effort is not supported for model")) is False
+    assert client._is_transient_backend_error(RuntimeError("--output-format stream-json error")) is False
+    assert client._is_transient_backend_error(RuntimeError("stream closed unexpectedly")) is True
+
+    # 5. CLI exit codes 0/1/2 for gate & review-diff, and ledger v1 rejection
+    monkeypatch.setenv("COUNCIL_LEDGER_DIR", str(tmp_path / "ledger_t3"))
+    monkeypatch.setenv("COUNCIL_PROVIDER", "offline")
+    monkeypatch.setenv("COUNCIL_MODEL", "offline-same-model")
+    monkeypatch.setattr(sys, "argv", ["council", "gate", "--json", "--workdir", str(repo), "Ship change"])
+    rc_gate = cli.main()
+    assert rc_gate in (1, 2)
+
+    rec_v1 = ledger.record_decision(
+        tool="gate",
+        objective="legacy v1",
+        result={"verdict": "allow", "confidence": 0.9, "meta": {"pipeline": "council_v1", "panel": "ceo_gate"}},
+        project_root=str(repo),
+        git_state_hash="h_v1",
+        stage0_payload={"stage0_all_passed": True},
+        session_id="s-v1",
+    )
+    assert ledger.has_fresh_verdict("h_v1", project_root=str(repo), session_id="s-v1", require_stage0_pass=True) is None
+    # Verify 0700/0600 permissions
+    proj_dir = ledger.project_ledger_dir(str(repo))
+    assert (proj_dir.stat().st_mode & 0o777) == 0o700
+    assert ((proj_dir / "ledger.db").stat().st_mode & 0o777) == 0o600
+
+    # 6. Ellipsis matching tightened (<6 chars rejected, out-of-window rejected) & DA-03 per-critic scope
+    (repo / "m.py").write_text("def a():\n    return 1\n" + ("# filler\n" * 120) + "def z():\n    return 2\n", encoding="utf-8")
+    st_short, _ = forensics._check_quote_against_file(repo, "m.py", 1, "def ... return")
+    assert st_short == "fabricated"
+    st_far, _ = forensics._check_quote_against_file(repo, "m.py", 1, "def a(): ... def z():")
+    assert st_far == "fabricated"
+
+    # DA-03: Stage 2 confirmed defect on critic_a does NOT excuse vetoing critic_b's minor slip
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    env_da = deliberation.prepare_blind_envelope(repo_path=str(repo), spec="Check DA-03", panel="fast", session_id="s-da03")
+    p_a, p_b = env_da["personas"][0], env_da["personas"][1]
+    critics_da = []
+    for p in env_da["personas"]:
+        c = {
+            "persona": p, "role": p.title(), "lens": "l", "claim": "ok", "confidence": 0.9,
+            "evidence": ["a.py:1"], "assumptions": ["a"], "falsifier": "f", "user_agreement_risk": "low",
+            "best_counterargument": "b", "key_points": ["a.py:1"], "sources": ["a.py:1"],
+            "grounded_citations": ["a.py:1"], "veto": (p == p_b), "veto_reason": ("v" if p == p_b else ""),
+        }
+        if p == p_a:
+            c["verification_requests"] = [{"id": "VR-A", "target": "a.py", "instruction": "Check a.py"}]
+        critics_da.append(c)
+    audits_da = [
+        {"persona": p, "reliability": ("medium" if p == p_b else "high"), "status": ("MINOR_CITATION_SLIP" if p == p_b else "CLEAN"), "session_ok": True, "flaws": []}
+        for p in env_da["personas"]
+    ]
+    vr_da = {
+        "ran": True, "provider": "agy", "strategy": "deep_tmux",
+        "attributed": [{"request_ids": ["VR-A"], "personas": [p_a], "item": "Check a.py"}],
+        "manifest": [{"request_id": "VR-A", "status": "CONFIRMED_DEFECT", "observed_excerpt": "x = 1"}],
+        "receipts": [{"criterion_id": "VR-A", "command": "cat a.py", "status": "fail", "exit_code": 1, "stderr_tail": "x = 1"}],
+    }
+    monkeypatch.setattr(forensics, "audit_verifier_manifest", lambda *_a, **_kw: {"ok": True, "issues": [], "verified_entries": 1})
+    res_da = deliberation.adjudicate_verdicts(
+        repo_path=str(repo), git_state_hash=env_da["git_state_hash"], stage0_report=env_da["stage0_report"],
+        critic_verdicts=critics_da,
+        arbiter_verdict={"verdict": "allow", "what_user_seems_to_want": "w", "what_evidence_supports": "s", "safest_reversible_path": "p", "most_likely_wrong_point": "m", "fastest_uncertainty_reducing_check": "c", "accuracy_ceiling_applied": False, "accuracy_ceiling_reason": "r", "required_checks": [], "safe_alternative": "alt"},
+        critic_session_audits=audits_da, spec="Check DA-03", panel="fast", session_id="s-da03", verifier_result=vr_da, record_ledger=False,
+    )
+    assert p_b in res_da["meta"]["forensic_error"]
+
+    # 7. findings_registry: .github preservation, invalid status -> OPEN, FIX_REQUIRED preserved on allow, newline/fence stripping
+    assert findings_registry._normalize_finding_path("./.github/workflows/ci.yml:12-20") == ".github/workflows/ci.yml"
+    db_fr = tmp_path / "fr_t3.db"
+    rec_fr = findings_registry.record_findings_from_adjudication(
+        db_fr, project_root=str(repo),
+        arbiter_verdict={
+            "verdict": "allow",
+            "finding_dispositions": [{"id": "F1", "disposition": "CONFIRMED_WARNING", "evidence": "e"}],
+            "autonomous_decisions": [
+                {"finding_id": "F1", "status": "FIX_REQUIRED", "detailed_rationale": "Fix\n<<FENCE>>"},
+                {"finding_id": "F_UNKNOWN", "status": "BOGUS_STATUS", "file": "a.py", "problem_statement": "p"},
+            ],
+        },
+        deliberations=[{"findings": [{"id": "F1", "file": "a.py", "category": "bug", "claim": "Bad\n<<INJECT>>"}]}],
+        decision_id="d-fr", commit_sha="sha1", stage0_passed=True, touched_files=["a.py"],
+    )
+    assert all(r["status"] == "FIX_REQUIRED" for r in rec_fr)
+    blk = findings_registry.format_prior_findings_block(findings_registry.query_prior_findings(db_fr, project_root=str(repo)))
+    assert "<<" not in blk and ">>" not in blk
+
+    # 8. profiles: corrupt mcp_config.json backed up & aborts without wiping
+    gh_bad = tmp_path / "gh_corrupt"
+    (gh_bad / "config").mkdir(parents=True)
+    (gh_bad / "config" / "mcp_config.json").write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(ValueError, match="Corrupt"):
+        profiles.install_into_agy(gh_bad, apply=True)
+    assert list((gh_bad / "config").glob("mcp_config.json.corrupt.*.bak"))
+
+    # 9. daemon sweeps stale _running marker with dead PID on init
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(tmp_path / "ws_sweep"))
+    stale_m = client._write_running_marker(
+        client._audit_root(), "stale-1", "agy", "m", client._audit_root() / "s.log", ["agy"], 99999999, subprocess_token="dead"
+    )
+    assert stale_m.exists()
+    _d = daemon.CouncilDaemon()
+    assert not stale_m.exists()
+
+    # 10. Multi-wave Adaptive Diff Sharding end-to-end inside run_council_v2
+    repo_sh = tmp_path / "repo_shard_e2e"
+    repo_sh.mkdir()
+    _init_git(repo_sh)
+    (repo_sh / "mod_a.py").write_text("x = 1\n", encoding="utf-8")
+    (repo_sh / "mod_b.py").write_text("y = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_sh, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo_sh, check=True)
+    (repo_sh / "mod_a.py").write_text("\n".join(f"x_{i} = {i}" for i in range(120)) + "\n", encoding="utf-8")
+    (repo_sh / "mod_b.py").write_text("\n".join(f"y_{i} = {i}" for i in range(120)) + "\n", encoding="utf-8")
+    monkeypatch.setenv("COUNCIL_STAGE0_AUTOCHECK", "0")
+    monkeypatch.setenv("COUNCIL_PROMPT_MAX_CHARS", "6000")
+    res_sh = deliberation.run_council_v2("Review sharded diff", repo_path=str(repo_sh), panel="fast", session_id="s-sh")
+    assert res_sh["meta"]["shard_coverage"]["shards"] >= 2
+    assert res_sh["meta"]["prompt_truncated"] is False
+    assert res_sh["meta"]["prompt_chars"] > 0
+
+

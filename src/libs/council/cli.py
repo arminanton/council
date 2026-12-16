@@ -219,13 +219,20 @@ def main(argv: list[str] | None = None) -> int:
             chome = args.copilot_home or _os.environ.get("COPILOT_HOME") or str(Path.home() / ".copilot")
             results["copilot"] = _profiles.install_into_copilot(Path(chome), apply=apply)
         if target in ("agy", "all"):
-            ghome = args.gemini_home or str(Path.home() / ".gemini")
-            results["agy"] = _profiles.install_into_agy(
-                Path(ghome),
-                apply=apply,
-                copy_plugin=bool(args.copy_plugin),
-                budget_profile=args.budget_profile,
-            )
+            ghome = _profiles.resolve_gemini_home(args.gemini_home)
+            try:
+                results["agy"] = _profiles.install_into_agy(
+                    ghome,
+                    apply=apply,
+                    copy_plugin=bool(args.copy_plugin),
+                    budget_profile=args.budget_profile,
+                )
+            except ValueError as exc:
+                if args.json:
+                    print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+                else:
+                    print(f"error: {exc}", file=_sys.stderr)
+                return 1
 
         if args.json:
             print(json.dumps(results, ensure_ascii=False, indent=2))
@@ -271,8 +278,15 @@ def main(argv: list[str] | None = None) -> int:
         from . import profiles as _profiles
 
         apply = not args.dry_run
-        ghome = args.gemini_home or _os.environ.get("GEMINI_HOME") or str(Path.home() / ".gemini")
-        res = _profiles.uninstall_from_agy(Path(ghome), apply=apply)
+        ghome = _profiles.resolve_gemini_home(args.gemini_home)
+        try:
+            res = _profiles.uninstall_from_agy(ghome, apply=apply)
+        except ValueError as exc:
+            if args.json:
+                print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+            else:
+                print(f"error: {exc}", file=_sys.stderr)
+            return 1
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
@@ -362,9 +376,15 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "review-plan":
         _emit(review_plan(text, mode=args.mode, risk_level=args.risk_level, session_id=args.session_id), args.json)
     elif args.command == "review-diff":
-        _emit(review_diff(text, risk_level=args.risk_level, mode=args.mode, panel=args.panel, blind=args.blind, stage0=args.stage0, workdir=args.workdir, allow_synthetic_diff=args.allow_synthetic_diff, session_id=args.session_id, ui_url=args.ui_url), args.json)
+        res_rd = review_diff(text, risk_level=args.risk_level, mode=args.mode, panel=args.panel, blind=args.blind, stage0=args.stage0, workdir=args.workdir, allow_synthetic_diff=args.allow_synthetic_diff, session_id=args.session_id, ui_url=args.ui_url)
+        _emit(res_rd, args.json)
+        v_rd = str(res_rd.get("verdict") or "conditional").strip().lower()
+        return 0 if v_rd == "allow" else (1 if v_rd == "deny" else 2)
     elif args.command == "gate":
-        _emit(gate(text, risk_level=args.risk_level, mode=args.mode, panel=args.panel, blind=args.blind, stage0=args.stage0, workdir=args.workdir, allow_synthetic_diff=args.allow_synthetic_diff, session_id=args.session_id, ui_url=args.ui_url), args.json)
+        res_g = gate(text, risk_level=args.risk_level, mode=args.mode, panel=args.panel, blind=args.blind, stage0=args.stage0, workdir=args.workdir, allow_synthetic_diff=args.allow_synthetic_diff, session_id=args.session_id, ui_url=args.ui_url)
+        _emit(res_g, args.json)
+        v_g = str(res_g.get("gate") or res_g.get("verdict") or "conditional").strip().lower()
+        return 0 if v_g == "allow" else (1 if v_g == "deny" else 2)
     elif args.command == "preflight":
         _emit(preflight(text, risk_level=args.risk_level, workdir=args.workdir, ui_url=args.ui_url, session_id=args.session_id), args.json)
     else:

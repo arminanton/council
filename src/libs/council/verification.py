@@ -1498,6 +1498,9 @@ def _run_one(
             # Execute pipelines with `-o pipefail` so failing upstream commands (e.g. `pytest | cat`) never mask exit code 0.
             popen_cmd = [bash_bin, "-o", "pipefail", "-c", command]
 
+        from .runstore import current_run as _current_run
+
+        _active_run = _current_run()
         proc = subprocess.Popen(  # nosec B602 — every segment is allowlist-validated above and single-segment commands avoid shell=True.
             popen_cmd,
             shell=use_shell,
@@ -1508,23 +1511,29 @@ def _run_one(
             stderr=subprocess.PIPE,
             text=True,
         )
+        if _active_run is not None:
+            _active_run.add_child_pid(proc.pid)
         try:
-            out_s, err_s = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            _kill_process_group(proc.pid)
             try:
-                rem_out, rem_err = proc.communicate(timeout=2.0)
-            except Exception:
-                rem_out, rem_err = "", ""
-            raw_out = rem_out or ""
-            raw_err = rem_err or ""
-            msg = f"timed out after {timeout}s"
-            combined_err = (raw_err.rstrip() + "\n" + msg).strip() if raw_err.strip() else msg
-            return Receipt(
-                criterion_id, command, "timeout", None,
-                _tail(raw_out, output_cap), _tail(combined_err, output_cap),
-                time.monotonic() - started, ran_at, sandbox=sandbox_label,
-            )
+                out_s, err_s = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _kill_process_group(proc.pid)
+                try:
+                    rem_out, rem_err = proc.communicate(timeout=2.0)
+                except Exception:
+                    rem_out, rem_err = "", ""
+                raw_out = rem_out or ""
+                raw_err = rem_err or ""
+                msg = f"timed out after {timeout}s"
+                combined_err = (raw_err.rstrip() + "\n" + msg).strip() if raw_err.strip() else msg
+                return Receipt(
+                    criterion_id, command, "timeout", None,
+                    _tail(raw_out, output_cap), _tail(combined_err, output_cap),
+                    time.monotonic() - started, ran_at, sandbox=sandbox_label,
+                )
+        finally:
+            if _active_run is not None:
+                _active_run.discard_child_pid(proc.pid)
         dur = time.monotonic() - started
         rc = proc.returncode
         status = "pass" if rc == 0 else ("error" if rc == 127 else "fail")

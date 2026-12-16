@@ -46,6 +46,14 @@ def init_findings_table(conn: sqlite3.Connection) -> None:
     )
 
 
+def _normalize_finding_path(file_path: str) -> str:
+    p = (file_path or "").strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    p = re.sub(r":\d+(?:-\d+)?$", "", p)
+    return p
+
+
 def compute_finding_key(
     *,
     file_path: str = "",
@@ -53,7 +61,7 @@ def compute_finding_key(
     title: str = "",
     explicit_id: str = "",
 ) -> str:
-    norm_file = (file_path or "").strip().replace("\\", "/").lstrip("./")
+    norm_file = _normalize_finding_path(file_path)
     norm_cat = re.sub(r"[^a-z0-9_]+", "_", (symbol_or_category or "").strip().lower()).strip("_")
     raw_title = (title or "").strip()
     # Extract concrete code identifiers (snake_case / dotted attrs / backticked symbols)
@@ -65,11 +73,10 @@ def compute_finding_key(
         if tok and tok not in syms:
             syms.append(tok)
     if syms:
-        bucket = ",".join(sorted(syms[:3]))
+        bucket = ",".join(sorted(syms))
     else:
-        stop = {"still", "keeps", "drops", "only", "when", "with", "from", "that", "this", "also", "even", "instead", "without", "never"}
-        words = [w for w in re.findall(r"[a-z0-9_]{3,}", raw_title.lower()) if w not in stop]
-        bucket = ",".join(words[:5]) if words else (explicit_id or "").strip().lower()
+        norm_title = " ".join(re.findall(r"[a-z0-9_]+", raw_title.lower()))
+        bucket = hashlib.sha256(norm_title.encode("utf-8", errors="replace")).hexdigest()[:16] if norm_title else (explicit_id or "").strip().lower()
     seed = f"{norm_file}|{norm_cat}|{bucket or explicit_id}"
     return hashlib.sha256(seed.encode("utf-8", errors="replace")).hexdigest()[:16]
 
@@ -191,6 +198,14 @@ def record_findings_from_adjudication(
         if isinstance(ad, dict) and ad.get("finding_id"):
             auto_by_id[str(ad["finding_id"])] = ad
 
+    norm_touched = sorted({
+        _normalize_finding_path(f)
+        for f in (touched_files or [])
+        if isinstance(f, str) and f.strip()
+    })
+    norm_touched_set = set(norm_touched)
+    fix_required_keys_this_run: set[str] = set()
+
     verdict_allow = stage0_passed and str(arbiter_verdict.get("verdict") or "").strip().lower() == "allow"
     recorded: list[dict[str, Any]] = []
     handled_fids: set[str] = set()
@@ -205,7 +220,9 @@ def record_findings_from_adjudication(
         meta = by_id.get(fid, {})
         auto = auto_by_id.get(fid, {})
         auto_status = str(auto.get("status") or "").strip().upper()
-        if auto_status in _VALID_STATUSES:
+        if disp == "CONFIRMED_BLOCKER" and not verdict_allow:
+            status = "OPEN"
+        elif auto_status in _VALID_STATUSES:
             # Never persist FIXED when the final verdict is not allow or Stage 0 failed
             status = "OPEN" if (auto_status == "FIXED" and not verdict_allow) else auto_status
         elif disp == "CONFIRMED_BLOCKER":
@@ -217,13 +234,16 @@ def record_findings_from_adjudication(
         else:
             status = "DEFERRED_NON_BLOCKING"
 
+        norm_f = _normalize_finding_path(str(meta.get("file") or ""))
         title = str(meta.get("claim") or fd.get("evidence") or fid)[:300]
         fkey = compute_finding_key(
-            file_path=str(meta.get("file") or ""),
+            file_path=norm_f,
             symbol_or_category=str(meta.get("category") or fid),
             title=title,
             explicit_id=fid,
         )
+        if status == "FIX_REQUIRED":
+            fix_required_keys_this_run.add(fkey)
         recorded.append(
             upsert_finding_resolution(
                 db_path,
@@ -232,7 +252,7 @@ def record_findings_from_adjudication(
                 title=title,
                 severity=str(meta.get("severity") or ("blocker" if disp == "CONFIRMED_BLOCKER" else "warning")),
                 status=status,
-                file_path=str(meta.get("file") or ""),
+                file_path=norm_f,
                 symbol_or_category=str(meta.get("category") or fid),
                 decision_adr_id=decision_id,
                 commit_sha=commit_sha,
@@ -247,16 +267,30 @@ def record_findings_from_adjudication(
     for fid, auto in auto_by_id.items():
         if fid in handled_fids:
             continue
-        meta = by_id.get(fid, {})
+        meta = by_id.get(fid)
+        if meta is None:
+            # Reject autonomous decisions referencing unknown finding IDs when findings were supplied
+            # or when the referenced file isn't in touched_files.
+            auto_file = _normalize_finding_path(str(auto.get("file") or auto.get("file_path") or ""))
+            if by_id or not auto_file or (norm_touched_set and auto_file not in norm_touched_set):
+                continue
+            meta = {"file": auto_file, "category": auto.get("category") or fid}
+        norm_f = _normalize_finding_path(str(meta.get("file") or ""))
+        if norm_touched_set and norm_f and norm_f not in norm_touched_set:
+            continue
         title = str(auto.get("problem_statement") or meta.get("claim") or fid)[:300]
-        raw_auto_st = str(auto.get("status") or "DEFERRED_NON_BLOCKING").strip().upper()
+        raw_auto_st = str(auto.get("status") or "OPEN").strip().upper()
+        if raw_auto_st not in _VALID_STATUSES:
+            raw_auto_st = "OPEN"
         auto_st = "OPEN" if (raw_auto_st == "FIXED" and not verdict_allow) else raw_auto_st
         fkey = compute_finding_key(
-            file_path=str(meta.get("file") or ""),
+            file_path=norm_f,
             symbol_or_category=str(meta.get("category") or fid),
             title=title,
             explicit_id=fid,
         )
+        if auto_st == "FIX_REQUIRED":
+            fix_required_keys_this_run.add(fkey)
         recorded.append(
             upsert_finding_resolution(
                 db_path,
@@ -265,7 +299,7 @@ def record_findings_from_adjudication(
                 title=title,
                 severity=str(meta.get("severity") or "warning"),
                 status=auto_st,
-                file_path=str(meta.get("file") or ""),
+                file_path=norm_f,
                 symbol_or_category=str(meta.get("category") or fid),
                 decision_adr_id=decision_id,
                 commit_sha=commit_sha,
@@ -277,15 +311,17 @@ def record_findings_from_adjudication(
         )
 
     # If final verdict is allow and Stage 0 passed, mark previously OPEN findings
-    # FIXED ONLY for explicitly touched non-empty files with a valid commit_sha.
-    norm_touched = sorted({
-        f.strip().replace("\\", "/").lstrip("./")
-        for f in (touched_files or [])
-        if isinstance(f, str) and f.strip()
-    })
+    # FIXED ONLY for explicitly touched non-empty files with a valid commit_sha,
+    # preserving any same-run FIX_REQUIRED entries.
     clean_sha = (commit_sha or "").strip()[:64]
     if verdict_allow and clean_sha and norm_touched:
         placeholders = ", ".join("?" for _ in norm_touched)
+        excl_clause = ""
+        extra_params: list[Any] = []
+        if fix_required_keys_this_run:
+            excl_ph = ", ".join("?" for _ in fix_required_keys_this_run)
+            excl_clause = f" AND finding_key NOT IN ({excl_ph})"
+            extra_params = sorted(fix_required_keys_this_run)
         with sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None) as conn:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA busy_timeout=15000;")
@@ -295,8 +331,8 @@ def record_findings_from_adjudication(
                 conn.execute(
                     f"UPDATE findings_registry SET status='FIXED', decision_adr_id=?, commit_sha=?, updated_at=? "
                     f"WHERE project_root=? AND status IN ('OPEN', 'FIX_REQUIRED') "
-                    f"AND file_path != '' AND file_path IN ({placeholders})",
-                    (decision_id, clean_sha, datetime.now(UTC).isoformat(), project_root, *norm_touched),
+                    f"AND file_path != '' AND file_path IN ({placeholders}){excl_clause}",
+                    (decision_id, clean_sha, datetime.now(UTC).isoformat(), project_root, *norm_touched, *extra_params),
                 )
                 conn.execute("COMMIT")
             except Exception:
@@ -344,6 +380,12 @@ def export_findings_json(db_path: Path, *, project_root: str, out_path: Path) ->
     os.replace(tmp, out_path)
 
 
+def _sanitize_replay_field(val: Any) -> str:
+    txt = str(val or "").replace("\r", " ").replace("\n", " ")
+    txt = txt.replace("<<", "< <").replace(">>", "> >")
+    return " ".join(txt.split())
+
+
 def format_prior_findings_block(findings: list[dict[str, Any]]) -> str:
     if not findings:
         return ""
@@ -356,10 +398,16 @@ def format_prior_findings_block(findings: list[dict[str, Any]]) -> str:
         ),
     ]
     for it in findings[:25]:
-        loc = it.get("file_path") or "(repo)"
+        loc = _sanitize_replay_field(it.get("file_path") or "(repo)")
+        sym = _sanitize_replay_field(it.get("symbol_or_category") or it.get("id"))
+        title = _sanitize_replay_field(it.get("title"))
+        res_sum = _sanitize_replay_field(it.get("resolution_summary") or "recorded")
+        adr_id = _sanitize_replay_field(it.get("decision_adr_id") or "-")
+        c_sha = _sanitize_replay_field(it.get("commit_sha") or "-")
+        st = _sanitize_replay_field(it.get("status"))
         lines.append(
-            f"- [{it.get('status')}] {loc} ({it.get('symbol_or_category') or it.get('id')}): "
-            f"{it.get('title')} — resolution: {it.get('resolution_summary') or 'recorded'} "
-            f"(ADR={it.get('decision_adr_id') or '-'}, commit={it.get('commit_sha') or '-'})"
+            f"- [{st}] {loc} ({sym}): "
+            f"{title} — resolution: {res_sum} "
+            f"(ADR={adr_id}, commit={c_sha})"
         )
     return "\n".join(lines)

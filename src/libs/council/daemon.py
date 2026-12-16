@@ -139,6 +139,42 @@ class CouncilDaemon:
         self._started = time.time()
         self._code_fingerprint = _code_fingerprint()
         self._effective_env = _effective_env_fingerprint()
+        self._active_futures: dict[str, Any] = {}
+        self._sweep_stale_running_markers()
+
+    def _sweep_stale_running_markers(self) -> int:
+        """Remove stale audit/_running/*.run markers whose PIDs are no longer alive."""
+        run_dir = get_paths().workspace / "audit" / "_running"
+        if not run_dir.is_dir():
+            return 0
+        removed = 0
+        for mf in run_dir.glob("*.run"):
+            try:
+                txt = mf.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            pid = 0
+            for line in txt.splitlines():
+                if line.startswith("pid:"):
+                    try:
+                        pid = int(line.split(":", 1)[1].strip())
+                    except ValueError:
+                        pid = 0
+                    break
+            alive = False
+            if pid > 0:
+                try:
+                    os.kill(pid, 0)
+                    alive = True
+                except OSError:
+                    alive = False
+            if not alive:
+                try:
+                    mf.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+        return removed
 
     # ---- job execution ------------------------------------------------- #
     def _run_job(self, key: str) -> None:
@@ -163,6 +199,7 @@ class CouncilDaemon:
         except Exception as exc:  # noqa: BLE001 — surfaced to the caller as an error result
             self.store.complete(st, error=f"{type(exc).__name__}: {exc}", status="error")
         finally:
+            self._active_futures.pop(key, None)
             bind_run(None)
 
     def submit(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -170,7 +207,8 @@ class CouncilDaemon:
             return {"ok": False, "error": "daemon draining"}
         st, is_new = self.store.get_or_create(tool, args)
         if is_new:
-            self.pool.submit(self._run_job, st.key)
+            fut = self.pool.submit(self._run_job, st.key)
+            self._active_futures[st.key] = fut
         return {
             "ok": True,
             "job_key": st.key,

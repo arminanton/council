@@ -8,6 +8,7 @@ import http.client
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -24,6 +25,7 @@ import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 _STATELESS_MODE: contextvars.ContextVar[bool] = contextvars.ContextVar("council_stateless_mode", default=False)
 
@@ -59,12 +61,48 @@ def _allow_unbounded() -> bool:
     return os.environ.get("COUNCIL_ALLOW_UNBOUNDED", "").strip().lower() in {"1", "true", "yes"}
 
 
+def _validate_positive_finite_float(raw: Any, *, name: str, allow_unbounded: bool = False) -> float:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite positive number (got {raw!r})") from exc
+    if math.isnan(val) or math.isinf(val):
+        raise ValueError(f"{name} must be finite (got {raw!r})")
+    if val <= 0:
+        if allow_unbounded and _allow_unbounded():
+            return val
+        raise ValueError(f"{name} must be > 0 (got {raw!r})")
+    return val
+
+
+class Deadline:
+    """Shared finite wall-clock deadline threaded across Stages 0-3."""
+
+    def __init__(self, timeout_s: float) -> None:
+        val = _validate_positive_finite_float(timeout_s, name="deadline timeout_s")
+        self._started = time.monotonic()
+        self._deadline = self._started + val
+        self.total_s = val
+
+    def remaining(self) -> float:
+        return max(0.0, self._deadline - time.monotonic())
+
+    @property
+    def expired(self) -> bool:
+        return self.remaining() <= 0.0
+
+    def check(self, label: str = "pipeline") -> float:
+        rem = self.remaining()
+        if rem <= 0.0:
+            raise TimeoutError(f"Council shared deadline expired ({self.total_s:.1f}s) at {label}")
+        return rem
+
+
 def _retry_budget_s() -> float:
     raw = os.environ.get("COUNCIL_RETRY_BUDGET_S", "240").strip()
-    try:
-        return max(1.0, float(raw))
-    except (TypeError, ValueError):
+    if not raw:
         return 240.0
+    return _validate_positive_finite_float(raw, name="COUNCIL_RETRY_BUDGET_S")
 
 
 def _backend_retry_attempts() -> int:
@@ -74,10 +112,26 @@ def _backend_retry_attempts() -> int:
         return 3
 
 
+def _active_cli_timeout_s() -> float:
+    raw = os.environ.get("COUNCIL_CLI_TIMEOUT", "300").strip()
+    if not raw:
+        return 300.0
+    try:
+        val = float(raw)
+        if math.isfinite(val) and val > 0:
+            return val
+    except (TypeError, ValueError):
+        pass
+    return 300.0
+
+
+def _circuit_window_s() -> float:
+    return max(300.0, 2.5 * _active_cli_timeout_s())
+
+
 _CIRCUIT_LOCK = threading.Lock()
 _CONSECUTIVE_TIMEOUTS: dict[str, tuple[int, float]] = {}
 _CIRCUIT_BREAKER_THRESHOLD = 2
-_CIRCUIT_WINDOW_S = 120.0
 
 
 def reset_backend_circuit_breaker(provider: str | None = None) -> None:
@@ -140,57 +194,70 @@ _TRANSIENT_ERROR_MARKERS = (
     "service unavailable",
     "bad gateway",
     "gateway timeout",
-    "stream",                    # dripping/partial stream stalls
+    "stream closed",
+    "stream reset",
+    "stream disconnected",
+    "unexpected eof in stream",
     "eof",
     "remote end closed",
     "backend unavailable",
+)
+
+_NON_TRANSIENT_CLI_MARKERS = (
+    "is not supported",
+    "invalid model",
+    "unrecognized argument",
+    "unknown option",
 )
 
 
 def _is_transient_backend_error(exc: BaseException) -> bool:
     """Heuristically classify whether a backend exception is worth retrying.
 
-    Cancellation is never transient (it must abort). Everything else is judged
-    on its string signature against the known transient markers above. We err
-    toward retrying: a deterministic error simply fails again on the next try
-    and is then surfaced, at the cost of a couple of cheap extra attempts.
+    Cancellation and deterministic CLI/config errors are never transient.
     """
     if isinstance(exc, CouncilCancelled):
         return False
     text = f"{type(exc).__name__}: {exc}".lower()
+    if any(marker in text for marker in _NON_TRANSIENT_CLI_MARKERS):
+        return False
     return any(marker in text for marker in _TRANSIENT_ERROR_MARKERS)
 
 
-def _retry_backend_call(fn, *, what: str, cancel_check=None, provider_key: str | None = None):
+def _retry_backend_call(fn, *, what: str, cancel_check=None, provider_key: str | None = None, deadline: Deadline | None = None):
     """Run ``fn`` (a zero-arg backend call) with bounded retry + backoff + wall budget.
 
-    Retries only on transient backend errors (see _is_transient_backend_error).
-    Honors cancel_check, COUNCIL_RETRY_BUDGET_S, and a per-provider consecutive-timeout
-    circuit breaker (2 consecutive timeouts short-circuit remaining calls).
+    Retries only on transient backend errors (max 1 timeout retry). Honors
+    cancel_check, shared Deadline, COUNCIL_RETRY_BUDGET_S, and a per-provider
+    consecutive-timeout circuit breaker.
     """
     attempts = _backend_retry_attempts()
     base = _backend_backoff_base()
     cap = _backend_backoff_cap()
     budget_s = _retry_budget_s()
+    c_win = _circuit_window_s()
     started = time.monotonic()
     pkey = (provider_key or (what.split("/", 1)[0] if "/" in what else what) or "default").strip().lower()
 
     with _CIRCUIT_LOCK:
         streak, last_ts = _CONSECUTIVE_TIMEOUTS.get(pkey, (0, 0.0))
-        if streak >= _CIRCUIT_BREAKER_THRESHOLD and (started - last_ts) <= _CIRCUIT_WINDOW_S:
+        if streak >= _CIRCUIT_BREAKER_THRESHOLD and (started - last_ts) <= c_win:
             raise CouncilBackendUnavailable(
                 f"Council circuit breaker open for {pkey} after {streak} consecutive timeouts",
                 attempts=0,
                 last_error=f"circuit breaker open for {pkey}",
             )
-        if (started - last_ts) > _CIRCUIT_WINDOW_S:
+        if (started - last_ts) > c_win:
             _CONSECUTIVE_TIMEOUTS.pop(pkey, None)
 
     last_exc: BaseException | None = None
     attempts_used = 0
+    timeout_retries = 0
     for attempt in range(1, attempts + 1):
         if cancel_check is not None:
             cancel_check()
+        if deadline is not None:
+            deadline.check(what)
         attempts_used = attempt
         try:
             out = fn()
@@ -201,11 +268,12 @@ def _retry_backend_call(fn, *, what: str, cancel_check=None, provider_key: str |
             raise  # never retry a cancellation
         except BaseException as exc:  # noqa: BLE001 — classified below
             last_exc = exc
-            if _is_timeout_error(exc):
+            is_to = _is_timeout_error(exc)
+            if is_to:
                 with _CIRCUIT_LOCK:
                     cur_streak, prev_ts = _CONSECUTIVE_TIMEOUTS.get(pkey, (0, 0.0))
                     now_t = time.monotonic()
-                    if (now_t - prev_ts) > _CIRCUIT_WINDOW_S:
+                    if (now_t - prev_ts) > c_win:
                         cur_streak = 0
                     cur_streak += 1
                     _CONSECUTIVE_TIMEOUTS[pkey] = (cur_streak, now_t)
@@ -216,6 +284,9 @@ def _retry_backend_call(fn, *, what: str, cancel_check=None, provider_key: str |
                             attempts=attempts_used,
                             last_error=str(exc),
                         ) from exc
+                if timeout_retries >= 1:
+                    break
+                timeout_retries += 1
             transient = _is_transient_backend_error(exc)
             if not transient or attempt >= attempts:
                 if not transient:
@@ -227,6 +298,8 @@ def _retry_backend_call(fn, *, what: str, cancel_check=None, provider_key: str |
             sleep_s *= 0.75 + 0.5 * (uuid.uuid4().int % 1000) / 1000.0
             elapsed = time.monotonic() - started
             if (elapsed + sleep_s) >= budget_s:
+                break
+            if deadline is not None and (deadline.remaining() - sleep_s) <= 1.0:
                 break
             time.sleep(max(0.0, sleep_s))
     raise CouncilBackendUnavailable(
@@ -245,6 +318,10 @@ class ModelResponse:
     tokens: int = 0
     tool_calls: int | None = None
     tool_calls_verified: bool = False
+    prompt_truncated: bool = False
+
+
+_BINARY_TRUNC_RE = re.compile(r"<truncated\s+\d+\s+bytes>", re.IGNORECASE)
 
 
 def _offline_role(system: str) -> str:
@@ -1125,10 +1202,9 @@ async def cli_call(
             command[fmt_idx + 1] = "json"
     if not shutil.which(command[0]):
         raise FileNotFoundError(f"Council provider executable not found for {provider}: {command[0]}")
-    # Default: 300s wall-clock cap. Reject <=0 unless COUNCIL_ALLOW_UNBOUNDED=1.
-    raw_timeout = float(os.environ.get("COUNCIL_CLI_TIMEOUT", "300"))
-    if raw_timeout <= 0 and not _allow_unbounded():
-        raise ValueError("COUNCIL_CLI_TIMEOUT must be > 0 unless COUNCIL_ALLOW_UNBOUNDED=1")
+    # Default: 300s wall-clock cap. Reject <=0 / NaN / Inf unless COUNCIL_ALLOW_UNBOUNDED=1.
+    raw_timeout_s = os.environ.get("COUNCIL_CLI_TIMEOUT", "300").strip() or "300"
+    raw_timeout = _validate_positive_finite_float(raw_timeout_s, name="COUNCIL_CLI_TIMEOUT", allow_unbounded=True)
     timeout: float | None = raw_timeout if raw_timeout > 0 else None
     stateless_ws: Path | None = None
     if is_stateless:
@@ -1322,6 +1398,10 @@ async def cli_call(
                 f"(full log: {log_path})"
             )
         raw_text = bytes(stdout_buf).decode(errors="replace").strip()
+        raw_stderr = bytes(stderr_buf).decode(errors="replace")
+        prompt_truncated = bool(_BINARY_TRUNC_RE.search(raw_text) or _BINARY_TRUNC_RE.search(raw_stderr))
+        if prompt_truncated:
+            logger.warning("Detected binary-level <truncated N bytes> marker in %s run %s", provider, run_id)
         if is_agy and used_stream_output:
             tool_calls: int | None = _count_agy_stream_tool_calls(raw_text)
             tool_calls_verified = True
@@ -1338,11 +1418,14 @@ async def cli_call(
                 )
         else:
             text = raw_text
+        if not prompt_truncated and _BINARY_TRUNC_RE.search(text):
+            prompt_truncated = True
         return ModelResponse(
             text=text,
             tokens=max(1, len(text.split())),
             tool_calls=tool_calls,
             tool_calls_verified=tool_calls_verified,
+            prompt_truncated=prompt_truncated,
         )
     finally:
         if stateless_ws is not None:

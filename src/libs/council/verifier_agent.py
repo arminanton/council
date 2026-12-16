@@ -190,7 +190,8 @@ def build_brief_attributed(
         s = str(text or "").strip()
         if not s or len(s) < 8:
             return
-        key = s.lower()[:120]
+        norm_s = " ".join(s.lower().split())
+        key = f"item:{hashlib.sha256(norm_s.encode('utf-8', errors='replace')).hexdigest()[:16]}"
         if key not in by_item:
             by_item[key] = {
                 "item": s,
@@ -1321,19 +1322,26 @@ def run_deep_verifier_tmux(
             rid = f"BRIEF-{brief_counter}"
             used_ids.add(rid)
             brief_counter += 1
-        req_lines.append(
-            f"- [{rid}] (personas={entry.get('personas', [])}, target={entry.get('target') or '-'}): {entry.get('item')}"
-        )
+        req_lines.append({
+            "tag": f"[{rid}]",
+            "request_id": rid,
+            "personas": list(entry.get("personas") or []),
+            "target": str(entry.get("target") or "-").replace("\n", " ").replace("\r", " "),
+            "item": str(entry.get("item") or "").replace("\n", " ").replace("\r", " "),
+        })
 
+    import secrets as _secrets
+    _nonce = _secrets.token_hex(8)
+    _req_json = json.dumps(req_lines, ensure_ascii=False, separators=(",", ":"))
     prompt = (
         "You are Council Stage 2 DEEP VERIFIER. Answer EVERY verification request below AND perform "
         "an independent deep audit (trace callers, test edge inputs, verify Playwright/Camoufox UI or desktop/TUI "
         "visual alignment if applicable, and run vacuity checks on new tests). "
         "Prefer targeted verification commands (specific pytest files or -k selectors, scoped repro scripts) "
         "and reuse Stage 0 receipts where already covered instead of blindly re-running the entire test suite.\n\n"
-        f"Objective:\n{question[:1500]}\n\n"
-        f"Verification Requests:\n" + "\n".join(req_lines) + "\n\n"
-        f"Context:\n{context[:4000]}\n\n"
+        f"Objective:\n<<OBJECTIVE {_nonce}>>\n{question[:1500]}\n<<END OBJECTIVE {_nonce}>>\n\n"
+        f"Verification Requests:\n<<VERIFICATION_REQUESTS {_nonce}>>\n{_req_json}\n<<END VERIFICATION_REQUESTS {_nonce}>>\n\n"
+        f"Context:\n<<CONTEXT {_nonce}>>\n{context[:4000]}\n<<END CONTEXT {_nonce}>>\n\n"
         "Respond with ONLY one JSON object (copy each observed_excerpt verbatim as a contiguous substring from actual tool/command output; never elide with '...' or join separate outputs):\n"
         '{"manifest":[{"request_id":"...","status":"CONFIRMED_PASS|CONFIRMED_DEFECT|UNVERIFIABLE_WITH_REASON",'
         '"evidence_command":"...","artifact_paths":[],"observed_excerpt":"..."}],'

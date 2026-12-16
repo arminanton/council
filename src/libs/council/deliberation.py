@@ -475,6 +475,7 @@ def _deliberator_output(
     record["backend_tokens"] = response.tokens
     record["tool_calls"] = response.tool_calls
     record["tool_calls_verified"] = bool(getattr(response, "tool_calls_verified", False))
+    record["prompt_truncated"] = bool(getattr(response, "prompt_truncated", False))
     return record
 
 
@@ -635,6 +636,74 @@ def _arbiter_output(
         if not record.get("what_evidence_supports"):
             record["what_evidence_supports"] = "Synthesis backend failed; only the critics' raw outputs are available."
     return record
+
+
+def _merge_sharded_deliberations(waves: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Deterministically merge multi-wave sharded critic outputs per persona."""
+    if not waves:
+        return []
+    if len(waves) == 1:
+        return list(waves[0])
+    by_persona: dict[str, list[dict[str, Any]]] = {}
+    order: list[str] = []
+    for wave in waves:
+        for rec in wave:
+            if not isinstance(rec, dict):
+                continue
+            p = str(rec.get("persona") or rec.get("role") or "critic")
+            if p not in by_persona:
+                by_persona[p] = []
+                order.append(p)
+            by_persona[p].append(rec)
+
+    verdict_rank = {"deny": 3, "conditional": 2, "allow": 1}
+    list_keys = (
+        "evidence", "assumptions", "key_points", "sources",
+        "grounded_citations", "fabricated_citations",
+        "checked_and_clear", "verification_requests", "findings",
+    )
+    merged: list[dict[str, Any]] = []
+    for p in order:
+        recs = by_persona[p]
+        base = dict(recs[0])
+        claims = list(dict.fromkeys(str(r.get("claim") or "").strip() for r in recs if str(r.get("claim") or "").strip()))
+        if claims:
+            base["claim"] = " | ".join(claims)[:1200]
+        confs = [float(r.get("confidence", 0.5) or 0.0) for r in recs]
+        base["confidence"] = round(sum(confs) / len(confs), 4) if confs else 0.0
+        best_v = max(
+            (str(r.get("verdict") or "conditional").strip().lower() for r in recs),
+            key=lambda v: verdict_rank.get(v, 2),
+        )
+        base["verdict"] = best_v
+        base["veto"] = any(bool(r.get("veto")) for r in recs)
+        vreasons = list(dict.fromkeys(
+            str(r.get("veto_reason") or "").strip()
+            for r in recs
+            if r.get("veto") and str(r.get("veto_reason") or "").strip()
+        ))
+        base["veto_reason"] = "; ".join(vreasons)[:600]
+        base["parse_ok"] = all(bool(r.get("parse_ok")) for r in recs)
+        errs = [str(r.get("error") or "").strip() for r in recs if str(r.get("error") or "").strip()]
+        if errs:
+            base["error"] = "; ".join(errs)[:300]
+        for lk in list_keys:
+            seen_items: list[Any] = []
+            seen_keys: set[str] = set()
+            for r in recs:
+                for item in (r.get(lk) or []):
+                    ik = json.dumps(item, sort_keys=True, ensure_ascii=False, default=str) if isinstance(item, (dict, list)) else str(item)
+                    if ik not in seen_keys:
+                        seen_keys.add(ik)
+                        seen_items.append(item)
+            base[lk] = seen_items
+        base["backend_tokens"] = sum(int(r.get("backend_tokens") or 0) for r in recs)
+        tcs = [r.get("tool_calls") for r in recs]
+        base["tool_calls"] = sum(int(tc) for tc in tcs if tc is not None) if all(tc is not None for tc in tcs) else None
+        base["tool_calls_verified"] = all(bool(r.get("tool_calls_verified")) for r in recs)
+        base["prompt_truncated"] = any(bool(r.get("prompt_truncated")) for r in recs)
+        merged.append(base)
+    return merged
 
 
 def _run_deliberators(
@@ -909,13 +978,21 @@ def _build_untracked_diff_preview(
     untracked_files: list[str],
     *,
     max_total_chars: int = 12000,
+    include_full: bool = False,
 ) -> str:
-    """Build a bounded synthetic unified-diff preview for newly created untracked text files."""
+    """Build a unified-diff preview for newly created untracked text files.
+
+    When ``include_full`` is False, bounds lines/bytes and emits explicit
+    ``[TRUNCATED: X/Y LINES]`` markers on truncation. When True, preserves full
+    text (up to 2MB per file) for Adaptive Diff Sharding.
+    """
     parts: list[str] = []
     used = 0
     root_resolved = Path(git_root).expanduser().resolve()
+    total_files = len(untracked_files)
+    included_files = 0
     for rel in untracked_files:
-        if used >= max_total_chars:
+        if not include_full and used >= max_total_chars:
             break
         if not rel:
             continue
@@ -942,7 +1019,7 @@ def _build_untracked_diff_preview(
             continue
         try:
             with fp.open("rb") as fh:
-                raw = fh.read(65536)
+                raw = fh.read(2 * 1024 * 1024 if include_full else 65536)
         except OSError:
             continue
         if b"\x00" in raw[:4096]:
@@ -951,7 +1028,9 @@ def _build_untracked_diff_preview(
         lines = text.splitlines()
         if not lines:
             continue
-        body_lines = [f"+{ln}" for ln in lines[:120]]
+        total_lines = len(lines)
+        kept_lines = lines if include_full else lines[:120]
+        body_lines = [f"+{ln}" for ln in kept_lines]
         header = (
             f"diff --git a/{rel_clean} b/{rel_clean}\n"
             f"new file mode 100644\n"
@@ -959,14 +1038,25 @@ def _build_untracked_diff_preview(
             f"+++ b/{rel_clean}\n"
             f"@@ -0,0 +1,{len(body_lines)} @@\n"
         )
-        chunk = header + "\n".join(body_lines) + "\n"
-        if used + len(chunk) > max_total_chars:
+        trunc_note = ""
+        if not include_full and total_lines > len(kept_lines):
+            trunc_note = f"+# [TRUNCATED: {len(kept_lines)}/{total_lines} LINES shown for {rel_clean}]\n"
+        chunk = header + "\n".join(body_lines) + "\n" + trunc_note
+        if not include_full and used + len(chunk) > max_total_chars:
             remain = max_total_chars - used
             if remain <= len(header) + 32:
+                parts.append(f"# [TRUNCATED: {included_files}/{total_files} UNTRACKED FILES shown]\n")
                 break
-            chunk = chunk[:remain] + "\n"
+            kept_body = chunk[:remain].rstrip("\n")
+            kept_count = max(1, kept_body.count("\n") - 4)
+            chunk = kept_body + f"\n+# [TRUNCATED: {kept_count}/{total_lines} LINES shown for {rel_clean}]\n"
+            parts.append(chunk)
+            used += len(chunk)
+            included_files += 1
+            break
         parts.append(chunk)
         used += len(chunk)
+        included_files += 1
     return "".join(parts)
 
 
@@ -1134,8 +1224,13 @@ def run_stage0_ground_truth(
             )
             if untracked_files:
                 preview_diff = _build_untracked_diff_preview(git_root, untracked_files)
+                full_untracked_diff = _build_untracked_diff_preview(git_root, untracked_files, include_full=True)
+            else:
+                full_untracked_diff = ""
+        else:
+            full_untracked_diff = ""
         if full_tracked_diff and diff_cap > 0 and len(full_tracked_diff) > diff_cap:
-            combined_full = "\n".join(p for p in (full_tracked_diff, preview_diff) if p.strip())
+            combined_full = "\n".join(p for p in (full_tracked_diff, full_untracked_diff or preview_diff) if p.strip())
             full_diff_path = _write_full_diff_file(combined_full)
             ptr_note = f" Full diff file: {full_diff_path}" if full_diff_path else ""
             real_diff = (
@@ -2127,6 +2222,7 @@ def run_council(
         "sycophancy": sycophancy,
         "meta": {
             "brand": "The Council",
+            "pipeline": "council_v1",
             "tool": tool_name,
             "provider": provider,
             "model": model,
@@ -2474,13 +2570,30 @@ def review_diff(
     resolved_panel = panel
     if resolved_panel is None and mode == "deep" and _panel_available("ceo_gate"):
         resolved_panel = "ceo_gate"
-    if use_v2 is True and stage0 and not diff.strip():
+    eff_prov, _ = runtime_provider(load_config())
+    v2_env_on = os.environ.get("COUNCIL_V2_PIPELINE", "1").strip().lower() not in {"0", "false", "no", "off"}
+    has_wd = (workdir or _resolve_stage0_workdir(None)) is not None
+    auto_v2 = (
+        use_v2 is True
+        or (
+            use_v2 is None
+            and v2_env_on
+            and eff_prov != "offline"
+            and call_model is _ORIGINAL_CALL_MODEL
+            and stage0
+            and has_wd
+            and mode == "deep"
+        )
+    )
+    if auto_v2 and stage0:
         return run_council_v2(
             objective or "Review code diff",
             repo_path=workdir,
             workdir=workdir,
             context=objective,
             files=files,
+            diff=diff,
+            allow_synthetic_diff=allow_synthetic_diff,
             risk_level=risk_level,
             panel=resolved_panel or "auto",
             extra_personas=extra_personas,
@@ -2604,6 +2717,8 @@ def run_council_v2(
     workdir: str | Path | None = None,
     context: str = "",
     files: list[str] | None = None,
+    diff: str = "",
+    allow_synthetic_diff: bool | None = None,
     risk_level: str = "medium",
     panel: str = "auto",
     extra_personas: list[str] | None = None,
@@ -2618,9 +2733,14 @@ def run_council_v2(
     cancel_check=None,
     verdict_only: bool = False,
     base_ref: str = "",
+    deadline: Any = None,
 ) -> dict[str, Any]:
     """Unified 4-stage Council v2.0 pipeline (Stage 0 -> Stage 1 -> Stage 2 -> Stage 2.5 -> Stage 3)."""
     reset_backend_circuit_breaker()
+    if deadline is None:
+        from .client import Deadline as _Deadline, _validate_positive_finite_float as _vfloat
+        raw_pt = os.environ.get("COUNCIL_PIPELINE_TIMEOUT", "1800").strip() or "1800"
+        deadline = _Deadline(_vfloat(raw_pt, name="COUNCIL_PIPELINE_TIMEOUT"))
     _phase = on_phase if callable(on_phase) else (lambda *_a, **_k: None)
     _ck = cancel_check if callable(cancel_check) else None
     if _ck is None or on_phase is None:
@@ -2647,11 +2767,15 @@ def run_council_v2(
         env_model = os.environ.get("COUNCIL_MODEL", "").strip()
         if env_model.lower() == "inherit":
             raise ValueError("Model 'inherit' is banned in Council v2.0; configure an explicit model ID.")
+        for env_key in ("COUNCIL_DELIBERATOR_MODEL", "COUNCIL_VERIFIER_MODEL", "COUNCIL_ARBITER_MODEL"):
+            if os.environ.get(env_key, "").strip().lower() == "inherit":
+                raise ValueError(f"Model 'inherit' is banned in {env_key}; configure an explicit model ID.")
         eff_base_model = "" if env_model.lower() in placeholders else env_model
         delib_model = os.environ.get("COUNCIL_DELIBERATOR_MODEL", "").strip() or eff_base_model or profile_models["deliberator"]
         verif_model = os.environ.get("COUNCIL_VERIFIER_MODEL", "").strip() or eff_base_model or profile_models["verifier"]
         arb_model = os.environ.get("COUNCIL_ARBITER_MODEL", "").strip() or eff_base_model or profile_models["arbiter"]
 
+    deadline.check("stage0")
     _phase("stage0")
     env = prepare_blind_envelope(
         repo_path=eff_repo_input,
@@ -2663,6 +2787,8 @@ def run_council_v2(
         arbiter_profile=arbiter_profile,
         context=context,
         files=files,
+        diff=diff,
+        allow_synthetic_diff=allow_synthetic_diff,
         risk_level=risk_level,
         blind=blind,
         evidence_receipts=evidence_receipts,
@@ -2680,21 +2806,118 @@ def run_council_v2(
     run_id = str(env.get("run_id") or "")
     run_dir = str(env.get("run_dir") or "")
 
+    # Adaptive Diff Sharding: ensure 100% of diff is reviewed within prompt budget.
+    full_diff_path = str(stage0_report.get("full_diff_path") or "").strip()
+    full_diff_text = str(stage0_report.get("real_diff") or "")
+    if full_diff_path and os.path.isfile(full_diff_path):
+        try:
+            full_diff_text = Path(full_diff_path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+    prompt_budget = dossier.prompt_max_chars(provider)
+    stage0_base_text = str(env.get("_stage0_block") or "")
+    prior_findings_txt = str(env.get("_prior_findings_block") or "")
+    overhead_chars = len(objective_or_action) + len(stage0_base_text) + len(prior_findings_txt) + 4096
+
+    deadline.check("stage1")
     _phase(f"deliberating:{provider}/{delib_model}")
-    deliberations = _run_deliberators(
-        personas_list,
-        roster,
-        objective_or_action,
-        context=deliberator_context,
-        provider=provider,
-        model=delib_model,
-        evidence_search=False,
-        max_tokens=max_tokens,
-        cancel_check=_ck,
-        valid_receipt_ids=valid_receipt_ids,
-        diff_files=diff_files_list,
-        repo_root=env["repo_path"],
+    waves: list[list[dict[str, Any]]] = []
+    prompt_chars_list: list[int] = []
+    shard_coverage: dict[str, Any] = {
+        "shards": 1,
+        "files_covered": len(diff_files_list),
+        "total_diff_chars": len(full_diff_text),
+    }
+
+    needs_sharding = bool(
+        full_diff_text.strip()
+        and (len(deliberator_context) + len(objective_or_action) > prompt_budget or len(full_diff_text) + overhead_chars > prompt_budget)
     )
+    if needs_sharding:
+        shard_cap = max(2_000, min(85_000, max(2_000, prompt_budget - overhead_chars - 24_000)))
+        shards = dossier.split_diff_into_shards(full_diff_text, max_shard_diff_chars=shard_cap)
+        shard_coverage = {
+            "shards": len(shards),
+            "files_covered": len({f for s in shards for f in (s.get("files") or [])}) or len(diff_files_list),
+            "total_diff_chars": len(full_diff_text),
+        }
+        for shard in shards:
+            s_idx = shard["index"]
+            s_tot = shard["total"]
+            s_diff = str(shard["diff"])
+            s_files = list(shard.get("files") or diff_files_list)
+            s_header = f"[ADAPTIVE DIFF SHARD {s_idx}/{s_tot} — files: {', '.join(s_files)}]\n"
+            s_dossier = dossier.build_ground_truth_dossier(
+                repo_root=env["repo_path"],
+                diff_text=s_diff,
+                diff_files=s_files,
+                stage0_block=s_header + stage0_base_text,
+                prior_findings_block=prior_findings_txt,
+                max_chars=max(8_000, min(48_000, prompt_budget - len(s_diff) - len(objective_or_action) - 2048)),
+            )
+            s_ctx = prompts.build_blind_envelope(
+                objective_or_spec=objective_or_action,
+                real_diff=s_diff,
+                stage0_block=s_dossier["text"] or (s_header + stage0_base_text),
+                builder_claim=context,
+                blind=blind,
+                full_diff_path=full_diff_path,
+                diff_files=diff_files_list,
+            )
+            prompt_chars_list.append(len(s_ctx) + len(objective_or_action))
+            waves.append(
+                _run_deliberators(
+                    personas_list,
+                    roster,
+                    objective_or_action,
+                    context=s_ctx,
+                    provider=provider,
+                    model=delib_model,
+                    evidence_search=False,
+                    max_tokens=max_tokens,
+                    cancel_check=_ck,
+                    valid_receipt_ids=valid_receipt_ids,
+                    diff_files=diff_files_list,
+                    repo_root=env["repo_path"],
+                )
+            )
+        deliberations = _merge_sharded_deliberations(waves)
+    else:
+        single_ctx = deliberator_context
+        if full_diff_path and full_diff_text.strip() and len(full_diff_text) > len(str(stage0_report.get("real_diff") or "")):
+            s_dossier = dossier.build_ground_truth_dossier(
+                repo_root=env["repo_path"],
+                diff_text=full_diff_text,
+                diff_files=diff_files_list,
+                stage0_block=stage0_base_text,
+                prior_findings_block=prior_findings_txt,
+            )
+            single_ctx = prompts.build_blind_envelope(
+                objective_or_spec=objective_or_action,
+                real_diff=full_diff_text,
+                stage0_block=s_dossier["text"] or stage0_base_text,
+                builder_claim=context,
+                blind=blind,
+                full_diff_path=full_diff_path,
+                diff_files=diff_files_list,
+            )
+            deliberator_context = single_ctx
+        prompt_chars_list.append(len(single_ctx) + len(objective_or_action))
+        deliberations = _run_deliberators(
+            personas_list,
+            roster,
+            objective_or_action,
+            context=single_ctx,
+            provider=provider,
+            model=delib_model,
+            evidence_search=False,
+            max_tokens=max_tokens,
+            cancel_check=_ck,
+            valid_receipt_ids=valid_receipt_ids,
+            diff_files=diff_files_list,
+            repo_root=env["repo_path"],
+        )
+
     failures = [d for d in deliberations if d.get("error")]
     if failures and len(failures) == len(deliberations):
         raise CouncilBackendUnavailable(
@@ -2704,6 +2927,8 @@ def run_council_v2(
             last_error="; ".join(str(d.get("error"))[:120] for d in failures[:3]),
         )
 
+    reset_backend_circuit_breaker(provider)
+    deadline.check("stage2")
     verifier_result: dict[str, Any] | None = None
     try:
         from . import verifier_agent as _va
@@ -2723,6 +2948,17 @@ def run_council_v2(
                     mode="deep",
                     cancel_check=_ck,
                 )
+                # DA-06: union Stage 2 criterion_ids/manifest request_ids into valid_receipt_ids
+                for mf in (verifier_result.get("manifest") or []):
+                    if isinstance(mf, dict):
+                        m_rid = str(mf.get("request_id") or mf.get("id") or "").strip()
+                        if m_rid:
+                            valid_receipt_ids.add(m_rid)
+                for sr in (verifier_result.get("receipts") or []):
+                    if isinstance(sr, dict):
+                        s_cid = str(sr.get("criterion_id") or "").strip()
+                        if s_cid:
+                            valid_receipt_ids.add(s_cid)
                 if verifier_result.get("ran") and verifier_result.get("findings"):
                     ctx_by_persona: dict[str, str] = {}
                     for d in deliberations:
@@ -2741,9 +2977,14 @@ def run_council_v2(
                                 }
                                 for f in mine
                             ]
+                            for mr in mine_receipts:
+                                mc = str(mr.get("criterion_id") or "").strip()
+                                if mc:
+                                    valid_receipt_ids.add(mc)
                             pblock, _pq, _ps = _format_receipts(mine_receipts)
                             if pblock:
                                 ctx_by_persona[pid] = f"{deliberator_context}\n\n[Findings for your specific concerns]\n{pblock}"
+                    stage0_report["valid_receipt_ids"] = sorted(valid_receipt_ids)
                     if ctx_by_persona:
                         _phase(f"re-deliberating:{provider}/{delib_model}")
                         deliberations = _run_deliberators(
@@ -2801,6 +3042,8 @@ def run_council_v2(
             "verification_skipped_reason": "verifier_exception",
         }
 
+    reset_backend_circuit_breaker(provider)
+    deadline.check("forensics")
     _phase("forensics")
     v_log_path = verifier_result.get("log_path") if isinstance(verifier_result, dict) else None
     forensics_res = forensics.audit_critics_and_verifier(
@@ -2812,6 +3055,7 @@ def run_council_v2(
     )
     critic_session_audits = forensics_res["critic_session_audits"]
 
+    deadline.check("stage3")
     _phase(f"arbiter:{provider}/{arb_model}")
     arb_persona = str((env.get("arbiter_brief") or {}).get("persona") or "arbiter")
     arb_meta = roster.personas.get(arb_persona, {}) if hasattr(roster, "personas") else {}
@@ -2831,6 +3075,9 @@ def run_council_v2(
         strict_sources=True,
     )
 
+    any_prompt_trunc = any(bool(d.get("prompt_truncated")) for d in deliberations if isinstance(d, dict)) or bool(
+        isinstance(arbiter_raw, dict) and arbiter_raw.get("prompt_truncated")
+    )
     res = adjudicate_verdicts(
         repo_path=env["repo_path"],
         git_state_hash=git_state_hash,
@@ -2864,11 +3111,18 @@ def run_council_v2(
     res["meta"]["verifier_model"] = verif_model
     res["meta"]["run_id"] = run_id
     res["meta"]["run_dir"] = run_dir
+    res["meta"]["prompt_chars"] = max(prompt_chars_list) if prompt_chars_list else len(deliberator_context)
+    res["meta"]["prompt_truncated"] = any_prompt_trunc
+    res["meta"]["shard_coverage"] = shard_coverage
     res["meta"]["tool_calls"] = [d.get("tool_calls") for d in deliberations if isinstance(d, dict)]
     res["meta"]["arbiter_tool_calls"] = arbiter_raw.get("tool_calls") if isinstance(arbiter_raw, dict) else None
     res["meta"]["tool_calls_verified"] = bool(deliberations) and all(
         bool(d.get("tool_calls_verified")) for d in deliberations if isinstance(d, dict)
     )
+    if any_prompt_trunc:
+        res["verdict"] = "deny"
+        res["gate"] = "deny"
+        res["meta"]["forensic_error"] = "binary_prompt_truncation_detected"
     if verifier_result is not None:
         res["verification"] = {
             "ran": bool(verifier_result.get("ran", False)),
@@ -2942,7 +3196,6 @@ def gate(
             and call_model is _ORIGINAL_CALL_MODEL
             and stage0
             and has_wd
-            and not diff.strip()
             and eff_mode == "deep"
         )
     )
@@ -2953,6 +3206,8 @@ def gate(
             workdir=workdir,
             context=context,
             files=files,
+            diff=diff,
+            allow_synthetic_diff=allow_synthetic_diff,
             risk_level=normalized,
             panel=eff_panel or "auto",
             extra_personas=extra_personas,
@@ -3155,6 +3410,8 @@ def prepare_blind_envelope(
     arbiter_profile: str = "true_ceo",
     context: str = "",
     files: list[str] | None = None,
+    diff: str = "",
+    allow_synthetic_diff: bool | None = None,
     risk_level: str = "medium",
     blind: bool = True,
     evidence_receipts: list[dict[str, Any]] | None = None,
@@ -3257,9 +3514,9 @@ def prepare_blind_envelope(
                 workdir=eff_repo,
                 objective_or_spec=eff_spec,
                 final_response=context,
-                diff="",
+                diff=diff,
                 files=files,
-                allow_synthetic_diff=True,
+                allow_synthetic_diff=True if allow_synthetic_diff is None else bool(allow_synthetic_diff),
                 run_autocheck=True,
                 evidence_receipts=evidence_receipts,
                 include_recent_commits=True,
@@ -3504,6 +3761,8 @@ def prepare_blind_envelope(
         "blind": blind,
         "stage0_report": stage0_data,
         "deliberator_context": deliberator_context,
+        "_stage0_block": stage0_block,
+        "_prior_findings_block": prior_findings_block,
         "valid_receipt_ids": stage0_data.get("valid_receipt_ids", []),
         "diff_files": stage0_data.get("diff_files", []),
         "persona_briefs": persona_briefs,
@@ -3947,6 +4206,44 @@ def adjudicate_verdicts(
             audited_personas: set[str] = set()
             flagged_audits: list[str] = []
             bad_audit_entry = False
+            # DA-03/F5: scope Stage 2 confirmed-defect minor-slip waiver strictly per critic persona
+            persona_confirmed_defect: set[str] = set()
+            if isinstance(verifier_result, dict):
+                rid_to_personas: dict[str, set[str]] = {}
+                for attr_entry in (verifier_result.get("attributed") or []):
+                    if not isinstance(attr_entry, dict):
+                        continue
+                    ap_list = [
+                        _canonicalize_persona(str(p), roster).lower()
+                        for p in (attr_entry.get("personas") or [])
+                        if str(p).strip()
+                    ]
+                    for r_id in (attr_entry.get("request_ids") or []):
+                        s_rid = str(r_id or "").strip()
+                        if s_rid:
+                            rid_to_personas.setdefault(s_rid, set()).update(ap_list)
+                for d_item in deliberations:
+                    dp = _canonicalize_persona(str(d_item.get("persona") or d_item.get("role") or ""), roster).lower()
+                    for vr_item in (d_item.get("verification_requests") or []):
+                        if isinstance(vr_item, dict):
+                            v_rid = str(vr_item.get("id") or vr_item.get("request_id") or "").strip()
+                            if v_rid and dp:
+                                rid_to_personas.setdefault(v_rid, set()).add(dp)
+                for m_entry in (verifier_result.get("manifest") or []):
+                    if not isinstance(m_entry, dict):
+                        continue
+                    if str(m_entry.get("status") or "").strip().upper() == "CONFIRMED_DEFECT":
+                        m_rid = str(m_entry.get("request_id") or m_entry.get("id") or "").strip()
+                        if m_rid in rid_to_personas:
+                            persona_confirmed_defect.update(rid_to_personas[m_rid])
+                for vf_entry in (verifier_result.get("findings") or []):
+                    if not isinstance(vf_entry, dict):
+                        continue
+                    if str(vf_entry.get("status") or "").strip().lower() == "fail":
+                        vf_lbl = str(vf_entry.get("label") or "").strip()
+                        if vf_lbl in rid_to_personas:
+                            persona_confirmed_defect.update(rid_to_personas[vf_lbl])
+
             for entry in critic_session_audits:
                 if not isinstance(entry, dict):
                     bad_audit_entry = True
@@ -3966,22 +4263,13 @@ def adjudicate_verdicts(
                     or sess_ok == 0
                     or (isinstance(sess_ok, str) and sess_ok.strip().lower() in {"false", "0", "no", ""})
                 )
-                _stage2_confirmed_defect = isinstance(verifier_result, dict) and (
-                    any(
-                        isinstance(m, dict) and str(m.get("status") or "").strip().upper() == "CONFIRMED_DEFECT"
-                        for m in (verifier_result.get("manifest") or [])
-                    )
-                    or any(
-                        isinstance(vf, dict) and str(vf.get("status") or "").strip().lower() == "fail"
-                        for vf in (verifier_result.get("findings") or [])
-                    )
-                )
+                persona_has_confirmed_defect = canon_ap in persona_confirmed_defect
                 minor_slip_ok = (
                     audit_status == "MINOR_CITATION_SLIP"
                     and rel == "medium"
                     and not sess_bad
                     and (
-                        _stage2_confirmed_defect
+                        persona_has_confirmed_defect
                         or (canon_ap not in vetoing_personas and canon_ap not in confirmed_blocker_personas)
                     )
                 )

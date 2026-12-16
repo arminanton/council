@@ -338,7 +338,11 @@ class RunStore:
         with self._lock:
             st = self._runs.get(key)
             if st is not None and st.status in ("running", "done"):
-                return st, False
+                if st.status == "running" and st.is_cancelled():
+                    # Do not keep returning a cancelled/abandoned run slot as active
+                    pass
+                else:
+                    return st, False
             cached = self._load_cached(key)
             if cached is not None:
                 st = RunState(
@@ -457,6 +461,13 @@ class RunStore:
 def _safe_kill(pid: int) -> None:
     import signal
 
+    try:
+        pgid = os.getpgid(pid)
+        if pgid > 0 and pgid != os.getpgrp():
+            os.killpg(pgid, signal.SIGKILL)
+            return
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
     try:
         os.kill(pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError, OSError):
