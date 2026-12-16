@@ -102,8 +102,6 @@ def choose_strategy(provider: str | None, *, workdir: str | None = None) -> str:
             if p in _AGENT_PROVIDERS:
                 if p in {"agy", "antigravity"}:
                     binary = os.environ.get("AGY_CLI", "agy")
-                elif p.startswith("copilot"):
-                    binary = os.environ.get("COPILOT_CLI", "copilot")
                 else:
                     binary = os.environ.get("CODEX_CLI", "codex")
                 if shutil.which(binary):
@@ -1271,12 +1269,14 @@ def run_deep_verifier_tmux(
         '"independent_findings":[{"label":"...","status":"pass|fail","detail":"...","command":"..."}]}'
     )
     norm_provider = (provider or "").strip().lower()
-    if norm_provider in _PLAIN_TEXT_DEEP_PROVIDERS:
+    if not norm_provider:
+        eff_provider = "agy"
+    elif norm_provider not in _STRUCTURED_DEEP_PROVIDERS:
         out["provider"] = norm_provider
         out["strategy"] = "local_readonly"
         return _run_local_readonly_verification(question, [a["item"] for a in attributed], context, wd, out)
-
-    eff_provider = norm_provider if norm_provider in _STRUCTURED_DEEP_PROVIDERS else "agy"
+    else:
+        eff_provider = norm_provider
     out["provider"] = eff_provider
     command = _agent_command(eff_provider, model, prompt)
     if not command or not shutil.which(command[0]):
@@ -1318,8 +1318,6 @@ def run_deep_verifier_tmux(
         lp = Path(wres.log_path)
         if lp.is_file():
             raw_text = _read_log_bounded(lp, provider=eff_provider)
-        else:
-            raw_text = wres.stdout
     else:
         raw_text = wres.stdout
     if eff_provider in {"agy", "antigravity"}:
@@ -1348,7 +1346,7 @@ def run_deep_verifier_tmux(
     out["manifest"] = manifest
     out["independent_findings"] = independent
     out["missing_request_ids"] = missing_ids
-    if wres.status == "failed" and not manifest and not independent:
+    if wres.status == "failed":
         err_msg = wres.stall_reason or f"verifier exited with code {wres.exit_code}"
         out["verification_incomplete"] = True
         out["error"] = err_msg

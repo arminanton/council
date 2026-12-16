@@ -2845,10 +2845,11 @@ def prepare_blind_envelope(
         "arbiter_brief": arbiter_brief,
         "instructions": (
             "Invoke parallel subagents (one per entry in persona_briefs) returning strict JSON "
-            "matching DELIBERATOR_CONTRACT, then invoke the arbiter subagent with arbiter_brief, "
-            "the critic outputs, AND every critic's exact transcript.jsonl / transcript_full.jsonl paths "
+            "matching DELIBERATOR_CONTRACT, run mandatory Stage 2 verification whenever critics emit "
+            "verification_requests, invoke the arbiter subagent with arbiter_brief, the critic outputs, "
+            "Stage 2 verifier_result, AND every critic's exact transcript.jsonl / transcript_full.jsonl paths "
             "to perform full session-log forensic review (returning arbiter_verdict and critic_session_audits), "
-            "and finally call adjudicate_verdicts."
+            "and finally call adjudicate_verdicts passing verifier_result."
         ),
     }
 
@@ -3256,17 +3257,18 @@ def adjudicate_verdicts(
             elif flagged_audits:
                 forensic_error = f"Critic session forensic audit flagged unreliable/failed session(s): {', '.join(flagged_audits)}"
         if not forensic_error:
-            has_ver_reqs = any(
-                isinstance(d, dict) and bool(d.get("verification_requests"))
-                for d in deliberations
-            )
-            if verifier_result is None and has_ver_reqs:
+            expected_req_ids = forensics._extract_expected_request_ids(deliberations)
+            if verifier_result is None and expected_req_ids:
                 forensic_error = "Missing mandatory Stage 2 verifier_result when critics emitted verification_requests"
             elif verifier_result is not None:
                 v_audit = (
                     auto_verifier_audit
                     if auto_verifier_audit is not None
-                    else forensics.audit_verifier_manifest(verifier_result, repo_root=eff_repo)
+                    else forensics.audit_verifier_manifest(
+                        verifier_result,
+                        repo_root=eff_repo,
+                        expected_request_ids=expected_req_ids,
+                    )
                 )
                 if not v_audit.get("ok"):
                     issues = "; ".join(str(x) for x in (v_audit.get("issues") or [])[:4])

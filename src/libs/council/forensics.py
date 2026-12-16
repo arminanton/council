@@ -304,6 +304,73 @@ def _open_private_log(path: Path):
     return os.fdopen(fd, "rb")
 
 
+def _extract_expected_request_ids(deliberations: list[dict[str, Any]]) -> list[str]:
+    """Collect unique Stage 1 critic verification_requests IDs in first-seen order."""
+    seen_instr: set[str] = set()
+    out: list[str] = []
+    seen_ids: set[str] = set()
+    for d in deliberations or []:
+        if not isinstance(d, dict):
+            continue
+        for vr in d.get("verification_requests") or []:
+            if not isinstance(vr, dict):
+                continue
+            rid = str(vr.get("id") or vr.get("request_id") or "").strip()
+            instr = str(vr.get("instruction") or vr.get("check") or "").strip()
+            if instr and len(instr) >= 8:
+                key = instr.lower()[:120]
+                if key in seen_instr:
+                    continue
+                seen_instr.add(key)
+            if rid and rid not in seen_ids:
+                seen_ids.add(rid)
+                out.append(rid)
+    return out
+
+
+def _default_audit_root() -> Path:
+    base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.council/workspace")
+    return Path(base).expanduser().resolve() / "audit"
+
+
+def _is_confined_path(
+    cand: Path,
+    allowed_roots: list[Path],
+    *,
+    reject_root: Path | None = None,
+    reject_symlinks: bool = False,
+) -> bool:
+    try:
+        if reject_symlinks and cand.is_symlink():
+            return False
+        resolved = cand.resolve()
+    except OSError:
+        return False
+    if reject_root is not None:
+        try:
+            rr = reject_root.resolve()
+            if resolved == rr or resolved.is_relative_to(rr):
+                return False
+        except OSError:
+            return False
+    for ar in allowed_roots:
+        try:
+            ar_res = ar.resolve()
+            if resolved == ar_res or resolved.is_relative_to(ar_res):
+                if reject_symlinks:
+                    cur = cand
+                    while True:
+                        if cur.is_symlink():
+                            return False
+                        if cur == ar or cur == ar_res or cur.parent == cur:
+                            break
+                        cur = cur.parent
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _read_tail_complete_lines(
     fh,
     size: int,
@@ -351,7 +418,15 @@ def _read_tail_complete_lines(
         fh.seek(read_start)
         candidate = fh.read(line_end - read_start)
         if read_start == 0:
-            return candidate[-max_bytes:] if len(candidate) > max_bytes else candidate
+            if len(candidate) <= max_bytes:
+                return candidate
+            nl = candidate.find(b"\n")
+            while nl != -1 and len(candidate) - (nl + 1) > max_bytes:
+                nl = candidate.find(b"\n", nl + 1)
+            if nl != -1 and nl + 1 < len(candidate):
+                return candidate[nl + 1 :]
+            # First line itself exceeded max_bytes; keep advancing or return b""
+            return b""
         if candidate[:1] == b"\n":
             return candidate[1:]
         first_nl = candidate.find(b"\n")
@@ -581,11 +656,45 @@ def _extract_log_searchable_text(log_text: str, *, provider: str = "") -> str:
     return _extract_searchable_from_lines(log_text.splitlines(), provider=provider)
 
 
+def _file_has_valid_header(path: Path, *, provider: str = "") -> bool:
+    bound_family = _STRUCTURED_PROVIDER_MAP.get((provider or "").strip().lower())
+    if not bound_family:
+        return False
+    fh = _open_private_log(path)
+    if fh is None:
+        return False
+    try:
+        with fh:
+            scanned = 0
+            limit = 4 * 1024 * 1024
+            while scanned < limit:
+                raw_line = fh.readline(limit - scanned)
+                if not raw_line:
+                    break
+                scanned += len(raw_line)
+                if not raw_line.endswith(b"\n") and scanned >= limit:
+                    break
+                s = raw_line.decode("utf-8", errors="replace").strip()
+                if not s.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(s)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(obj, dict) and _detect_header_family(obj, allowed_family=bound_family) == bound_family:
+                    return True
+            return False
+    except OSError:
+        return False
+
+
 def audit_verifier_manifest(
     verifier_result: dict[str, Any] | None,
     *,
     verifier_log_path: str | Path | None = None,
     repo_root: str | Path | None = None,
+    audit_root: str | Path | None = None,
+    expected_request_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Verify Stage 2 Verifier manifest claims against real log and artifact files."""
     if verifier_result is None:
@@ -601,41 +710,97 @@ def audit_verifier_manifest(
     elif err_str:
         issues.append(err_str)
 
-    missing_ids = verifier_result.get("missing_request_ids") or []
+    raw_missing = verifier_result.get("missing_request_ids")
+    if raw_missing is not None and not isinstance(raw_missing, (list, tuple)):
+        issues.append("Verifier missing_request_ids has invalid type")
+        missing_ids: list[Any] = []
+    else:
+        missing_ids = list(raw_missing or [])
     if missing_ids:
         issues.append(f"Verifier missing request_ids: {', '.join(str(x) for x in missing_ids)}")
 
-    stall_status = str(verifier_result.get("stall_status") or "").strip()
-    wd_status = str((verifier_result.get("watchdog") or {}).get("status") or "").strip()
-    fail_statuses = {"VERIFIER_STALLED", "max_wall_exceeded", "error", "failed"}
-    if stall_status in fail_statuses or wd_status in fail_statuses:
+    raw_wd = verifier_result.get("watchdog")
+    if raw_wd is not None and not isinstance(raw_wd, dict):
+        issues.append("Verifier watchdog metadata has invalid type")
+        wd_dict: dict[str, Any] = {}
+    else:
+        wd_dict = raw_wd or {}
+
+    stall_status = str(verifier_result.get("stall_status") or "").strip().lower()
+    wd_status = str(wd_dict.get("status") or "").strip().lower()
+    allowed_wd_statuses = {"", "completed", "ok"}
+    if stall_status not in allowed_wd_statuses or wd_status not in allowed_wd_statuses:
         reason = str(
             verifier_result.get("stall_reason")
-            or (verifier_result.get("watchdog") or {}).get("stall_reason")
+            or wd_dict.get("stall_reason")
             or stall_status
             or wd_status
         ).strip()
         issues.append(f"Verifier execution failed ({stall_status or wd_status}): {reason}")
 
-    lp = Path(verifier_log_path) if verifier_log_path else (
-        Path(verifier_result["log_path"]) if verifier_result.get("log_path") else None
+    root = Path(repo_root).expanduser().resolve() if repo_root else None
+    eff_audit_root = (
+        Path(audit_root).expanduser().resolve() if audit_root else _default_audit_root()
     )
+
+    raw_log_path = verifier_result.get("log_path")
+    if raw_log_path is not None and not isinstance(raw_log_path, str):
+        issues.append("Verifier log_path has invalid type")
+        lp: Path | None = None
+    elif verifier_log_path is not None:
+        lp = Path(verifier_log_path)
+    elif raw_log_path:
+        lp = Path(raw_log_path)
+    else:
+        lp = None
+
     provider = str(verifier_result.get("provider") or "")
     searchable_log = ""
-    if lp and lp.is_file():
-        extracted = _extract_searchable_from_file(lp, provider=provider)
-        searchable_log = _normalize_ws(extracted) if extracted else ""
-    manifest = verifier_result.get("manifest") or []
+    has_valid_header = False
+    if lp is not None:
+        if not _is_confined_path(lp, [eff_audit_root], reject_root=root, reject_symlinks=True):
+            issues.append("Verifier log_path outside trusted audit root")
+        elif lp.is_file():
+            has_valid_header = _file_has_valid_header(lp, provider=provider)
+            extracted = _extract_searchable_from_file(lp, provider=provider)
+            searchable_log = _normalize_ws(extracted) if extracted else ""
+
+    raw_manifest = verifier_result.get("manifest")
+    if raw_manifest is not None and not isinstance(raw_manifest, list):
+        issues.append("Verifier manifest has invalid type")
+        manifest: list[Any] = []
+    else:
+        manifest = list(raw_manifest or [])
+
+    raw_receipts = verifier_result.get("receipts")
+    if raw_receipts is not None and not isinstance(raw_receipts, list):
+        issues.append("Verifier receipts has invalid type")
+        receipts_list: list[Any] = []
+    else:
+        receipts_list = list(raw_receipts or [])
+
     strategy = str(verifier_result.get("strategy") or "").strip().lower()
-    if not manifest and strategy not in {"local_readonly", "search"}:
-        issues.append("Verifier manifest is empty")
-    root = Path(repo_root).expanduser().resolve() if repo_root else None
+    allowed_artifact_roots = [r for r in (root, eff_audit_root) if r is not None]
+    seen_manifest_ids: set[str] = set()
+
+    if not manifest:
+        if strategy in {"local_readonly", "search"}:
+            valid_fallback_receipts = [
+                r for r in receipts_list
+                if isinstance(r, dict) and str(r.get("status") or "").lower() in {"pass", "fail"}
+            ]
+            if verifier_result.get("ran") is not True or not valid_fallback_receipts:
+                issues.append(f"Verifier {strategy} fallback produced no verified receipts (ran={verifier_result.get('ran')!r})")
+        else:
+            issues.append("Verifier manifest is empty")
 
     for item in manifest:
         if not isinstance(item, dict):
             issues.append("Verifier manifest contains non-dict entry")
             continue
-        rid = str(item.get("request_id") or item.get("id") or "?")
+        rid = str(item.get("request_id") or item.get("id") or "?").strip()
+        if rid and rid != "?":
+            seen_manifest_ids.add(rid)
         st = str(item.get("status") or "").strip().upper()
         for ap in item.get("artifact_paths") or []:
             ap_str = str(ap or "").strip()
@@ -644,7 +809,9 @@ def audit_verifier_manifest(
             cand = Path(ap_str)
             if not cand.is_absolute() and root is not None:
                 cand = root / cand
-            if not cand.exists():
+            if not _is_confined_path(cand, allowed_artifact_roots, reject_symlinks=True):
+                issues.append(f"Verifier {rid}: artifact_path outside allowed roots: {ap_str}")
+            elif not cand.exists():
                 issues.append(f"Verifier {rid}: missing artifact_path {ap_str}")
         if st in ("CONFIRMED_PASS", "CONFIRMED_DEFECT"):
             excerpt = str(item.get("observed_excerpt") or "").strip()
@@ -662,8 +829,28 @@ def audit_verifier_manifest(
             ).strip()
             if not reason_txt:
                 issues.append(f"Verifier {rid}: UNVERIFIABLE_WITH_REASON missing reason/excerpt")
+            elif not has_valid_header or not searchable_log:
+                issues.append(f"Verifier {rid}: UNVERIFIABLE_WITH_REASON lacks verified log tool-output evidence")
         else:
             issues.append(f"Verifier {rid}: unrecognized status {st!r}")
+
+    if manifest and verified == 0 and not issues:
+        issues.append("Verifier manifest has zero verified entries")
+
+    if expected_request_ids:
+        if manifest:
+            uncovered = [eid for eid in expected_request_ids if eid not in seen_manifest_ids]
+            if uncovered:
+                issues.append(f"Verifier manifest omitted expected request_ids: {', '.join(uncovered)}")
+        elif strategy in {"local_readonly", "search"}:
+            valid_fallback_receipts = [
+                r for r in receipts_list
+                if isinstance(r, dict) and str(r.get("status") or "").lower() in {"pass", "fail"}
+            ]
+            if verifier_result.get("ran") is not True or not valid_fallback_receipts:
+                issues.append(
+                    f"Verifier {strategy} fallback did not verify expected request_ids: {', '.join(expected_request_ids)}"
+                )
 
     return {"ok": len(issues) == 0, "issues": issues, "verified_entries": verified}
 
@@ -675,6 +862,7 @@ def audit_critics_and_verifier(
     stage0_report: dict[str, Any] | None = None,
     verifier_result: dict[str, Any] | None = None,
     verifier_log_path: str | Path | None = None,
+    audit_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run deterministic 0-token forensics over all critics and Stage 2 Verifier."""
     repo = Path(repo_root).expanduser().resolve()
@@ -785,10 +973,13 @@ def audit_critics_and_verifier(
             "flaws": flaws,
         })
 
+    expected_request_ids = _extract_expected_request_ids(deliberations)
     verifier_audit = audit_verifier_manifest(
         verifier_result,
         verifier_log_path=verifier_log_path,
         repo_root=repo,
+        audit_root=audit_root,
+        expected_request_ids=expected_request_ids,
     )
     return {
         "critic_session_audits": audits,

@@ -725,7 +725,8 @@ def _extract_agy_json_response(
     if strict_stream_result:
         strict_cid = ""
         strict_resp: str | None = None
-        for line in reversed(stripped.splitlines()):
+        saw_terminal_error = False
+        for line in stripped.splitlines():
             s = line.strip()
             if not s.startswith("{"):
                 continue
@@ -735,13 +736,22 @@ def _extract_agy_json_response(
                 continue
             if not isinstance(obj, dict):
                 continue
+            ev = str(obj.get("event") or "").strip()
+            if ev not in {"init", "step_update", "error", "result"}:
+                continue
             cid = str(
                 obj.get("conversation_id")
                 or obj.get("conversationId")
                 or obj.get("session_id")
                 or ""
             ).strip()
-            if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+            if cid:
+                strict_cid = cid
+            if ev == "error":
+                saw_terminal_error = True
+                strict_resp = None
+                continue
+            if ev == "result" and isinstance(obj.get("result"), dict):
                 inner = obj["result"]
                 inner_cid = str(
                     inner.get("conversation_id")
@@ -749,13 +759,22 @@ def _extract_agy_json_response(
                     or inner.get("session_id")
                     or cid
                 ).strip()
-                if inner_cid and not strict_cid:
+                if inner_cid:
                     strict_cid = inner_cid
-                if strict_resp is None and isinstance(inner.get("response"), str):
-                    strict_resp = inner["response"].strip()
-            elif cid and not strict_cid:
-                strict_cid = cid
-        return ("" if strict_resp is None else strict_resp), strict_cid
+                if str(inner.get("status") or "").strip().upper() == "ERROR":
+                    saw_terminal_error = True
+                    strict_resp = None
+                    continue
+                resp_val = inner.get("response")
+                if isinstance(resp_val, str):
+                    saw_terminal_error = False
+                    strict_resp = resp_val.strip()
+                elif isinstance(resp_val, (dict, list)):
+                    saw_terminal_error = False
+                    strict_resp = json.dumps(resp_val, ensure_ascii=False)
+        if saw_terminal_error or strict_resp is None:
+            return "", strict_cid
+        return strict_resp, strict_cid
 
     def _unpack(obj: object) -> tuple[bool, str, str]:
         if not isinstance(obj, dict):

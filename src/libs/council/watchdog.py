@@ -566,7 +566,7 @@ def _run_tmux_watchdog(
             now = time.monotonic()
             if (now - started) >= max_wall_s:
                 pane_tail = _tmux_capture_pane(session, 200, socket_name=sock)
-                if pane_pid > 0:
+                if kill_tree_needed and pane_pid > 0:
                     _kill_process_tree(pane_pid, expected_start_time=pane_start_time)
                 _tmux_kill_session(session, socket_name=sock)
                 kill_tree_needed = False
@@ -631,7 +631,7 @@ def _run_tmux_watchdog(
 
             if (now - last_progress) >= stall_s:
                 pane_tail = _tmux_capture_pane(session, 200, socket_name=sock)
-                if pane_pid > 0:
+                if kill_tree_needed and pane_pid > 0:
                     _kill_process_tree(pane_pid, expected_start_time=pane_start_time)
                 _tmux_kill_session(session, socket_name=sock)
                 kill_tree_needed = False
@@ -706,6 +706,10 @@ def _run_subprocess_watchdog(
             stall_reason=str(exc)[:200],
         )
 
+    proc_start_time = _proc_start_time(proc.pid)
+    proc_kill_needed = proc.poll() is None and (
+        proc_start_time is not None or not os.path.isdir("/proc")
+    )
     last_progress = time.monotonic()
     last_log_size = -1
     last_cpu = -1
@@ -717,6 +721,7 @@ def _run_subprocess_watchdog(
             rc = proc.poll()
             now = time.monotonic()
             if rc is not None:
+                proc_kill_needed = False
                 fh.close()
                 stdout = _read_tail(log_path)
                 return WatchdogResult(
@@ -730,7 +735,9 @@ def _run_subprocess_watchdog(
                     runner=runner,
                 )
             if (now - started) >= max_wall_s:
-                _kill_process_tree(proc.pid)
+                if proc_kill_needed:
+                    _kill_process_tree(proc.pid, expected_start_time=proc_start_time)
+                proc_kill_needed = False
                 fh.close()
                 stdout = _read_tail(log_path)
                 return WatchdogResult(
@@ -751,7 +758,9 @@ def _run_subprocess_watchdog(
                 last_log_size = log_size
                 last_cpu = cpu
             if (now - last_progress) >= stall_s:
-                _kill_process_tree(proc.pid)
+                if proc_kill_needed:
+                    _kill_process_tree(proc.pid, expected_start_time=proc_start_time)
+                proc_kill_needed = False
                 fh.close()
                 stdout = _read_tail(log_path)
                 return WatchdogResult(
@@ -768,5 +777,7 @@ def _run_subprocess_watchdog(
             time.sleep(heartbeat_s)
             heartbeats += 1
     finally:
+        if proc_kill_needed and proc.poll() is None:
+            _kill_process_tree(proc.pid, expected_start_time=proc_start_time)
         if not fh.closed:
             fh.close()
