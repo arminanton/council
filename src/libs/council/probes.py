@@ -301,20 +301,57 @@ def _run_process(spec: ProbeSpec, *, timeout: float, workdir: str) -> ProbeRecei
             (ephemeral_root / sub).mkdir(parents=True, exist_ok=True)
         env = _verification._scrubbed_env(workdir, ephemeral_root=ephemeral_root)
         env["AUTOPILOT_VERIFICATION"] = "1"
-        preexec_fn, _ll_abi = _verification._build_landlock_preexec(Path(workdir), ephemeral_root)
-        proc = subprocess.run(  # nosec B602 — allowlist-validated above
-            spec.command, shell=True, cwd=workdir, env=env,
-            preexec_fn=preexec_fn,
-            capture_output=True, text=True, timeout=timeout, check=False,
+        ll_preexec, _ll_abi = _verification._build_landlock_preexec(Path(workdir), ephemeral_root)
+
+        def _preexec_psgroup_and_sandbox() -> None:
+            os.setsid()
+            if ll_preexec is not None:
+                ll_preexec()
+
+        split_res = _verification._split_shell_segments_with_ops(spec.command)
+        has_ops = bool(split_res and split_res[1])
+        use_direct_argv = not has_ops and not _verification._has_unquoted_shell_meta(spec.command)
+        popen_cmd: list[str] | str
+        use_shell = False
+        if use_direct_argv:
+            try:
+                popen_cmd = shlex.split(spec.command, comments=False, posix=True)
+            except ValueError:
+                popen_cmd = spec.command
+                use_shell = True
+        else:
+            bash_bin = shutil.which("bash") or ("/bin/bash" if os.path.exists("/bin/bash") else None)
+            if bash_bin:
+                popen_cmd = [bash_bin, "-o", "pipefail", "-c", spec.command]
+            else:
+                popen_cmd = spec.command
+                use_shell = True
+
+        proc = subprocess.Popen(  # nosec B602 — allowlist-validated above
+            popen_cmd,
+            shell=use_shell,
+            cwd=workdir,
+            env=env,
+            preexec_fn=_preexec_psgroup_and_sandbox,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
         )
+        try:
+            out_s, err_s = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _verification._kill_process_group(proc.pid)
+            try:
+                proc.communicate(timeout=2.0)
+            except Exception as exc:
+                logger.debug("probe communicate cleanup skipped: %s", exc)
+            return ProbeReceipt(PROCESS, FAIL, spec.criterion_id,
+                                summary=f"`{spec.command}` timed out after {timeout}s", ran_at=_now())
         status = PASS if proc.returncode == 0 else FAIL
-        tail = (proc.stderr or proc.stdout or "")[-1000:]
+        tail = (err_s or out_s or "")[-1000:]
         return ProbeReceipt(PROCESS, status, spec.criterion_id,
                             summary=f"`{spec.command}` exit {proc.returncode}",
                             detail=tail, observed={"exit_code": proc.returncode}, ran_at=_now())
-    except subprocess.TimeoutExpired:
-        return ProbeReceipt(PROCESS, FAIL, spec.criterion_id,
-                            summary=f"`{spec.command}` timed out after {timeout}s", ran_at=_now())
     except Exception as exc:  # noqa: BLE001
         return ProbeReceipt(PROCESS, ERROR, spec.criterion_id, summary="process probe error",
                             detail=str(exc)[:300], ran_at=_now())

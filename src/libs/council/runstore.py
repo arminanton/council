@@ -366,6 +366,8 @@ class RunStore:
         status: str | None = None,
     ) -> None:
         with self._lock:
+            if st.status == "cancelled" and status != "cancelled":
+                return
             st.result = result
             st.error = error
             st.status = status or ("error" if error else "done")
@@ -380,7 +382,10 @@ class RunStore:
             if st is None or st.status not in ("running",):
                 return False
             st.cancel_reason = reason
+            st.status = "cancelled"
+            st.updated = time.monotonic()
             st._cancel.set()
+            st._done.set()
             pids = st.snapshot_child_pids()
         for pid in pids:
             _safe_kill(pid)

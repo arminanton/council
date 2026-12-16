@@ -185,8 +185,238 @@ def _init_db(db_path: Path) -> None:
         goal_cols = {row[1] for row in conn.execute("PRAGMA table_info(goals)").fetchall()}
         if "session_id" not in goal_cols:
             conn.execute("ALTER TABLE goals ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS round_state (
+                project_root TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                goal_hash TEXT NOT NULL,
+                round_num INTEGER NOT NULL DEFAULT 0,
+                phase TEXT NOT NULL DEFAULT 'FULL',
+                base_sha TEXT NOT NULL DEFAULT '',
+                blocker_fingerprints_json TEXT NOT NULL DEFAULT '[]',
+                consecutive_denies INTEGER NOT NULL DEFAULT 0,
+                stop_hook_attempts INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (project_root, session_id, goal_hash)
+            )
+            """
+        )
         init_findings_table(conn)
         conn.commit()
+
+
+def _goal_hash_for_round(goal: str) -> str:
+    norm = " ".join((goal or "default").strip().lower().split())
+    return hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def get_round_state(
+    project_root: str,
+    *,
+    session_id: str = "",
+    goal: str = "",
+    ledger_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    base_dir = ledger_dir or get_ledger_dir()
+    proj = (project_root or "").strip() or ("" if os.environ.get("COUNCIL_IN_DAEMON") == "1" else os.getcwd())
+    db_path = project_db_path(proj, ledger_dir=base_dir)
+    if not db_path.is_file():
+        return None
+    _init_db(db_path)
+    eff_sid = _effective_session_id(session_id) or "global"
+    gh = _goal_hash_for_round(goal)
+    with sqlite3.connect(str(db_path), timeout=15.0) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT * FROM round_state WHERE project_root=? AND session_id=? AND goal_hash=?",
+            (proj, eff_sid, gh),
+        ).fetchone()
+    if row is None:
+        return None
+    d = dict(row)
+    try:
+        d["blocker_fingerprints"] = json.loads(d.get("blocker_fingerprints_json") or "[]")
+    except (ValueError, TypeError):
+        d["blocker_fingerprints"] = []
+    return d
+
+
+def advance_round_state(
+    project_root: str,
+    *,
+    session_id: str = "",
+    goal: str = "",
+    phase: str = "FULL",
+    base_sha: str = "",
+    blocker_fingerprints: list[str] | None = None,
+    verdict: str = "conditional",
+    ledger_dir: Path | None = None,
+) -> dict[str, Any]:
+    base_dir = ledger_dir or get_ledger_dir()
+    proj = (project_root or "").strip() or ("" if os.environ.get("COUNCIL_IN_DAEMON") == "1" else os.getcwd())
+    db_path = project_db_path(proj, ledger_dir=base_dir)
+    _init_db(db_path)
+    eff_sid = _effective_session_id(session_id) or "global"
+    gh = _goal_hash_for_round(goal)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    fps = sorted({str(f).strip() for f in (blocker_fingerprints or []) if str(f).strip()})
+    fps_json = json.dumps(fps, ensure_ascii=False)
+    is_deny = str(verdict or "").strip().lower() == "deny"
+
+    prev_fps: list[str] = []
+    prev_round = 0
+    prev_denies = 0
+    with sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=15000;")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT * FROM round_state WHERE project_root=? AND session_id=? AND goal_hash=?",
+                (proj, eff_sid, gh),
+            ).fetchone()
+            if row is not None:
+                prev_round = int(row["round_num"] or 0)
+                prev_denies = int(row["consecutive_denies"] or 0)
+                try:
+                    prev_fps = json.loads(row["blocker_fingerprints_json"] or "[]")
+                except (ValueError, TypeError):
+                    prev_fps = []
+            round_num = prev_round + 1
+            consec_denies = (prev_denies + 1) if is_deny else 0
+            eff_phase = phase or ("FULL" if round_num == 1 else "DELTA_VERIFY")
+            eff_base = (base_sha or "").strip() or (str(row["base_sha"] or "") if row is not None else "")
+            conn.execute(
+                """
+                INSERT INTO round_state (
+                    project_root, session_id, goal_hash, round_num, phase, base_sha,
+                    blocker_fingerprints_json, consecutive_denies, stop_hook_attempts, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                ON CONFLICT(project_root, session_id, goal_hash) DO UPDATE SET
+                    round_num=excluded.round_num,
+                    phase=excluded.phase,
+                    base_sha=CASE WHEN excluded.base_sha != '' THEN excluded.base_sha ELSE round_state.base_sha END,
+                    blocker_fingerprints_json=excluded.blocker_fingerprints_json,
+                    consecutive_denies=excluded.consecutive_denies,
+                    updated_at=excluded.updated_at
+                """,
+                (proj, eff_sid, gh, round_num, eff_phase, eff_base[:64], fps_json, consec_denies, now_iso),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    return {
+        "round_num": round_num,
+        "phase": eff_phase,
+        "base_sha": eff_base,
+        "prev_blocker_fingerprints": prev_fps,
+        "blocker_fingerprints": fps,
+        "consecutive_denies": consec_denies,
+        "session_id": eff_sid,
+        "goal_hash": gh,
+    }
+
+
+def set_round_phase(
+    project_root: str,
+    *,
+    session_id: str = "",
+    goal: str = "",
+    phase: str,
+    ledger_dir: Path | None = None,
+) -> None:
+    base_dir = ledger_dir or get_ledger_dir()
+    proj = (project_root or "").strip() or ("" if os.environ.get("COUNCIL_IN_DAEMON") == "1" else os.getcwd())
+    db_path = project_db_path(proj, ledger_dir=base_dir)
+    if not db_path.is_file():
+        return
+    eff_sid = _effective_session_id(session_id) or "global"
+    gh = _goal_hash_for_round(goal)
+    with sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None) as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=15000;")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                "UPDATE round_state SET phase=?, updated_at=? WHERE project_root=? AND session_id=? AND goal_hash=?",
+                (phase, datetime.now(timezone.utc).isoformat(), proj, eff_sid, gh),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def is_session_escalated(
+    project_root: str,
+    *,
+    session_id: str = "",
+    ledger_dir: Path | None = None,
+) -> bool:
+    base_dir = ledger_dir or get_ledger_dir()
+    proj = (project_root or "").strip() or ("" if os.environ.get("COUNCIL_IN_DAEMON") == "1" else os.getcwd())
+    db_path = project_db_path(proj, ledger_dir=base_dir)
+    if not db_path.is_file():
+        return False
+    _init_db(db_path)
+    eff_sid = _effective_session_id(session_id) or "global"
+    with sqlite3.connect(str(db_path), timeout=15.0) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM round_state WHERE project_root=? AND session_id=? AND phase='ESCALATED_TO_HUMAN' LIMIT 1",
+            (proj, eff_sid),
+        ).fetchone()
+    return row is not None
+
+
+def increment_stop_hook_attempts(
+    project_root: str,
+    *,
+    session_id: str = "",
+    git_state_hash: str = "",
+    ledger_dir: Path | None = None,
+) -> tuple[int, int]:
+    """Increment and return `(hash_attempts, session_total_attempts)` for stop-hook throttling."""
+    base_dir = ledger_dir or get_ledger_dir()
+    proj = (project_root or "").strip() or ("" if os.environ.get("COUNCIL_IN_DAEMON") == "1" else os.getcwd())
+    db_path = project_db_path(proj, ledger_dir=base_dir)
+    _init_db(db_path)
+    eff_sid = _effective_session_id(session_id) or "global"
+    gh_hash = f"stop:{(git_state_hash or 'none')[:24]}"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None) as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=15000;")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                """
+                INSERT INTO round_state (
+                    project_root, session_id, goal_hash, round_num, phase, base_sha,
+                    blocker_fingerprints_json, consecutive_denies, stop_hook_attempts, updated_at
+                ) VALUES (?, ?, ?, 0, 'STOP_GUARD', '', '[]', 0, 1, ?)
+                ON CONFLICT(project_root, session_id, goal_hash) DO UPDATE SET
+                    stop_hook_attempts=round_state.stop_hook_attempts + 1,
+                    updated_at=excluded.updated_at
+                """,
+                (proj, eff_sid, gh_hash, now_iso),
+            )
+            r_hash = conn.execute(
+                "SELECT stop_hook_attempts FROM round_state WHERE project_root=? AND session_id=? AND goal_hash=?",
+                (proj, eff_sid, gh_hash),
+            ).fetchone()
+            r_tot = conn.execute(
+                "SELECT COALESCE(SUM(stop_hook_attempts), 0) FROM round_state WHERE project_root=? AND session_id=?",
+                (proj, eff_sid),
+            ).fetchone()
+            conn.execute("COMMIT")
+            return int(r_hash[0] if r_hash else 1), int(r_tot[0] if r_tot else 1)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
 
 
 def _append_goal_ledger_row(

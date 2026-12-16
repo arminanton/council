@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -52,11 +53,45 @@ logger = logging.getLogger(__name__)
 #   COUNCIL_BACKEND_BACKOFF_CAP  max single backoff sleep seconds (default 20)
 
 
+def _allow_unbounded() -> bool:
+    return os.environ.get("COUNCIL_ALLOW_UNBOUNDED", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _retry_budget_s() -> float:
+    raw = os.environ.get("COUNCIL_RETRY_BUDGET_S", "240").strip()
+    try:
+        return max(1.0, float(raw))
+    except (TypeError, ValueError):
+        return 240.0
+
+
 def _backend_retry_attempts() -> int:
     try:
-        return max(1, int(os.environ.get("COUNCIL_BACKEND_RETRIES", "3")))
+        return max(1, min(3, int(os.environ.get("COUNCIL_BACKEND_RETRIES", "3"))))
     except (TypeError, ValueError):
         return 3
+
+
+_CIRCUIT_LOCK = threading.Lock()
+_CONSECUTIVE_TIMEOUTS: dict[str, tuple[int, float]] = {}
+_CIRCUIT_BREAKER_THRESHOLD = 2
+_CIRCUIT_WINDOW_S = 120.0
+
+
+def reset_backend_circuit_breaker(provider: str | None = None) -> None:
+    """Reset per-provider consecutive-timeout circuit breaker state."""
+    with _CIRCUIT_LOCK:
+        if provider:
+            _CONSECUTIVE_TIMEOUTS.pop(provider.strip().lower(), None)
+        else:
+            _CONSECUTIVE_TIMEOUTS.clear()
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    txt = f"{type(exc).__name__}: {exc}".lower()
+    return "timed out" in txt or "timeout" in txt or "exceeded" in txt
 
 
 def _backend_backoff_base() -> float:
@@ -124,27 +159,61 @@ def _is_transient_backend_error(exc: BaseException) -> bool:
     return any(marker in text for marker in _TRANSIENT_ERROR_MARKERS)
 
 
-def _retry_backend_call(fn, *, what: str, cancel_check=None):
-    """Run ``fn`` (a zero-arg backend call) with bounded retry + backoff.
+def _retry_backend_call(fn, *, what: str, cancel_check=None, provider_key: str | None = None):
+    """Run ``fn`` (a zero-arg backend call) with bounded retry + backoff + wall budget.
 
     Retries only on transient backend errors (see _is_transient_backend_error).
-    Honors cancel_check between attempts. On exhaustion, raises
-    CouncilBackendUnavailable carrying the attempt count and last error so the
-    caller can distinguish "judge unreachable" from a real verdict.
+    Honors cancel_check, COUNCIL_RETRY_BUDGET_S, and a per-provider consecutive-timeout
+    circuit breaker (2 consecutive timeouts short-circuit remaining calls).
     """
     attempts = _backend_retry_attempts()
     base = _backend_backoff_base()
     cap = _backend_backoff_cap()
+    budget_s = _retry_budget_s()
+    started = time.monotonic()
+    pkey = (provider_key or (what.split("/", 1)[0] if "/" in what else what) or "default").strip().lower()
+
+    with _CIRCUIT_LOCK:
+        streak, last_ts = _CONSECUTIVE_TIMEOUTS.get(pkey, (0, 0.0))
+        if streak >= _CIRCUIT_BREAKER_THRESHOLD and (started - last_ts) <= _CIRCUIT_WINDOW_S:
+            raise CouncilBackendUnavailable(
+                f"Council circuit breaker open for {pkey} after {streak} consecutive timeouts",
+                attempts=0,
+                last_error=f"circuit breaker open for {pkey}",
+            )
+        if (started - last_ts) > _CIRCUIT_WINDOW_S:
+            _CONSECUTIVE_TIMEOUTS.pop(pkey, None)
+
     last_exc: BaseException | None = None
+    attempts_used = 0
     for attempt in range(1, attempts + 1):
         if cancel_check is not None:
             cancel_check()
+        attempts_used = attempt
         try:
-            return fn()
+            out = fn()
+            with _CIRCUIT_LOCK:
+                _CONSECUTIVE_TIMEOUTS.pop(pkey, None)
+            return out
         except CouncilCancelled:
             raise  # never retry a cancellation
         except BaseException as exc:  # noqa: BLE001 — classified below
             last_exc = exc
+            if _is_timeout_error(exc):
+                with _CIRCUIT_LOCK:
+                    cur_streak, prev_ts = _CONSECUTIVE_TIMEOUTS.get(pkey, (0, 0.0))
+                    now_t = time.monotonic()
+                    if (now_t - prev_ts) > _CIRCUIT_WINDOW_S:
+                        cur_streak = 0
+                    cur_streak += 1
+                    _CONSECUTIVE_TIMEOUTS[pkey] = (cur_streak, now_t)
+                    if cur_streak >= _CIRCUIT_BREAKER_THRESHOLD:
+                        raise CouncilBackendUnavailable(
+                            f"Council circuit breaker tripped for {pkey} after {cur_streak} consecutive timeouts: "
+                            f"{str(exc)[:240]}",
+                            attempts=attempts_used,
+                            last_error=str(exc),
+                        ) from exc
             transient = _is_transient_backend_error(exc)
             if not transient or attempt >= attempts:
                 if not transient:
@@ -154,11 +223,14 @@ def _retry_backend_call(fn, *, what: str, cancel_check=None):
             sleep_s = min(cap, base * (2 ** (attempt - 1)))
             # jitter ±25% so concurrent deliberators don't synchronize their retries
             sleep_s *= 0.75 + 0.5 * (uuid.uuid4().int % 1000) / 1000.0
+            elapsed = time.monotonic() - started
+            if (elapsed + sleep_s) >= budget_s:
+                break
             time.sleep(max(0.0, sleep_s))
     raise CouncilBackendUnavailable(
-        f"Council backend unavailable for {what} after {attempts} attempt(s): "
+        f"Council backend unavailable for {what} after {attempts_used} attempt(s): "
         f"{str(last_exc)[:300]}",
-        attempts=attempts,
+        attempts=attempts_used,
         last_error=str(last_exc),
     )
 
@@ -389,6 +461,8 @@ def hermes_native_call(system: str, prompt: str, *, model: str | None = None, ma
         call_timeout = float(os.environ.get("COUNCIL_HERMES_TIMEOUT", "150"))
     except (TypeError, ValueError):
         call_timeout = 150.0
+    if call_timeout <= 0 and not _allow_unbounded():
+        raise ValueError("COUNCIL_HERMES_TIMEOUT must be > 0 unless COUNCIL_ALLOW_UNBOUNDED=1")
     try:
         resp = _bounded_call_llm(
             call_llm,
@@ -1002,9 +1076,10 @@ async def cli_call(
             command[fmt_idx + 1] = "json"
     if not shutil.which(command[0]):
         raise FileNotFoundError(f"Council provider executable not found for {provider}: {command[0]}")
-    # Default: 300s wall-clock cap. Set COUNCIL_CLI_TIMEOUT=0 for explicit unbounded waits.
+    # Default: 300s wall-clock cap. Reject <=0 unless COUNCIL_ALLOW_UNBOUNDED=1.
     raw_timeout = float(os.environ.get("COUNCIL_CLI_TIMEOUT", "300"))
-    # 0 (or negative) means: no enforced wall-clock timeout.
+    if raw_timeout <= 0 and not _allow_unbounded():
+        raise ValueError("COUNCIL_CLI_TIMEOUT must be > 0 unless COUNCIL_ALLOW_UNBOUNDED=1")
     timeout: float | None = raw_timeout if raw_timeout > 0 else None
     stateless_ws: Path | None = _create_stateless_agy_workspace() if (is_agy and is_stateless) else None
     workdir = str(stateless_ws) if stateless_ws is not None else (os.environ.get("COUNCIL_WORKDIR") or None)
@@ -1043,6 +1118,7 @@ async def cli_call(
                 stdin=asyncio.subprocess.PIPE if stdin_payload is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
             )
         except Exception:
             log_fh.close()
@@ -1101,7 +1177,10 @@ async def cli_call(
                 else:
                     await asyncio.wait_for(asyncio.shield(_await_proc_and_pumps(proc, pumps)), timeout=timeout)
             except asyncio.TimeoutError:
-                proc.kill()
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    proc.kill()
                 try:
                     await proc.wait()
                 except Exception as exc:
@@ -1131,7 +1210,10 @@ async def cli_call(
             except asyncio.CancelledError:
                 try:
                     if proc.returncode is None:
-                        proc.kill()
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except (ProcessLookupError, PermissionError, OSError):
+                            proc.kill()
                         try:
                             await proc.wait()
                         except (Exception, asyncio.CancelledError) as exc:
@@ -1254,19 +1336,32 @@ def call_model(
 
         thread = threading.Thread(target=runner, name="council-backend-call", daemon=True)
         thread.start()
-        if cancel_check is None:
-            thread.join()
-        else:
-            while thread.is_alive():
-                thread.join(timeout=0.5)
-                if thread.is_alive():
-                    try:
-                        cancel_check()  # raises CouncilCancelled when cancelled
-                    except CouncilCancelled:
-                        if active_run is not None:
-                            for pid in active_run.snapshot_child_pids():
-                                _safe_kill(pid)
-                        raise
+        try:
+            raw_cli_t = float(os.environ.get("COUNCIL_CLI_TIMEOUT", "300"))
+        except (TypeError, ValueError):
+            raw_cli_t = 300.0
+        join_limit = None if (raw_cli_t <= 0 and _allow_unbounded()) else (raw_cli_t if raw_cli_t > 0 else 300.0) + 30.0
+        join_started = time.monotonic()
+        while thread.is_alive():
+            if join_limit is not None:
+                rem = join_limit - (time.monotonic() - join_started)
+                if rem <= 0:
+                    if active_run is not None:
+                        for pid in active_run.snapshot_child_pids():
+                            _safe_kill(pid)
+                    raise TimeoutError(f"Council backend thread exceeded outer join deadline ({join_limit:.0f}s)")
+                wait_slice = min(0.5, rem)
+            else:
+                wait_slice = 0.5
+            thread.join(timeout=wait_slice)
+            if thread.is_alive() and cancel_check is not None:
+                try:
+                    cancel_check()  # raises CouncilCancelled when cancelled
+                except CouncilCancelled:
+                    if active_run is not None:
+                        for pid in active_run.snapshot_child_pids():
+                            _safe_kill(pid)
+                    raise
         if error is not None:
             raise error
         if result is None:  # pragma: no cover - defensive; runner always sets result or error
@@ -1277,4 +1372,5 @@ def call_model(
         _once,
         what=f"{provider or 'auto'}/{model or 'auto'}",
         cancel_check=cancel_check,
+        provider_key=provider or "auto",
     )

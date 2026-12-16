@@ -18,8 +18,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import deception, dossier, findings_registry, forensics, ledger, parsing, prompts, slop_scan
-from .client import call_model, stateless_scope
+from . import contract, deception, dossier, findings_registry, forensics, ledger, parsing, prompts, slop_scan
+from .client import call_model, reset_backend_circuit_breaker, stateless_scope
 from .config import builder_model_name, load_config, model_family, resolve_budget_profile_models, runtime_provider
 
 _ORIGINAL_CALL_MODEL = call_model
@@ -589,19 +589,31 @@ def _arbiter_output(
     response = None
     error = None
     _ck_kw = {} if cancel_check is None else {"cancel_check": cancel_check}
-    for _attempt in range(2):  # one retry — synthesis is the load-bearing pass
-        try:
-            with stateless_scope(True):
-                response = call_model(system, user, provider=provider, model=model, max_tokens=max_tokens, **_ck_kw)
-            error = None
-            break
-        except CouncilCancelled:
-            raise  # cancellation aborts the run; do not retry
-        except Exception as exc:  # noqa: BLE001
-            error = str(exc)
-            response = None
+    try:
+        with stateless_scope(True):
+            response = call_model(system, user, provider=provider, model=model, max_tokens=max_tokens, **_ck_kw)
+    except CouncilCancelled:
+        raise  # cancellation aborts the run; do not retry
+    except Exception as exc:
+        error = str(exc)
+        response = None
     parsed = parsing.extract_json_object(response.text) if response else None
     parse_ok = parsing.has_required(parsed, arbiter=True)
+    if response is not None and not parse_ok:
+        # Transport succeeded with unparseable output: perform one parse-repair retry only (never multiply transport timeouts).
+        try:
+            repair_prompt = "Your previous output was not schema-valid arbiter JSON. Return ONLY valid JSON matching the exact keys:\n\n" + user
+            with stateless_scope(True):
+                repair_resp = call_model(system, repair_prompt, provider=provider, model=model, max_tokens=max_tokens, **_ck_kw)
+            repair_parsed = parsing.extract_json_object(repair_resp.text)
+            if parsing.has_required(repair_parsed, arbiter=True):
+                response = repair_resp
+                parsed = repair_parsed
+                parse_ok = True
+        except CouncilCancelled:
+            raise
+        except Exception as repair_exc:
+            logger.debug("arbiter parse-repair retry failed: %s", repair_exc)
     raw_text = response.text if response else f"ARBITER ERROR: {error}"
     record = parsing.coerce_arbiter(parsed, raw_text=raw_text, parse_ok=parse_ok)
     record["model"] = model
@@ -1487,6 +1499,7 @@ def run_council(
     session_id: str = "",
     ui_url: str = "",
 ) -> dict[str, Any]:
+    reset_backend_circuit_breaker()
     eff_sid = _effective_session_id(session_id)
     # Compact, low-latency path: force the cheapest panel + no peer review and
     # return only the decision-relevant fields. Use for high-frequency gates.
@@ -2568,6 +2581,7 @@ def run_council_v2(
     base_ref: str = "",
 ) -> dict[str, Any]:
     """Unified 4-stage Council v2.0 pipeline (Stage 0 -> Stage 1 -> Stage 2 -> Stage 2.5 -> Stage 3)."""
+    reset_backend_circuit_breaker()
     _phase = on_phase if callable(on_phase) else (lambda *_a, **_k: None)
     _ck = cancel_check if callable(cancel_check) else None
     if _ck is None or on_phase is None:
@@ -3104,6 +3118,7 @@ def prepare_blind_envelope(
     """Run Stage 0 ground-truth checks and emit blind envelopes + persona briefs
     for parallel native subagent reviewers (zero extra CLI subprocesses).
     """
+    reset_backend_circuit_breaker()
     eff_sid = _effective_session_id(session_id)
     eff_input_repo = (repo_path or "").strip() or (workdir or "").strip()
     if not eff_input_repo:
@@ -3456,6 +3471,56 @@ def prepare_blind_envelope(
     }
 
 
+def _max_rounds() -> int:
+    raw = os.environ.get("COUNCIL_MAX_ROUNDS", "5").strip()
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return 5
+
+
+def _confirm_blocker_fingerprints(
+    arbiter: dict[str, Any],
+    stage0_data: dict[str, Any],
+    forensic_error: str,
+) -> list[str]:
+    fps: set[str] = set()
+    for b in stage0_data.get("stage0_blockers") or []:
+        sb = str(b or "").strip()
+        if sb:
+            fps.add(f"s0:{sb[:80]}")
+    if forensic_error:
+        fps.add(f"forensic:{forensic_error[:80]}")
+    for fd in arbiter.get("finding_dispositions") or []:
+        if isinstance(fd, dict) and str(fd.get("disposition") or "").strip().upper() == "CONFIRMED_BLOCKER":
+            fid = str(fd.get("id") or "").strip()
+            if fid:
+                fps.add(f"cb:{fid}")
+    return sorted(fps)
+
+
+def evaluate_round_churn(
+    tracker: contract.RefinementChurnTracker,
+    result: dict[str, Any],
+    *,
+    criteria_closed_this_round: int = 0,
+    deliverable_present: bool = True,
+    k: int | None = None,
+) -> contract.ChurnResult:
+    """Record a judged Council round into ``RefinementChurnTracker`` and evaluate termination/escalation."""
+    verdict = str(result.get("verdict") or "conditional").strip().lower()
+    conf = float(result.get("confidence", 0.0) or 0.0)
+    tracker.record(
+        verdict_label=verdict,
+        source="council",
+        confidence=conf,
+        criteria_closed_this_round=criteria_closed_this_round,
+        deliverable_present=deliverable_present,
+    )
+    eff_k = contract.churn_window_k() if k is None else k
+    return contract.refinement_churn_conclude(tracker, k=eff_k, max_rounds=_max_rounds())
+
+
 def adjudicate_verdicts(
     repo_path: str = "",
     git_state_hash: str = "",
@@ -3484,6 +3549,7 @@ def adjudicate_verdicts(
     """Deterministically validate grounded citations, audit sycophancy, enforce
     True-CEO veto coercion, and record the verified verdict + git_state_hash.
     """
+    reset_backend_circuit_breaker()
     eff_sid = _effective_session_id(session_id)
     eff_run_id = (
         run_id
@@ -3985,6 +4051,60 @@ def adjudicate_verdicts(
     }
 
     if record_ledger:
+        round_num = 1
+        round_phase = "FULL"
+        if resolved_root is not None:
+            try:
+                curr_fps = _confirm_blocker_fingerprints(arbiter, stage0_data, forensic_error)
+                rstate = ledger.advance_round_state(
+                    eff_repo,
+                    session_id=eff_sid,
+                    goal=eff_spec or f"Adjudicate {Path(eff_repo).name}",
+                    phase="FULL" if str(result["verdict"]).lower() != "allow" else "DONE",
+                    base_sha=resolved_hash,
+                    blocker_fingerprints=curr_fps,
+                    verdict=str(result["verdict"]),
+                )
+                round_num = int(rstate.get("round_num") or 1)
+                prev_fps = list(rstate.get("prev_blocker_fingerprints") or [])
+                round_phase = "FULL" if round_num == 1 else "DELTA_VERIFY"
+                max_r = _max_rounds()
+                non_converging = bool(
+                    round_num >= 3
+                    and curr_fps
+                    and (len(curr_fps) >= len(prev_fps) or curr_fps == prev_fps)
+                )
+                if str(result["verdict"]).lower() == "deny" and (round_num >= max_r or non_converging):
+                    round_phase = "ESCALATED_TO_HUMAN"
+                    ledger.set_round_phase(
+                        eff_repo,
+                        session_id=eff_sid,
+                        goal=eff_spec or f"Adjudicate {Path(eff_repo).name}",
+                        phase="ESCALATED_TO_HUMAN",
+                    )
+                    esc_reason = (
+                        f"ESCALATED_TO_HUMAN after {round_num} round(s) (cap={max_r}); "
+                        f"unclosed blockers: {', '.join(curr_fps[:4]) or 'unresolved deny'}"
+                    )
+                    result["verdict"] = "conditional"
+                    result["arbiter"]["verdict"] = "conditional"
+                    result["escalation"] = "ESCALATED_TO_HUMAN"
+                    result["round_phase"] = "ESCALATED_TO_HUMAN"
+                    result["meta"]["escalation"] = "ESCALATED_TO_HUMAN"
+                    result["meta"]["unclosed_blockers"] = curr_fps
+                    result["meta"]["ceo_override_reason"] = esc_reason
+                else:
+                    if round_num > 1 and str(result["verdict"]).lower() != "allow":
+                        ledger.set_round_phase(
+                            eff_repo,
+                            session_id=eff_sid,
+                            goal=eff_spec or f"Adjudicate {Path(eff_repo).name}",
+                            phase=round_phase,
+                        )
+                    result["round_phase"] = round_phase
+                result["meta"]["round_num"] = round_num
+            except Exception as rs_exc:
+                logger.warning("round_state tracking failed: %s", rs_exc)
         try:
             ledger_info = ledger.record_decision(
                 tool="adjudicate_verdicts",

@@ -508,19 +508,28 @@ def churn_window_k(agent: Any = None) -> int:
         return default
 
 
+def _churn_max_rounds() -> int:
+    try:
+        return max(1, int(os.environ.get("COUNCIL_MAX_ROUNDS", "5")))
+    except (TypeError, ValueError):
+        return 5
+
+
 @dataclass
 class RefinementChurnTracker:
-    """Per-run accumulator of the structural churn signal (no wording involved).
+    """Per-run accumulator of structural churn and non-convergence signals.
 
-    The driver calls ``record(...)`` once per not-complete judged round with the
-    facts of that round; ``rounds`` counts consecutive presentation-only rounds.
-    Any round that breaks the pattern (a ``deny``, a closed criterion, an
-    unjudged/fail-open turn, or confidence at/above the accept threshold) resets
-    ``rounds`` to 0 — so the window only fills on genuine diminishing-returns spin.
+    ``rounds`` counts consecutive presentation-only judged rounds.
+    ``total_non_converging_rounds`` tracks non-converging judged rounds where
+    zero criteria closed and confidence stayed below the accept threshold
+    (including ``deny`` and ``deliverable_present=False`` rounds) so alternating
+    or permanently stuck loops cannot spin indefinitely.
     """
 
     rounds: int = 0
     max_conf_in_window: float = 0.0
+    total_non_converging_rounds: int = 0
+    max_rounds: int = 0
 
     def record(
         self,
@@ -534,9 +543,6 @@ class RefinementChurnTracker:
         judged = source in ("council", "aux")
         is_deny = (verdict_label or "").strip().lower() == "deny"
         converging = confidence >= _churn_accept_confidence()
-        # The pattern holds ONLY if: a real judge ran, it did NOT fail the work,
-        # no criterion closed (no new substance), confidence isn't trending to
-        # accept, AND a standing deliverable actually exists to conclude on.
         if (
             judged
             and not is_deny
@@ -549,6 +555,11 @@ class RefinementChurnTracker:
         else:
             self.rounds = 0
             self.max_conf_in_window = 0.0
+
+        if judged and criteria_closed_this_round == 0 and not converging:
+            self.total_non_converging_rounds += 1
+        elif judged and (criteria_closed_this_round > 0 or converging):
+            self.total_non_converging_rounds = 0
 
 
 @dataclass
@@ -563,26 +574,29 @@ def refinement_churn_conclude(
     *,
     k: int,
     deliverable_hint: str = "",
+    max_rounds: int | None = None,
 ) -> ChurnResult:
-    """Decide whether the run should CONCLUDE on diminishing-returns refinement.
-
-    Concludes iff ``k > 0`` and the tracker has accumulated ``k`` consecutive
-    presentation-only judged rounds. The note is honest about WHY it concluded
-    (substantive work done; remaining asks were presentation refinements).
-    """
-    if k <= 0:
-        return ChurnResult(conclude=False)
-    if tracker.rounds < k:
-        return ChurnResult(conclude=False)
-    note = (
-        f"Refinement-churn terminus: {tracker.rounds} consecutive judged rounds were "
-        "presentation-only — a real reviewer adjudicated each, none returned 'deny' "
-        "(nothing is failing), no acceptance criterion newly closed, and confidence "
-        "never trended toward acceptance. The substantive deliverable is complete; the "
-        "remaining Council asks are re-presentation / re-formatting / additional "
-        "citation of evidence already produced, not missing measurements. Concluding "
-        "the run with the standing deliverable instead of polishing indefinitely."
-    )
-    if deliverable_hint:
-        note += f"\nStanding deliverable: {deliverable_hint}"
-    return ChurnResult(conclude=True, reason="refinement-churn", note=note)
+    """Decide whether the run should CONCLUDE on diminishing-returns refinement or max non-converging rounds."""
+    eff_max = max_rounds if max_rounds is not None else (tracker.max_rounds or _churn_max_rounds())
+    if k > 0 and tracker.rounds >= k:
+        note = (
+            f"Refinement-churn terminus: {tracker.rounds} consecutive judged rounds were "
+            "presentation-only — a real reviewer adjudicated each, none returned 'deny' "
+            "(nothing is failing), no acceptance criterion newly closed, and confidence "
+            "never trended toward acceptance. The substantive deliverable is complete; the "
+            "remaining Council asks are re-presentation / re-formatting / additional "
+            "citation of evidence already produced, not missing measurements. Concluding "
+            "the run with the standing deliverable instead of polishing indefinitely."
+        )
+        if deliverable_hint:
+            note += f"\nStanding deliverable: {deliverable_hint}"
+        return ChurnResult(conclude=True, reason="refinement-churn", note=note)
+    if eff_max > 0 and tracker.total_non_converging_rounds >= eff_max:
+        note = (
+            f"ESCALATED_TO_HUMAN: {tracker.total_non_converging_rounds} non-converging judged rounds "
+            f"(cap={eff_max}) with zero newly closed criteria; halting autonomous loop for human review."
+        )
+        if deliverable_hint:
+            note += f"\nStanding deliverable: {deliverable_hint}"
+        return ChurnResult(conclude=True, reason="max-non-converging-rounds", note=note)
+    return ChurnResult(conclude=False)

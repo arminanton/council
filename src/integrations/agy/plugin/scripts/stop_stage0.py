@@ -14,6 +14,8 @@ import json
 import os
 import re
 import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -313,9 +315,45 @@ def _extract_tool_names_from_entry(entry: dict[str, Any]) -> list[str]:
     return [name for name, _args in _extract_tool_calls_from_entry(entry)]
 
 
+def _subagent_wait_ttl_s() -> float:
+    raw = os.environ.get("COUNCIL_SUBAGENT_WAIT_TTL_S", "900").strip()
+    try:
+        return max(1.0, float(raw))
+    except (TypeError, ValueError):
+        return 900.0
+
+
+def _parse_entry_ts(entry: dict[str, Any]) -> float | None:
+    for key in ("timestamp", "created_at", "createdAt", "ts", "time"):
+        val = entry.get(key)
+        if val is None or val == "":
+            continue
+        if isinstance(val, (int, float)):
+            num = float(val)
+            return num / 1000.0 if num > 1e12 else num
+        if isinstance(val, str):
+            s = val.strip()
+            parsed_num: float | None = None
+            try:
+                parsed_num = float(s)
+            except ValueError:
+                parsed_num = None
+            if parsed_num is not None:
+                return parsed_num / 1000.0 if parsed_num > 1e12 else parsed_num
+            try:
+                dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.timestamp()
+            except ValueError:
+                continue
+    return None
+
+
 def _has_pending_subagent_wait(transcript_path: str) -> bool:
     """Return True if the current turn invoked a subagent/schedule after the last
-    file-mutating tool call and has not yet called adjudicate_verdicts/gate after it.
+    file-mutating tool call and has not yet called adjudicate_verdicts/gate after it,
+    subject to COUNCIL_SUBAGENT_WAIT_TTL_S (default 900s) so crashed waits expire.
     """
     entries = _load_transcript_entries(transcript_path)
     if not entries:
@@ -330,6 +368,7 @@ def _has_pending_subagent_wait(transcript_path: str) -> bool:
     last_edit_idx = -1
     last_prepare_idx = -1
     last_wait_idx = -1
+    last_wait_ts: float | None = None
     last_verdict_idx = -1
 
     for idx, entry in enumerate(recent):
@@ -337,6 +376,7 @@ def _has_pending_subagent_wait(transcript_path: str) -> bool:
         econtent = str(entry.get("content") or entry.get("text") or "")
         if (etype == "SYSTEM_MESSAGE" or str(entry.get("sender") or "").lower() == "system") and "has gone idle" in econtent:
             last_wait_idx = -1
+            last_wait_ts = None
         for raw_name, args in _extract_tool_calls_from_entry(entry):
             lname = raw_name.strip().lower()
             base = _normalize_tool_name(raw_name)
@@ -356,10 +396,26 @@ def _has_pending_subagent_wait(transcript_path: str) -> bool:
                 )
                 if is_council_subagent:
                     last_wait_idx = idx
+                    last_wait_ts = _parse_entry_ts(entry)
             elif any(v in lname for v in ("adjudicate_verdicts", "council_adjudicate_verdicts")) or base in {"gate", "council_gate"}:
                 last_verdict_idx = idx
 
-    return last_wait_idx > last_edit_idx and last_wait_idx > last_verdict_idx
+    if not (last_wait_idx > last_edit_idx and last_wait_idx > last_verdict_idx):
+        return False
+    ttl = _subagent_wait_ttl_s()
+    ref_ts = last_wait_ts
+    if ref_ts is None:
+        try:
+            ref_ts = Path(transcript_path).expanduser().stat().st_mtime
+        except OSError:
+            ref_ts = None
+    if ref_ts is not None and (time.time() - ref_ts) > ttl:
+        print(
+            f"the-council stop_stage0: pending subagent wait exceeded TTL ({ttl:.0f}s); ignoring stale wait",
+            file=sys.stderr,
+        )
+        return False
+    return True
 
 
 def _extract_session_id(payload: dict[str, Any]) -> str:
@@ -440,8 +496,20 @@ def evaluate_stop(payload: dict[str, Any]) -> dict[str, str]:
         if not info.get("has_substantive_edits"):
             continue
 
+        try:
+            if ledger.is_session_escalated(repo_root, session_id=eff_sid):
+                print(
+                    f"the-council stop_stage0: session {eff_sid or 'global'} is ESCALATED_TO_HUMAN in {repo_root}; allowing stop for human review.",
+                    file=sys.stderr,
+                )
+                continue
+        except Exception as esc_exc:
+            print(f"the-council stop_stage0 escalation check warning: {esc_exc}", file=sys.stderr)
+
         diff_text = str(info.get("diff_text") or "")
-        untracked_files = list(info.get("untracked_files") or [])
+        raw_uf = info.get("untracked_files")
+        untracked_files = list(raw_uf) if isinstance(raw_uf, list) else []
+        git_state_hash = str(info.get("git_state_hash") or "")
         hits = []
         if diff_text.strip():
             hits.extend(slop_scan.scan_unified_diff(diff_text))
@@ -450,6 +518,20 @@ def evaluate_stop(payload: dict[str, Any]) -> dict[str, str]:
 
         blocking = [h for h in hits if h.severity == "block"]
         if blocking:
+            try:
+                h_att, s_att = ledger.increment_stop_hook_attempts(
+                    repo_root,
+                    session_id=eff_sid,
+                    git_state_hash=git_state_hash or "slop",
+                )
+                if h_att > 3 or s_att > 8:
+                    print(
+                        f"the-council stop_stage0: stop-hook continuation limit reached (hash_attempts={h_att}, session_attempts={s_att}) on slop hits in {repo_root}; allowing stop for human review.",
+                        file=sys.stderr,
+                    )
+                    continue
+            except Exception as att_exc:
+                print(f"the-council stop_stage0 attempt counter warning: {att_exc}", file=sys.stderr)
             preview = "; ".join(f"{h.rh_id or h.rule} at {h.file}:{h.line}" for h in blocking[:4])
             return {
                 "decision": "continue",
@@ -459,18 +541,22 @@ def evaluate_stop(payload: dict[str, Any]) -> dict[str, str]:
                 ),
             }
 
-        git_state_hash = str(info.get("git_state_hash") or "")
+        if not git_state_hash:
+            print(
+                f"the-council stop_stage0: empty git_state_hash for {repo_root}; failing open to prevent an unsatisfiable loop.",
+                file=sys.stderr,
+            )
+            continue
         if pending_wait:
             continue
-        allowed_panels = {
+        allowed_panels = (
             "ceo_gate",
             "ship_gate",
             "ship_gate_audited",
             "auto",
-        }
+        )
         if (
-            not git_state_hash
-            or ledger.has_fresh_verdict(
+            ledger.has_fresh_verdict(
                 git_state_hash,
                 project_root=repo_root,
                 session_id=eff_sid,
@@ -479,7 +565,21 @@ def evaluate_stop(payload: dict[str, Any]) -> dict[str, str]:
             )
             is None
         ):
-            short_hash = git_state_hash[:12] if git_state_hash else "unknown"
+            try:
+                h_att, s_att = ledger.increment_stop_hook_attempts(
+                    repo_root,
+                    session_id=eff_sid,
+                    git_state_hash=git_state_hash,
+                )
+                if h_att > 3 or s_att > 8:
+                    print(
+                        f"the-council stop_stage0: stop-hook continuation limit reached (hash_attempts={h_att}, session_attempts={s_att}) for {repo_root}; allowing stop for human review.",
+                        file=sys.stderr,
+                    )
+                    continue
+            except Exception as att_exc:
+                print(f"the-council stop_stage0 attempt counter warning: {att_exc}", file=sys.stderr)
+            short_hash = git_state_hash[:12]
             sid_hint = f', "session_id": {eff_sid!r}' if eff_sid else ""
             return {
                 "decision": "continue",

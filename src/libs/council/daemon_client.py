@@ -32,19 +32,18 @@ logger = logging.getLogger(__name__)
 def _request(req: dict[str, Any], timeout: float = 10.0) -> dict[str, Any] | None:
     path = socket_path()
     try:
-        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        c.settimeout(timeout)
-        c.connect(str(path))
-        c.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
-        buf = bytearray()
-        while True:
-            b = c.recv(1 << 20)
-            if not b:
-                break
-            buf.extend(b)
-            if b"\n" in b:
-                break
-        c.close()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.settimeout(timeout)
+            c.connect(str(path))
+            c.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+            buf = bytearray()
+            while True:
+                b = c.recv(1 << 20)
+                if not b:
+                    break
+                buf.extend(b)
+                if b"\n" in b:
+                    break
         if not buf.strip():
             return None
         return json.loads(buf.decode("utf-8"))

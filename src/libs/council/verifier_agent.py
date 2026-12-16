@@ -48,6 +48,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sys
 import time
 import uuid
@@ -361,6 +362,7 @@ async def _run_agent_async(
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
         )
     except Exception:
         if log_fh:
@@ -375,7 +377,10 @@ async def _run_agent_async(
         try:
             out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
-            proc.kill()
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.kill()
             try:
                 await proc.wait()
             except Exception as wait_exc:
@@ -1122,7 +1127,7 @@ def findings_for_persona(result: dict[str, Any], persona_id: str) -> list[dict[s
     return mine + shared
 
 
-def _run_in_thread(fn, *, cancel_check=None):
+def _run_in_thread(fn, *, cancel_check=None, max_wait_s: float | None = None):
     """Run ``fn`` to completion in a dedicated thread with its own event loop.
 
     call_model uses this pattern because FastMCP executes sync tool functions
@@ -1145,16 +1150,28 @@ def _run_in_thread(fn, *, cancel_check=None):
     except RuntimeError:
         has_loop = False
 
-    if not has_loop and cancel_check is None:
+    if not has_loop and cancel_check is None and max_wait_s is None:
         # No running loop and no cancel polling needed — safe to run directly.
         return fn()
 
     th = threading.Thread(target=_runner, name="council-verifier", daemon=True)
     th.start()
     active_run = current_run()
+    allow_unbounded = os.environ.get("COUNCIL_ALLOW_UNBOUNDED", "").strip().lower() in {"1", "true", "yes"}
+    join_limit = max_wait_s if max_wait_s is not None else (None if allow_unbounded else _verifier_timeout() + 30.0)
+    started = time.monotonic()
     try:
         while th.is_alive():
-            th.join(timeout=0.5)
+            if join_limit is not None:
+                rem = join_limit - (time.monotonic() - started)
+                if rem <= 0:
+                    if active_run is not None:
+                        for pid in active_run.snapshot_child_pids():
+                            _safe_kill(pid)
+                    raise TimeoutError(f"Verifier thread exceeded outer join deadline ({join_limit:.0f}s)")
+                th.join(timeout=min(0.5, rem))
+            else:
+                th.join(timeout=0.5)
             if th.is_alive() and cancel_check is not None:
                 cancel_check()
     except CouncilCancelled:
@@ -1372,13 +1389,20 @@ def run_deep_verifier_tmux(
         except (TypeError, ValueError):
             return default
 
+    try:
+        raw_max_wall = float(os.environ.get("COUNCIL_VERIFIER_MAX_WALL_S", "1200.0"))
+    except (TypeError, ValueError):
+        raw_max_wall = 1200.0
+    if raw_max_wall <= 0 and os.environ.get("COUNCIL_ALLOW_UNBOUNDED", "").strip().lower() not in {"1", "true", "yes"}:
+        raise ValueError("COUNCIL_VERIFIER_MAX_WALL_S must be > 0 unless COUNCIL_ALLOW_UNBOUNDED=1")
+
     wres = run_with_watchdog(
         command,
         workdir=wd,
         log_path=log_path,
         heartbeat_s=_env_float("COUNCIL_VERIFIER_HEARTBEAT_S", 20.0),
         stall_s=_env_float("COUNCIL_VERIFIER_STALL_S", 120.0),
-        max_wall_s=_env_float("COUNCIL_VERIFIER_MAX_WALL_S", 3600.0),
+        max_wall_s=raw_max_wall,
         env=_scrubbed_cli_env(eff_provider),
         cancel_check=cancel_check,
     )
