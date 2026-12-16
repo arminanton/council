@@ -2,6 +2,24 @@
 
 All notable changes to Council. Newest first.
 
+## 🛡️ 2.0.1 — Unified v2.0 Pipeline, True Zero-Tool Isolation & Anti-Eternal-Loop Hardening
+
+### Pipeline & Zero-Tool Isolation
+- **Unified `run_council_v2()` (`deliberation.py`, `server.py`, `cli.py`):** First-class 4-stage pipeline executing Stage 0 (`prepare_blind_envelope`) -> Stage 1 (stateless critics) -> Stage 2 (single deep Verifier) -> Stage 2.5 (0-token forensics) -> Stage 3 (stateless True-CEO Arbiter + `adjudicate_verdicts`), wired cleanly into `gate()` and `review_diff()` with honest `format_gate_summary()` output.
+- **True Stateless Zero-Tool Isolation (`client.py`, `prompts.py`, `deliberation.py`):** Stage 1 critics and Stage 3 Arbiter now execute `agy-bin` inside an ephemeral `0700` temp workspace containing a `PreToolUse` deny-all hook and `--output-format stream-json`, counting `tool_calls` on `ModelResponse` and explicitly raising `ValueError` on banned `model="inherit"`.
+- **Immutable Stage 0 Snapshots (`deliberation.py`, `git_state.py`, `parsing.py`):** Persists `runs/<session-id>/<datetime>-<run-id>/stage0.json` and `dossier.md` keyed by `git_state_hash` (removing arbitrary 900s mid-run expiry), raises default `COUNCIL_RECENT_COMMIT_WINDOW` to `3600`s with optional `base_ref`, and decouples citation validity (`has_fabricated_citations`) from structural JSON validity (`parse_ok`).
+
+### Verification, Forensics, Packaging & Findings Integrity
+- **Installer & Uninstall (`profiles.py`, `cli.py`):** Preserves unresolved `.venv/bin/python` symlinks (`pyvenv.cfg`) in `mcp_config.json`, runs a post-install `import mcp, council.server` smoke check (non-zero exit on failure), warns when `agy-bin` is absent, and adds `council uninstall --target agy`.
+- **Fail-Open Verification & Receipt Fixes (`verification.py`, `deliberation.py`, `verifier_agent.py`):** Rejects exit-code-masking `||`/`;` and trailing `true`/`echo`/`:`, runs pipelines with `bash -o pipefail -c` and single commands with `shell=False` + process-group timeout kills, handles relocated venv console script shebangs, classifies receipt categories strictly by executed command argv, marks file reads `unverified`, and records `verification_skipped_reason`.
+- **Stage 2 Verifier & Forensics (`verifier_agent.py`, `forensics.py`, `parsing.py`):** Fixes `build_brief_attributed` 120-char VR key collisions, unifies `COUNCIL_PROVIDER` + `COUNCIL_VERIFIER_STRATEGY` routing with fail-closed behavior for non-structured providers, adds `O_NONBLOCK` FIFO protection and `\n`-only JSONL splitting (U+2028/U+2029 safe), replaces `is_intentional_noop` denylist with explicit allowlist, requires strict integer `exit_code == 0` for fallback pass receipts, and supports ellipsis-joined quote verification without false `FABRICATED_CITATION` escalation.
+- **Autonomous Decisions & Scoped Findings Registry (`parsing.py`, `findings_registry.py`, `ledger.py`):** Preserves `autonomous_decisions` in `coerce_arbiter()`, adds `FIX_REQUIRED`, prevents persisting `FIXED` on `deny` verdicts, scopes auto-close strictly to touched diff files with non-empty `commit_sha`, and stabilizes `compute_finding_key()` deduplication.
+
+### Anti-Eternal-Loop, Watchdog, Hooks & Static Checks
+- **Normalized Loop Watchdog (`watchdog.py`, `probes.py`, `client.py`, `verifier_agent.py`):** Strips ANSI escapes, spinners, timestamps, elapsed timers, and token counters to detect `VERIFIER_LOOPING` (`COUNCIL_VERIFIER_REPEAT_MAX=15`), adds 1s interruptible sleep loops, lowers default `COUNCIL_VERIFIER_MAX_WALL_S` to `1200`s, enforces process-group cleanup (`start_new_session=True` / `os.killpg`), rejects `<= 0` timeouts unless `COUNCIL_ALLOW_UNBOUNDED=1`, enforces outer thread join deadlines, and adds `COUNCIL_RETRY_BUDGET_S=240` + per-provider consecutive-timeout circuit breaker.
+- **Persistent Round State & Stop-Hook Caps (`ledger.py`, `deliberation.py`, `contract.py`, `stop_stage0.py`, `hooks.json`):** Adds `round_state` table enforcing `COUNCIL_MAX_ROUNDS=5` and non-converging blocker fingerprinting -> `ESCALATED_TO_HUMAN`, fixes `RefinementChurnTracker`, raises stop-hook timeout to `15`s with `3`-per-hash / `8`-per-session caps and `900`s `COUNCIL_SUBAGENT_WAIT_TTL_S`, fixes `RunStore.cancel()` atomicity, and closes sockets via context manager in `daemon_client.py`.
+- **Diff-Scoped `pyright` & `tsc` (`autocheck.py`):** Adds diff-hunk-scoped `pyright --outputjson` and `tsc --noEmit` checks alongside `ruff`, `mypy`, and `cargo clippy`.
+
 ## 🏛️ 2.0.0 — Single Deep Verifier, Stateless Critics, 0-Token Forensics & Per-Project Ledgers
 
 ### Architecture & Quota Efficiency

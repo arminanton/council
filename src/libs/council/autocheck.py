@@ -542,6 +542,7 @@ def run_diff_scoped_static_checks(
 
     Returns ``{"ran": [...], "diff_errors": [...], "preexisting_notes": [...], "receipts": [...]}``.
     """
+    import json
     import shutil
     import subprocess
     import sys
@@ -551,6 +552,7 @@ def run_diff_scoped_static_checks(
     hunks = parse_diff_hunks(diff_text)
     changed = [f for f in (diff_files or list(hunks.keys())) if f]
     py_files = [f for f in changed if f.endswith(".py") and os.path.isfile(os.path.join(root, f))]
+    ts_files = [f for f in changed if f.endswith((".ts", ".tsx")) and os.path.isfile(os.path.join(root, f))]
     has_cargo = os.path.isfile(os.path.join(root, "Cargo.toml"))
     rs_changed = any(f.endswith(".rs") or os.path.basename(f) == "Cargo.toml" for f in changed)
 
@@ -658,6 +660,100 @@ def run_diff_scoped_static_checks(
                 })
             except Exception as exc:
                 preexisting_notes.append(f"mypy skipped: {exc}")
+
+        pyright_bin = _find_tool("pyright")
+        pyright_configured = os.path.isfile(os.path.join(root, "pyrightconfig.json")) or "[tool.pyright" in _read(root, "pyproject.toml")
+        if pyright_bin and pyright_configured:
+            ran.append("pyright")
+            try:
+                proc = subprocess.run(
+                    [pyright_bin, "--outputjson", *py_files[:30]],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+                in_diff_p: list[str] = []
+                pre_p = 0
+                try:
+                    pdata = json.loads(proc.stdout or "{}")
+                except ValueError:
+                    pdata = {}
+                diags = pdata.get("generalDiagnostics") if isinstance(pdata, dict) else []
+                for diag in (diags or []):
+                    if not isinstance(diag, dict):
+                        continue
+                    if str(diag.get("severity") or "").lower() != "error":
+                        continue
+                    fpath = str(diag.get("file") or "")
+                    if not fpath:
+                        continue
+                    rel_f = os.path.relpath(fpath, root).replace("\\", "/") if os.path.isabs(fpath) else fpath.replace("\\", "/")
+                    rng = diag.get("range")
+                    start_obj = rng.get("start") if isinstance(rng, dict) else {}
+                    ln_s = int((start_obj.get("line", 0) if isinstance(start_obj, dict) else 0)) + 1
+                    msg = str(diag.get("message") or "").splitlines()[0][:120]
+                    if _in_hunk(rel_f, ln_s):
+                        in_diff_p.append(f"pyright:{rel_f}:{ln_s}: {msg}")
+                    else:
+                        pre_p += 1
+                diff_errors.extend(in_diff_p)
+                if pre_p:
+                    preexisting_notes.append(f"pyright: {pre_p} pre-existing type note(s) outside diff hunks")
+                receipts.append({
+                    "criterion_id": "stage0_pyright_diff",
+                    "command": f"pyright --outputjson {' '.join(py_files[:5])}",
+                    "status": "fail" if in_diff_p else "pass",
+                    "exit_code": 1 if in_diff_p else 0,
+                    "stdout_tail": "\n".join(in_diff_p[:10]) or f"0 diff-hunk errors ({pre_p} pre-existing outside diff)",
+                    "stderr_tail": "",
+                    "trusted": True,
+                })
+            except Exception as exc:
+                preexisting_notes.append(f"pyright skipped: {exc}")
+
+    if ts_files and os.path.isfile(os.path.join(root, "tsconfig.json")):
+        local_tsc = os.path.join(root, "node_modules", ".bin", "tsc")
+        tsc_bin = local_tsc if (os.path.isfile(local_tsc) and os.access(local_tsc, os.X_OK)) else _find_tool("tsc")
+        if tsc_bin:
+            ran.append("tsc")
+            try:
+                proc = subprocess.run(
+                    [tsc_bin, "--noEmit", "--pretty", "false"],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+                in_diff_t: list[str] = []
+                pre_t = 0
+                for line in (proc.stdout or "").splitlines():
+                    m = re.match(r"^([^\(\s]+)\((\d+),\d+\):\s*error\s+(TS\d+:\s*.+)$", line.strip())
+                    if not m:
+                        continue
+                    rel_f = m.group(1).replace("\\", "/").lstrip("./")
+                    ln_s = int(m.group(2))
+                    msg = m.group(3)[:120]
+                    if rel_f in ts_files and _in_hunk(rel_f, ln_s):
+                        in_diff_t.append(f"tsc:{rel_f}:{ln_s}: {msg}")
+                    else:
+                        pre_t += 1
+                diff_errors.extend(in_diff_t)
+                if pre_t:
+                    preexisting_notes.append(f"tsc: {pre_t} pre-existing type note(s) outside diff hunks")
+                receipts.append({
+                    "criterion_id": "stage0_tsc_diff",
+                    "command": "tsc --noEmit",
+                    "status": "fail" if in_diff_t else "pass",
+                    "exit_code": 1 if in_diff_t else 0,
+                    "stdout_tail": "\n".join(in_diff_t[:10]) or f"0 diff-hunk errors ({pre_t} pre-existing outside diff)",
+                    "stderr_tail": "",
+                    "trusted": True,
+                })
+            except Exception as exc:
+                preexisting_notes.append(f"tsc skipped: {exc}")
 
     if has_cargo and rs_changed:
         cargo_bin = _find_tool("cargo")

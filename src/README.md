@@ -45,6 +45,8 @@ export COUNCIL_WORKSPACE=/path/to/council/workspace
 
 # Antigravity (agy): symlink src/integrations/agy/plugin -> ~/.gemini/config/plugins/the-council & configure MCP
 PYTHONPATH=$COUNCIL_SRC/libs python -m council.cli install --target agy
+# Cleanly uninstall agy plugin + only the "council" MCP entry (preserving all other MCP servers)
+PYTHONPATH=$COUNCIL_SRC/libs python -m council.cli uninstall --target agy
 
 # Hermes / diagnostics / query
 $COUNCIL_SRC/bin/council doctor --json
@@ -53,10 +55,34 @@ $COUNCIL_SRC/bin/council query "Should we auto-merge any PR that passes CI?" --m
 
 ## 🏛️ Council v2.0 Architecture
 
-- **Stage 0 & Ground-Truth Dossier (`dossier.py`, `autocheck.py`):** Runs tests inside Landlock ABI 1..N + diff-scoped `ruff`/`mypy`/`cargo clippy` + `slop_scan` + `deception` and assembles numbered enclosing AST bodies, direct callers, and prior entries from the per-project `findings_registry`.
-- **Stateless Zero-Omission Critics (`prompts.py`, `config.py`):** 6 to 8+ `snake_case` critics run as fast pure-text calls over explicit model lanes (`COUNCIL_BUDGET_PROFILE=production|quota_saver`; `Model="inherit"` banned), emitting `findings[]` and `verification_requests[]`.
-- **Single Deep Verifier (`watchdog.py`, `verifier_agent.py`):** Runs in an isolated `tmux` session monitored by a heartbeat liveness watchdog (kills only on `VERIFIER_STALLED`), enforcing a 100% Verification Manifest.
-- **0-Token Forensics & Per-Project Ledgers (`forensics.py`, `ledger.py`, `findings_registry.py`):** Programmatically verifies quotes, line numbers, receipt counts, and Verifier logs; stores decisions and 5-section ADRs in `~/.gemini/council/projects/<slug>/ledger.db` (SQLite WAL + `BEGIN IMMEDIATE`) and lock-free `runs/<session-id>/<datetime>-<run-id>/` directories.
+```mermaid
+flowchart LR
+    S0["Stage 0: Ground-Truth Dossier\nLandlock tests + ruff/mypy/pyright/tsc/clippy\nslop_scan + Findings Registry\nImmutable runs/<sid>/<ts>-<run-id>/stage0.json"]
+    S1["Stage 1: Stateless Critics\nZero-tool 0700 temp workspace\nPreToolUse deny-all hook\nExplicit budget profile lanes"]
+    S2["Stage 2: Single Deep Verifier\nIsolated tmux + Heartbeat Watchdog\nNormalized spinner/loop detection\n100% Verification Manifest"]
+    S25["Stage 2.5: 0-Token Forensics\nVerbatim/ellipsis quote check\nO_NONBLOCK + U+2028 JSONL\nAllowlisted noop & receipt audit"]
+    S3["Stage 3: True-CEO Arbiter\nStateless synthesis + 5-section ADR\nPer-project SQLite WAL ledger\nround_state + findings_registry"]
+    S0 --> S1 --> S2 --> S25 --> S3
+```
+
+### Anti-Eternal-Loop State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> FULL: Round 1 (base_sha snapshot)
+    FULL --> DONE: allow + stage0_all_passed
+    FULL --> DELTA_VERIFY: deny (round < COUNCIL_MAX_ROUNDS)
+    DELTA_VERIFY --> DONE: allow + stage0_all_passed
+    DELTA_VERIFY --> DELTA_VERIFY: deny with shrinking blockers (round < cap)
+    DELTA_VERIFY --> ESCALATED_TO_HUMAN: round >= COUNCIL_MAX_ROUNDS or non-converging blockers (round >= 3)
+    ESCALATED_TO_HUMAN --> [*]: verdict=conditional + unclosed_blockers (stop hook allows)
+    DONE --> [*]
+```
+
+- **Stage 0 & Ground-Truth Dossier (`dossier.py`, `autocheck.py`):** Runs tests inside Landlock ABI 1..N + diff-scoped `ruff`/`mypy`/`pyright`/`tsc`/`cargo clippy` + `slop_scan` + `deception`, and persists immutable `runs/<session-id>/<datetime>-<run-id>/stage0.json` + `dossier.md` keyed by `git_state_hash` (no mid-run 900s expiry).
+- **Stateless Zero-Omission Critics (`prompts.py`, `config.py`, `client.py`):** 6 to 8+ `snake_case` critics run inside an ephemeral `0700` workspace with a `PreToolUse` deny-all hook over explicit model lanes (`COUNCIL_BUDGET_PROFILE=production|quota_saver`; `Model="inherit"` raises `ValueError`), emitting `findings[]` and `verification_requests[]`.
+- **Single Deep Verifier (`watchdog.py`, `verifier_agent.py`):** Runs in an isolated `tmux` session monitored by a normalized progress heartbeat watchdog (`COUNCIL_VERIFIER_REPEAT_MAX=15`, `COUNCIL_VERIFIER_MAX_WALL_S=1200`), killing stalled or spinner-looping runs with `VERIFIER_STALLED` / `VERIFIER_LOOPING` and enforcing a 100% Verification Manifest.
+- **0-Token Forensics, Round State & Per-Project Ledgers (`forensics.py`, `ledger.py`, `findings_registry.py`, `deliberation.py`):** Programmatically verifies quotes, line numbers, receipt counts, and Verifier logs; enforces `COUNCIL_MAX_ROUNDS` (default `5`), `COUNCIL_RETRY_BUDGET_S` (default `240`s), and non-convergence escalation (`ESCALATED_TO_HUMAN`); stores decisions, `round_state`, `findings_registry`, and 5-section ADRs in `~/.gemini/council/projects/<slug>/ledger.db` (SQLite WAL + `BEGIN IMMEDIATE`).
 
 ## 🔌 Providers (backends)
 

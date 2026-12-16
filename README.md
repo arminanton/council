@@ -77,7 +77,7 @@ expensive, you convene the Council.
 | 🗳️ | **Anonymous peer review** | Personas rank each other's anonymized outputs (Borda); the Arbiter receives the aggregate ranking and a disagreement map. |
 | ♻️ | **Durable & re-attachable** | Runs are owned by a long-lived daemon, so a dropped connection never orphans work; an identical re-issue re-attaches or reuses the cached verdict. |
 | 🔎 | **Tool-using verification** | Stateless critics emit `verification_requests[]` over the Ground-Truth Dossier; **ONE** deep Verifier in an isolated `tmux` session with a progress heartbeat watchdog checks everything with real tools (tests, Playwright/Camoufox UI, desktop/TUI screenshots); 0-token `forensics.py` verifies every quote/line/log claim; critics re-decide on their own concerns. |
-| 💾 | **Per-project Ledger & Findings Registry** | Each repository stores its own SQLite WAL `ledger.db`, immutable 5-section ADRs, lock-free `runs/<session-id>/` artifacts, and `findings_registry` (preventing re-flagging of `FIXED` / `ACCEPTED_TRADEOFF` / `NOT_APPLICABLE` items unless regression is proven). |
+| 💾 | **Per-project Ledger & Findings Registry** | Each repository stores its own SQLite WAL `ledger.db`, immutable 5-section ADRs, lock-free `runs/<session-id>/` artifacts, `round_state` anti-eternal-loop circuit breaker (`COUNCIL_MAX_ROUNDS=5` -> `ESCALATED_TO_HUMAN`), and `findings_registry` (`OPEN` / `FIX_REQUIRED` / `FIXED` / `ACCEPTED_TRADEOFF` / `NOT_APPLICABLE` / `DEFERRED_NON_BLOCKING`). Manage Antigravity installation with `council install --target agy` and `council uninstall --target agy`. |
 | 🧩 | **Persona profiles** | Every persona is also a spawnable `council-*` profile + agent definition for Kanban / task orchestration. |
 
 </div>
@@ -276,7 +276,7 @@ Panels keep runs **bounded** — `standard` council never accidentally invokes a
 
 ## 🔎 Tool-using verification (Council v2.0 4-Stage Pipeline)
 
-Council personas are **stateless text reasoners** — they do not burn quota running parallel tool loops. Instead, Stage 0 assembles a shared **Ground-Truth Dossier** (`dossier.py`: diff, enclosing AST bodies, callers, tests, diff-scoped `ruff`/`mypy`/`clippy`, `slop_scan`, and prior `findings_registry` entries), critics emit `findings[]` and `verification_requests[]`, and **ONE** deep Verifier executes live checks in an isolated `tmux` session guarded by a progress heartbeat watchdog:
+Council personas are **stateless text reasoners** — they run inside an ephemeral `0700` temp workspace with a `PreToolUse` deny-all hook so they cannot burn quota running parallel tool loops. Instead, Stage 0 assembles an immutable **Ground-Truth Dossier** (`dossier.py`: diff, enclosing AST bodies, callers, tests, diff-scoped `ruff`/`mypy`/`pyright`/`tsc`/`clippy`, `slop_scan`, and prior `findings_registry` entries saved to `runs/<session-id>/<datetime>-<run-id>/stage0.json`), critics emit `findings[]` and `verification_requests[]`, and **ONE** deep Verifier executes live checks in an isolated `tmux` session guarded by a normalized progress heartbeat watchdog (`COUNCIL_VERIFIER_REPEAT_MAX=15`, `COUNCIL_MAX_ROUNDS=5` -> `ESCALATED_TO_HUMAN`, `COUNCIL_RETRY_BUDGET_S=240`):
 
 ```mermaid
 flowchart LR
