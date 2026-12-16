@@ -298,7 +298,12 @@ def _open_private_log(path: Path):
     except OSError:
         os.close(fd)
         return None
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or st.st_uid != os.geteuid()
+        or st.st_nlink != 1
+        or (st.st_mode & 0o002) != 0
+    ):
         os.close(fd)
         return None
     return os.fdopen(fd, "rb")
@@ -624,9 +629,9 @@ def _extract_searchable_from_file(
                 return ""
             raw_tail = _read_tail_complete_lines(fh, size, max_bytes)
             tail_lines = [
-                ln
-                for ln in raw_tail.decode("utf-8", errors="replace").splitlines()
-                if len(ln.encode("utf-8", errors="replace")) <= max_line_bytes
+                raw_ln.decode("utf-8", errors="replace")
+                for raw_ln in raw_tail.split(b"\n")
+                if raw_ln and len(raw_ln) <= max_line_bytes
             ]
             return _extract_searchable_from_lines(
                 [header_line, *tail_lines],
@@ -640,7 +645,7 @@ def _extract_searchable_from_file(
 def _extract_log_searchable_text(log_text: str, *, provider: str = "") -> str:
     if not log_text:
         return ""
-    return _extract_searchable_from_lines(log_text.splitlines(), provider=provider)
+    return _extract_searchable_from_lines(log_text.split("\n"), provider=provider)
 
 
 def _inspect_private_log(
@@ -655,6 +660,7 @@ def _inspect_private_log(
     bound_family = _STRUCTURED_PROVIDER_MAP.get((provider or "").strip().lower())
     if not bound_family:
         return False, ""
+    head_scan_limit = min(max(max_bytes, 1024 * 1024), 4 * 1024 * 1024)
     try:
         fh = _open_private_log(path)
         if fh is None:
@@ -679,7 +685,7 @@ def _inspect_private_log(
                             raw = more
                         continue
                     ln = raw.decode("utf-8", errors="replace")
-                    if not has_header:
+                    if not has_header and read_bytes <= head_scan_limit:
                         s = ln.strip()
                         if s.startswith("{"):
                             try:
@@ -694,7 +700,6 @@ def _inspect_private_log(
                 return True, _extract_searchable_from_lines(lines, provider=provider, max_chars=max_chars)
 
             header_line = ""
-            head_scan_limit = min(max(max_bytes, 1024 * 1024), 4 * 1024 * 1024)
             scanned = 0
             while scanned < head_scan_limit:
                 raw_line = fh.readline(head_scan_limit - scanned)
@@ -717,9 +722,9 @@ def _inspect_private_log(
                 return False, ""
             raw_tail = _read_tail_complete_lines(fh, size, max_bytes)
             tail_lines = [
-                ln
-                for ln in raw_tail.decode("utf-8", errors="replace").splitlines()
-                if len(ln.encode("utf-8", errors="replace")) <= max_line_bytes
+                raw_ln.decode("utf-8", errors="replace")
+                for raw_ln in raw_tail.split(b"\n")
+                if raw_ln and len(raw_ln) <= max_line_bytes
             ]
             return True, _extract_searchable_from_lines(
                 [header_line, *tail_lines],
@@ -830,11 +835,28 @@ def audit_verifier_manifest(
     allowed_artifact_roots = [r for r in (root, eff_audit_root) if r is not None]
     seen_manifest_ids: set[str] = set()
 
+    raw_brief = verifier_result.get("brief")
+    is_intentional_noop = (
+        not expected_request_ids
+        and not manifest
+        and verifier_result.get("ran") is False
+        and isinstance(raw_brief, list)
+        and len(raw_brief) == 0
+        and strategy not in {"local_readonly", "search", "deep_tmux"}
+        and not err_str
+        and not verifier_result.get("verification_incomplete")
+        and not missing_ids
+        and stall_status in allowed_wd_statuses
+        and wd_status in allowed_wd_statuses
+    )
+
     if not manifest:
         if expected_request_ids:
             issues.append(
                 f"Verifier manifest omitted expected request_ids: {', '.join(expected_request_ids)}"
             )
+        elif is_intentional_noop:
+            pass
         elif strategy in {"local_readonly", "search"}:
             valid_fallback_receipts = [
                 r for r in receipts_list
@@ -843,7 +865,11 @@ def audit_verifier_manifest(
                 and str(r.get("command") or "").strip()
                 and str(r.get("status") or "").lower() in {"pass", "fail"}
                 and (
-                    r.get("exit_code") == 0
+                    (
+                        str(r.get("status") or "").lower() == "pass"
+                        and type(r.get("exit_code")) is int
+                        and r.get("exit_code") == 0
+                    )
                     or str(r.get("stdout_tail") or "").strip()
                     or str(r.get("stderr_tail") or "").strip()
                 )

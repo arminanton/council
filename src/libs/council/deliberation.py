@@ -3257,14 +3257,8 @@ def adjudicate_verdicts(
             elif flagged_audits:
                 forensic_error = f"Critic session forensic audit flagged unreliable/failed session(s): {', '.join(flagged_audits)}"
         if not forensic_error:
-            has_ver_reqs = any(
-                isinstance(d, dict)
-                and isinstance(d.get("verification_requests"), (list, tuple))
-                and bool(d.get("verification_requests"))
-                for d in deliberations
-            )
             expected_req_ids = forensics._extract_expected_request_ids(deliberations)
-            if verifier_result is None and (has_ver_reqs or expected_req_ids):
+            if verifier_result is None and expected_req_ids:
                 forensic_error = "Missing mandatory Stage 2 verifier_result when critics emitted verification_requests"
             elif verifier_result is not None:
                 v_audit = (

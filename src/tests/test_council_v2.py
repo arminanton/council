@@ -1643,6 +1643,8 @@ def test_forensics_provider_bound_allowlist_and_bounded_log_edge_cases(
 def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import os
+
     from council import deliberation, forensics, verifier_agent, watchdog
 
     monkeypatch.setenv("COUNCIL_VERIFIER_HEARTBEAT_S", "0.05")
@@ -1701,6 +1703,9 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
     monkeypatch.setenv("COUNCIL_VERIFIER_STRATEGY", "agent")
     monkeypatch.setenv("COPILOT_CLI", "sh")
     assert verifier_agent.choose_strategy("copilot", workdir=str(repo_eff)) == "agent"
+    assert verifier_agent.choose_strategy("copilot") == "agent"
+    monkeypatch.delenv("COUNCIL_VERIFIER_STRATEGY", raising=False)
+    assert verifier_agent.choose_strategy("copilot", workdir=str(repo_eff)) == "local_readonly"
     res_cop_agent = verifier_agent.run_verification(
         "Verify pkg/mod.py",
         [{"persona": "security_investigator", "falsifier": "Check pkg/mod.py"}],
@@ -1711,7 +1716,7 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
     assert res_cop_agent["strategy"] == "local_readonly"
     assert res_cop_agent["ran"] is True
 
-    # Missing CLI fallback on deep_tmux sets strategy='local_readonly' (not 'deep_tmux')
+    # Missing CLI fallback on deep_tmux fails closed (never silent local_readonly)
     monkeypatch.setenv("AGY_CLI", str(tmp_path / "nonexistent_agy_bin"))
     monkeypatch.setattr(verifier_agent.shutil, "which", lambda _cmd: None)
     res_missing_cli = verifier_agent.run_deep_verifier_tmux(
@@ -1721,7 +1726,9 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
         model="gemini-4-neon-high",
         workdir=str(repo_eff),
     )
-    assert res_missing_cli["strategy"] == "local_readonly"
+    assert res_missing_cli["verification_incomplete"] is True
+    assert res_missing_cli["ran"] is False
+    assert res_missing_cli["receipts"] and res_missing_cli["receipts"][0]["criterion_id"] == "verifier_cli_missing"
     monkeypatch.undo()
     monkeypatch.setenv("COUNCIL_WORKSPACE", str(tmp_path / "ws"))
     monkeypatch.setenv("COUNCIL_VERIFIER_HEARTBEAT_S", "0.05")
@@ -1802,10 +1809,49 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
         {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG", "artifact_paths": "pkg/mod.py"}]},
         {"provider": "agy", "log_path": str(valid_audit_log), "manifest": ["not-a-dict"]},
         {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG"}, {"request_id": "VR-2", "status": "UNVERIFIABLE_WITH_REASON", "observed_excerpt": ""}]},
-        {"provider": "agy", "manifest": [{"request_id": "VR-1", "status": "UNVERIFIABLE_WITH_REASON", "observed_excerpt": "no log"}]},
+        {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "UNVERIFIABLE_WITH_REASON", "observed_excerpt": "no log"}]},
         {"provider": "agy", "strategy": "local_readonly", "ran": True, "receipts": [{"status": "pass"}], "manifest": []},
+        {"provider": "agy", "strategy": "local_readonly", "ran": True, "receipts": [{"criterion_id": "c1", "command": "git status", "status": "pass", "exit_code": False, "stdout_tail": "", "stderr_tail": ""}], "manifest": []},
+        {"provider": "agy", "strategy": "local_readonly", "ran": True, "receipts": [{"criterion_id": "c1", "command": "git status", "status": "fail", "exit_code": 0, "stdout_tail": "", "stderr_tail": ""}], "manifest": []},
     ):
         assert forensics.audit_verifier_manifest(bad_vr, repo_root=repo_eff)["ok"] is False
+
+    # Intentional no-op (ran=False, brief=[], manifest=[]) returns ok=True when expected_request_ids is empty
+    assert forensics.audit_verifier_manifest(
+        {"provider": "agy", "ran": False, "brief": [], "manifest": []},
+        repo_root=repo_eff,
+    )["ok"] is True
+
+    # Hardlink & world-writable log files rejected by _open_private_log; \u2028 in JSONL preserved
+    hardlink_log = audit_ws_dir / "hardlink.log"
+    os.link(valid_audit_log, hardlink_log)
+    assert forensics.audit_verifier_manifest(
+        {"provider": "agy", "log_path": str(hardlink_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG"}]},
+        repo_root=repo_eff,
+    )["ok"] is False
+    hardlink_log.unlink()
+
+    ww_log = audit_ws_dir / "world_writable.log"
+    ww_log.write_text(valid_audit_log.read_text(encoding="utf-8"), encoding="utf-8")
+    ww_log.chmod(0o602)
+    assert forensics.audit_verifier_manifest(
+        {"provider": "agy", "log_path": str(ww_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG"}]},
+        repo_root=repo_eff,
+    )["ok"] is False
+    ww_log.unlink()
+
+    ls_log = audit_ws_dir / "line_sep.log"
+    ls_log.write_text(
+        json.dumps({"event": "init", "conversation_id": "c-ls"})
+        + "\n"
+        + json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"output": "BEFORE_LS\u2028AFTER_LS"}}})
+        + "\n",
+        encoding="utf-8",
+    )
+    assert forensics.audit_verifier_manifest(
+        {"provider": "agy", "log_path": str(ls_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "BEFORE_LS AFTER_LS"}]},
+        repo_root=repo_eff,
+    )["ok"] is True
 
     # Unrequested CONFIRMED_PASS cannot mask expected UNVERIFIABLE_WITH_REASON
     assert forensics.audit_verifier_manifest(
@@ -1915,6 +1961,69 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
     fifteen_reqs = [{"id": f"VR-{i}", "instruction": f"Check module_{i}.py carefully"} for i in range(1, 16)]
     assert len(forensics._extract_expected_request_ids([{"verification_requests": fifteen_reqs}])) == 15
     assert len(verifier_agent.build_brief_attributed("Check", [{"verification_requests": fifteen_reqs}], max_items=12)) == 15
+
+    # Distinct targets, >120-char shared prefix, whitespace fallback, metadata backfill, and #N collision avoidance
+    from council import parsing as _parsing
+
+    canon_complex = _parsing.canonicalize_verification_requests([
+        {"persona": "c1", "verification_requests": [
+            {"id": "  ", "target": "src/a.py", "instruction": "   "},
+            {"id": "VR-A", "target": "src/a.py", "instruction": ("P" * 125) + " alpha"},
+            {"id": "VR-B", "target": "src/b.py", "instruction": ("P" * 125) + " alpha"},
+            {"id": "VR-1#2", "target": "src/c.py", "instruction": "Explicit hash suffix"},
+            {"id": "VR-X", "instruction": "Shared backfill check"},
+        ]},
+        {"persona": "c2", "verification_requests": [
+            {"id": "VR-C", "target": "src/a.py", "instruction": ("P" * 125) + " beta"},
+            {"id": "VR-X", "target": "src/x.py", "check_type": "unit", "falsifies": "fails", "instruction": "Shared backfill check"},
+            {"id": "VR-1#2", "target": "src/d.py", "instruction": "Collides with explicit hash"},
+        ]},
+    ])
+    assert [e["request_id"] for e in canon_complex] == ["REQ-1", "VR-A", "VR-B", "VR-1#2", "VR-X", "VR-C", "VR-1#2#2"]
+    assert canon_complex[0]["item"] == "Verify src/a.py"
+    by_cid = {e["request_id"]: e for e in canon_complex}
+    assert by_cid["VR-X"]["target"] == "src/x.py" and by_cid["VR-X"]["check_type"] == "unit" and by_cid["VR-X"]["falsifies"] == "fails"
+
+    # Falsifier entries get BRIEF-{n} (not REQ-{n}) and never shadow explicit REQ-2 in run_deep_verifier_tmux
+    monkeypatch.setenv("AGY_CLI", str(fake_agy))
+    seen_prompts: list[str] = []
+
+    def _capture_prompt_watchdog(cmd, **_kw):
+        seen_prompts.append(cmd[cmd.index("-p") + 1])
+        return watchdog.WatchdogResult(
+            status="completed", exit_code=0, stdout="", log_path=str(valid_audit_log), runner="subprocess"
+        )
+
+    monkeypatch.setattr(watchdog, "run_with_watchdog", _capture_prompt_watchdog)
+    mixed_attr = verifier_agent.build_brief_attributed(
+        "Verify",
+        [
+            {"persona": "p1", "falsifier": "Falsifier claim over 8 chars"},
+            {"persona": "p2", "verification_requests": [{"instruction": "Explicit un-IDed check"}]},
+        ],
+    )
+    res_brief_tags = verifier_agent.run_deep_verifier_tmux(
+        question="Verify",
+        attributed=mixed_attr,
+        provider="agy",
+        model="gemini-4-neon-high",
+        audit_dir=audit_ws_dir,
+        workdir=str(repo_eff),
+    )
+    assert seen_prompts and "[BRIEF-1]" in seen_prompts[-1] and "[REQ-1]" in seen_prompts[-1]
+    assert res_brief_tags["missing_request_ids"] == ["REQ-1"]
+
+    # run_verification routes explicit verification_requests on agy/codex to deep_tmux
+    monkeypatch.delenv("COUNCIL_VERIFIER_STRATEGY", raising=False)
+    res_auto_deep = verifier_agent.run_verification(
+        "Verify pkg/mod.py",
+        [{"persona": "p1", "verification_requests": [{"id": "VR-AUTO", "instruction": "Check pkg/mod.py"}]}],
+        provider="agy",
+        model="gemini-4-neon-high",
+        audit_dir=audit_ws_dir,
+        workdir=str(repo_eff),
+    )
+    assert res_auto_deep["strategy"] == "deep_tmux"
 
     # _read_tail_complete_lines 513B + trailing 1024B line & 100B+413B + trailing 1024B line
     l1024 = b'{"z":"' + b"z" * (1024 - 9) + b'"}\n'
@@ -2115,6 +2224,39 @@ def test_watchdog_remain_on_exit_teardown_no_pid_kill_and_symlink_rejection(
     )
     assert res_none_st.status == "VERIFIER_STALLED"
     assert len(killpg_calls) == 1
+
+    # 3b. os.killpg OSError falls back to proc.kill()
+    proc_kills: list[int] = []
+    orig_popen = watchdog.subprocess.Popen
+
+    class _KillSpyPopen:
+        def __init__(self, *a, **kw):
+            self._p = orig_popen(*a, **kw)
+            self.pid = self._p.pid
+
+        def poll(self):
+            return self._p.poll()
+
+        def kill(self):
+            proc_kills.append(self.pid)
+            self._p.kill()
+
+        def wait(self, timeout=None):
+            return self._p.wait(timeout=timeout)
+
+    monkeypatch.setattr(watchdog.subprocess, "Popen", _KillSpyPopen)
+    monkeypatch.setattr(watchdog.os, "killpg", lambda _pgid, _sig: (_ for _ in ()).throw(PermissionError("deny")))
+    res_kfb = watchdog._run_subprocess_watchdog(
+        [sys.executable, "-c", "import time; time.sleep(10)"],
+        wd=str(tmp_path),
+        log_path=tmp_path / "kfb_sub.log",
+        heartbeat_s=0.05,
+        stall_s=0.15,
+        max_wall_s=5.0,
+        env={},
+    )
+    assert res_kfb.status == "VERIFIER_STALLED"
+    assert len(proc_kills) == 1
     monkeypatch.undo()
 
     # 4. End-to-end _run_tmux_watchdog invalid rc_file immediate abort

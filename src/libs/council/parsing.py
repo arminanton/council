@@ -159,24 +159,36 @@ def _coerce_verification_requests(raw: Any) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     for item in raw:
         if isinstance(item, dict):
-            raw_id = as_text(item.get("id") or item.get("request_id"), default="").strip()
+            raw_id = (
+                as_text(item.get("id"), default="").strip()
+                or as_text(item.get("request_id"), default="").strip()
+            )
             if raw_id == "?":
                 raw_id = ""
-            target = as_text(item.get("target") or item.get("file"), default="").strip()
-            instr = as_text(
-                item.get("instruction") or item.get("check") or item.get("claim"),
-                default="",
-            ).strip()
+            target = (
+                as_text(item.get("target"), default="").strip()
+                or as_text(item.get("file"), default="").strip()
+            )
+            instr = (
+                as_text(item.get("instruction"), default="").strip()
+                or as_text(item.get("check"), default="").strip()
+                or as_text(item.get("claim"), default="").strip()
+            )
             if not instr and (raw_id or target):
                 instr = f"Verify {target or raw_id}"
             if not instr:
                 continue
+            check_type = (
+                as_text(item.get("check_type"), default="").strip()
+                or as_text(item.get("type"), default="").strip()
+                or "runtime"
+            )
             out.append({
                 "id": raw_id,
                 "target": target,
-                "check_type": as_text(item.get("check_type") or item.get("type"), default="runtime"),
+                "check_type": check_type,
                 "instruction": instr,
-                "falsifies": as_text(item.get("falsifies"), default=""),
+                "falsifies": as_text(item.get("falsifies"), default="").strip(),
             })
         elif isinstance(item, str) and item.strip():
             out.append({
@@ -191,8 +203,8 @@ def _coerce_verification_requests(raw: Any) -> list[dict[str, str]]:
 
 def canonicalize_verification_requests(deliberations: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Canonicalize, deduplicate, and deterministically assign collision-free IDs to Stage 1 requests."""
-    order: list[str] = []
-    by_item: dict[str, dict[str, Any]] = {}
+    records: list[dict[str, Any]] = []
+    by_instr: dict[str, list[dict[str, Any]]] = {}
     explicit_ids: set[str] = set()
 
     for d in deliberations or []:
@@ -201,14 +213,32 @@ def canonicalize_verification_requests(deliberations: list[dict[str, Any]]) -> l
         pid = str(d.get("persona") or d.get("role") or "critic").strip() or "critic"
         for req in _coerce_verification_requests(d.get("verification_requests")):
             instr = req["instruction"]
-            key = instr.lower()[:120]
+            norm_instr = re.sub(r"\s+", " ", instr).strip().lower()
+            req_target_l = req["target"].strip().lower()
+            req_ct_l = req["check_type"].strip().lower()
             rid = req["id"].strip()
             if rid == "?":
                 rid = ""
             if rid:
                 explicit_ids.add(rid)
-            if key not in by_item:
-                by_item[key] = {
+            rec: dict[str, Any] | None = None
+            for cand in by_instr.get(norm_instr, ()):
+                cand_target_l = cand["target"].strip().lower()
+                if cand_target_l and req_target_l and cand_target_l != req_target_l:
+                    continue
+                cand_ct_l = cand["check_type"].strip().lower()
+                if (
+                    cand_ct_l
+                    and req_ct_l
+                    and cand_ct_l != "runtime"
+                    and req_ct_l != "runtime"
+                    and cand_ct_l != req_ct_l
+                ):
+                    continue
+                rec = cand
+                break
+            if rec is None:
+                rec = {
                     "item": instr,
                     "personas": [],
                     "kinds": ["verification_request"],
@@ -217,8 +247,14 @@ def canonicalize_verification_requests(deliberations: list[dict[str, Any]]) -> l
                     "check_type": req["check_type"],
                     "falsifies": req["falsifies"],
                 }
-                order.append(key)
-            rec = by_item[key]
+                by_instr.setdefault(norm_instr, []).append(rec)
+                records.append(rec)
+            if not rec["target"] and req["target"]:
+                rec["target"] = req["target"]
+            if (not rec["check_type"] or rec["check_type"] == "runtime") and req["check_type"]:
+                rec["check_type"] = req["check_type"]
+            if not rec["falsifies"] and req["falsifies"]:
+                rec["falsifies"] = req["falsifies"]
             if pid and pid not in rec["personas"]:
                 rec["personas"].append(pid)
             if rid and rid not in rec["request_ids"]:
@@ -227,14 +263,13 @@ def canonicalize_verification_requests(deliberations: list[dict[str, Any]]) -> l
     used_ids: set[str] = set()
     synth_counter = 1
     result: list[dict[str, Any]] = []
-    for key in order:
-        rec = by_item[key]
+    for rec in records:
         rids: list[str] = rec["request_ids"]
         if rids:
             base_id = rids[0]
             cand_id = base_id
             suffix = 2
-            while cand_id in used_ids:
+            while cand_id in used_ids or (suffix > 2 and cand_id in explicit_ids) or (cand_id != base_id and cand_id in explicit_ids):
                 cand_id = f"{base_id}#{suffix}"
                 suffix += 1
         else:

@@ -113,6 +113,8 @@ def choose_strategy(provider: str | None, *, workdir: str | None = None) -> str:
 
     p = (provider or os.environ.get("COUNCIL_PROVIDER", "")).strip().lower()
     if p in {"copilot", "copilot-cli", "codex", "codex-cli"}:
+        if p in _PLAIN_TEXT_DEEP_PROVIDERS and workdir and os.path.isdir(workdir):
+            return "local_readonly"
         binary = os.environ.get("COPILOT_CLI", "copilot") if p.startswith("copilot") \
             else os.environ.get("CODEX_CLI", "codex")
         if shutil.which(binary):
@@ -898,6 +900,14 @@ def run_verification(
         return result  # nothing concrete to verify
 
     strategy = choose_strategy(provider, workdir=workdir)
+    if (
+        not os.environ.get("COUNCIL_VERIFIER_STRATEGY", "").strip()
+        and (provider or "").strip().lower() in _STRUCTURED_DEEP_PROVIDERS
+    ):
+        from .parsing import canonicalize_verification_requests
+
+        if canonicalize_verification_requests(deliberations):
+            strategy = "deep_tmux"
     result["strategy"] = strategy
     if strategy == "local_readonly":
         out = _run_local_readonly_verification(question, brief, context, workdir, result)
@@ -1233,12 +1243,31 @@ def run_deep_verifier_tmux(
         "verification_incomplete": False, "error": "",
     }
     wd = str(Path(workdir).expanduser().resolve()) if workdir else os.getcwd()
+    used_ids: set[str] = set()
+    for entry in attributed:
+        for raw_rid in entry.get("request_ids") or []:
+            s_rid = str(raw_rid or "").strip()
+            if s_rid:
+                used_ids.add(s_rid)
+        if entry.get("request_id"):
+            used_ids.add(str(entry["request_id"]).strip())
+
     req_lines: list[str] = []
     expected_ids: list[str] = []
-    for idx, entry in enumerate(attributed, 1):
-        rids = entry.get("request_ids") or [f"REQ-{idx}"]
-        rid = str(entry.get("request_id") or rids[0])
-        expected_ids.append(rid)
+    brief_counter = 1
+    for entry in attributed:
+        raw_req_id = str(entry.get("request_id") or "").strip()
+        rids = [str(r).strip() for r in (entry.get("request_ids") or []) if str(r).strip()]
+        is_explicit = bool(raw_req_id or rids or "verification_request" in (entry.get("kinds") or []))
+        if is_explicit and (raw_req_id or rids):
+            rid = raw_req_id or rids[0]
+            expected_ids.append(rid)
+        else:
+            while f"BRIEF-{brief_counter}" in used_ids:
+                brief_counter += 1
+            rid = f"BRIEF-{brief_counter}"
+            used_ids.add(rid)
+            brief_counter += 1
         req_lines.append(
             f"- [{rid}] (personas={entry.get('personas', [])}, target={entry.get('target') or '-'}): {entry.get('item')}"
         )
@@ -1280,8 +1309,18 @@ def run_deep_verifier_tmux(
     out["provider"] = eff_provider
     command = _agent_command(eff_provider, model, prompt)
     if not command or not shutil.which(command[0]):
-        out["strategy"] = "local_readonly"
-        return _run_local_readonly_verification(question, [a["item"] for a in attributed], context, wd, out)
+        err_msg = f"Structured verifier CLI binary for provider {eff_provider!r} not found on PATH"
+        out["verification_incomplete"] = True
+        out["ran"] = False
+        out["error"] = err_msg
+        out["receipts"] = [{
+            "criterion_id": "verifier_cli_missing",
+            "command": command[0] if command else eff_provider,
+            "status": "error",
+            "exit_code": 127,
+            "stderr_tail": err_msg,
+        }]
+        return out
 
     if audit_dir is None:
         base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.council/workspace")
