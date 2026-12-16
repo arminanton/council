@@ -23,7 +23,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from .parsing import validate_grounded_citations
+from .parsing import canonicalize_verification_requests, validate_grounded_citations
 
 _LINE_REF_RE = re.compile(r"^([^\s:]+):(\d+)(?:-(\d+))?$")
 _TEST_COUNT_RE = re.compile(r"\b(\d+)\s+passed\b", re.IGNORECASE)
@@ -304,46 +304,9 @@ def _open_private_log(path: Path):
     return os.fdopen(fd, "rb")
 
 
-def _extract_expected_request_ids(
-    deliberations: list[dict[str, Any]],
-    *,
-    max_items: int = 12,
-) -> list[str]:
+def _extract_expected_request_ids(deliberations: list[dict[str, Any]]) -> list[str]:
     """Collect canonical Stage 1 critic verification_requests IDs matching build_brief_attributed."""
-    order: list[str] = []
-    by_item: dict[str, list[str]] = {}
-    for d in deliberations or []:
-        if not isinstance(d, dict):
-            continue
-        raw_vrs = d.get("verification_requests")
-        if not isinstance(raw_vrs, (list, tuple)):
-            continue
-        for vr in raw_vrs:
-            if isinstance(vr, dict):
-                instr = str(vr.get("instruction") or vr.get("check") or "").strip()
-                rid = str(vr.get("id") or vr.get("request_id") or "").strip()
-                if not instr or (len(instr) < 8 and not rid):
-                    continue
-                key = instr.lower()[:120]
-                if key not in by_item:
-                    by_item[key] = []
-                    order.append(key)
-                if rid and rid not in by_item[key]:
-                    by_item[key].append(rid)
-            elif isinstance(vr, str):
-                s = vr.strip()
-                if len(s) < 8:
-                    continue
-                key = s.lower()[:120]
-                if key not in by_item:
-                    by_item[key] = []
-                    order.append(key)
-
-    out: list[str] = []
-    for idx, key in enumerate(order[:max_items], 1):
-        rids = by_item[key]
-        out.append(rids[0] if rids else f"REQ-{idx}")
-    return out
+    return [entry["request_id"] for entry in canonicalize_verification_requests(deliberations)]
 
 
 def _default_audit_root() -> Path:
@@ -359,6 +322,8 @@ def _is_confined_path(
     reject_symlinks: bool = False,
 ) -> bool:
     if not cand.is_absolute():
+        return False
+    if reject_symlinks and ".." in cand.parts:
         return False
     try:
         if reject_symlinks and cand.is_symlink():
@@ -380,10 +345,10 @@ def _is_confined_path(
                 if reject_symlinks:
                     cur = cand
                     while True:
-                        if cur.resolve() == ar_res:
-                            break
                         if cur.is_symlink():
                             return False
+                        if cur.resolve() == ar_res:
+                            break
                         if cur.parent == cur:
                             return False
                         cur = cur.parent
@@ -678,23 +643,65 @@ def _extract_log_searchable_text(log_text: str, *, provider: str = "") -> str:
     return _extract_searchable_from_lines(log_text.splitlines(), provider=provider)
 
 
-def _file_has_valid_header(path: Path, *, provider: str = "") -> bool:
+def _inspect_private_log(
+    path: Path,
+    *,
+    provider: str = "",
+    max_bytes: int = 32 * 1024 * 1024,
+    max_line_bytes: int = 8 * 1024 * 1024,
+    max_chars: int = 32 * 1024 * 1024,
+) -> tuple[bool, str]:
+    """Validate provider stream header and extract tool outputs from ONE private descriptor."""
     bound_family = _STRUCTURED_PROVIDER_MAP.get((provider or "").strip().lower())
     if not bound_family:
-        return False
-    fh = _open_private_log(path)
-    if fh is None:
-        return False
+        return False, ""
     try:
+        fh = _open_private_log(path)
+        if fh is None:
+            return False, ""
         with fh:
+            size = os.fstat(fh.fileno()).st_size
+            if size <= max_bytes:
+                lines: list[str] = []
+                read_bytes = 0
+                has_header = False
+                while read_bytes < max_bytes:
+                    raw = fh.readline(min(max_line_bytes + 1, max_bytes - read_bytes))
+                    if not raw:
+                        break
+                    read_bytes += len(raw)
+                    if len(raw) > max_line_bytes:
+                        while not raw.endswith(b"\n") and read_bytes < max_bytes:
+                            more = fh.readline(min(max_line_bytes + 1, max_bytes - read_bytes))
+                            if not more:
+                                break
+                            read_bytes += len(more)
+                            raw = more
+                        continue
+                    ln = raw.decode("utf-8", errors="replace")
+                    if not has_header:
+                        s = ln.strip()
+                        if s.startswith("{"):
+                            try:
+                                obj = json.loads(s)
+                            except (ValueError, TypeError):
+                                obj = None
+                            if isinstance(obj, dict) and _detect_header_family(obj, allowed_family=bound_family) == bound_family:
+                                has_header = True
+                    lines.append(ln)
+                if not has_header:
+                    return False, ""
+                return True, _extract_searchable_from_lines(lines, provider=provider, max_chars=max_chars)
+
+            header_line = ""
+            head_scan_limit = min(max(max_bytes, 1024 * 1024), 4 * 1024 * 1024)
             scanned = 0
-            limit = 4 * 1024 * 1024
-            while scanned < limit:
-                raw_line = fh.readline(limit - scanned)
+            while scanned < head_scan_limit:
+                raw_line = fh.readline(head_scan_limit - scanned)
                 if not raw_line:
                     break
                 scanned += len(raw_line)
-                if not raw_line.endswith(b"\n") and scanned >= limit:
+                if not raw_line.endswith(b"\n") and scanned >= head_scan_limit:
                     break
                 s = raw_line.decode("utf-8", errors="replace").strip()
                 if not s.startswith("{"):
@@ -704,10 +711,23 @@ def _file_has_valid_header(path: Path, *, provider: str = "") -> bool:
                 except (ValueError, TypeError):
                     continue
                 if isinstance(obj, dict) and _detect_header_family(obj, allowed_family=bound_family) == bound_family:
-                    return True
-            return False
+                    header_line = s
+                    break
+            if not header_line:
+                return False, ""
+            raw_tail = _read_tail_complete_lines(fh, size, max_bytes)
+            tail_lines = [
+                ln
+                for ln in raw_tail.decode("utf-8", errors="replace").splitlines()
+                if len(ln.encode("utf-8", errors="replace")) <= max_line_bytes
+            ]
+            return True, _extract_searchable_from_lines(
+                [header_line, *tail_lines],
+                provider=provider,
+                max_chars=max_chars,
+            )
     except OSError:
-        return False
+        return False, ""
 
 
 def audit_verifier_manifest(
@@ -726,6 +746,8 @@ def audit_verifier_manifest(
 
     issues: list[str] = []
     verified = 0
+    verified_expected = 0
+    expected_set = set(expected_request_ids or [])
     err_str = str(verifier_result.get("error") or "").strip()
     if verifier_result.get("verification_incomplete"):
         issues.append(err_str or "Verifier marked verification_incomplete")
@@ -768,10 +790,9 @@ def audit_verifier_manifest(
     raw_log_path = verifier_result.get("log_path")
     if raw_log_path is not None and not isinstance(raw_log_path, str):
         issues.append("Verifier log_path has invalid type")
-        lp: Path | None = None
-    elif verifier_log_path is not None:
-        lp = Path(verifier_log_path)
-    elif raw_log_path:
+    if verifier_log_path is not None:
+        lp: Path | None = Path(verifier_log_path)
+    elif isinstance(raw_log_path, str) and raw_log_path:
         lp = Path(raw_log_path)
     else:
         lp = None
@@ -781,15 +802,14 @@ def audit_verifier_manifest(
     has_valid_header = False
     eff_reject_root = (
         None
-        if (root is not None and (eff_audit_root == root or eff_audit_root.is_relative_to(root)))
+        if (root is not None and eff_audit_root != root and eff_audit_root.is_relative_to(root))
         else root
     )
     if lp is not None:
         if not _is_confined_path(lp, [eff_audit_root], reject_root=eff_reject_root, reject_symlinks=True):
             issues.append("Verifier log_path outside trusted audit root")
         elif lp.is_file():
-            has_valid_header = _file_has_valid_header(lp, provider=provider)
-            extracted = _extract_searchable_from_file(lp, provider=provider)
+            has_valid_header, extracted = _inspect_private_log(lp, provider=provider)
             searchable_log = _normalize_ws(extracted) if extracted else ""
 
     raw_manifest = verifier_result.get("manifest")
@@ -822,7 +842,11 @@ def audit_verifier_manifest(
                 and str(r.get("criterion_id") or "").strip()
                 and str(r.get("command") or "").strip()
                 and str(r.get("status") or "").lower() in {"pass", "fail"}
-                and (str(r.get("stdout_tail") or "").strip() or str(r.get("stderr_tail") or "").strip())
+                and (
+                    r.get("exit_code") == 0
+                    or str(r.get("stdout_tail") or "").strip()
+                    or str(r.get("stderr_tail") or "").strip()
+                )
             ]
             if verifier_result.get("ran") is not True or not valid_fallback_receipts:
                 issues.append(f"Verifier {strategy} fallback produced no verified receipts (ran={verifier_result.get('ran')!r})")
@@ -858,17 +882,19 @@ def audit_verifier_manifest(
             elif not cand.exists():
                 issues.append(f"Verifier {rid}: missing artifact_path {ap_str}")
         if st in ("CONFIRMED_PASS", "CONFIRMED_DEFECT"):
-            excerpt = str(item.get("observed_excerpt") or "").strip()
-            if not excerpt:
+            norm_excerpt = _normalize_ws(str(item.get("observed_excerpt") or ""))
+            if not norm_excerpt:
                 issues.append(f"Verifier {rid}: missing observed_excerpt")
-            elif len(excerpt) < 4:
+            elif len("".join(norm_excerpt.split())) < 8:
                 issues.append(f"Verifier {rid}: observed_excerpt too short")
             elif not searchable_log:
                 issues.append(f"Verifier {rid}: verifier log missing or contains no tool-output evidence")
-            elif _normalize_ws(excerpt[:80]) not in searchable_log:
+            elif norm_excerpt[:80] not in searchable_log:
                 issues.append(f"Verifier {rid}: observed_excerpt not found in verifier log")
             else:
                 verified += 1
+                if not expected_set or rid in expected_set:
+                    verified_expected += 1
         elif st == "UNVERIFIABLE_WITH_REASON":
             reason_txt = str(
                 item.get("observed_excerpt") or item.get("reason") or item.get("detail") or ""
@@ -880,8 +906,11 @@ def audit_verifier_manifest(
         else:
             issues.append(f"Verifier {rid}: unrecognized status {st!r}")
 
-    if manifest and verified == 0 and not issues:
-        issues.append("Verifier manifest has zero verified entries")
+    if manifest and not issues:
+        if expected_request_ids and verified_expected == 0:
+            issues.append("Verifier manifest has zero verified entries covering expected request_ids")
+        elif verified == 0:
+            issues.append("Verifier manifest has zero verified entries")
 
     if expected_request_ids and manifest:
         uncovered = [eid for eid in expected_request_ids if eid not in seen_manifest_ids]

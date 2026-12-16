@@ -716,9 +716,13 @@ def _run_subprocess_watchdog(
             _kill_process_tree(proc.pid, expected_start_time=proc_start_time)
         else:
             try:
-                proc.kill()
+                os.killpg(proc.pid, signal.SIGKILL)
             except OSError as exc:
-                logger.debug("watchdog proc.kill skipped for pid %s: %s", proc.pid, exc)
+                logger.debug("watchdog killpg fallback skipped for pid %s: %s", proc.pid, exc)
+                try:
+                    proc.kill()
+                except OSError as exc2:
+                    logger.debug("watchdog proc.kill skipped for pid %s: %s", proc.pid, exc2)
         try:
             proc.wait(timeout=2.0)
         except (OSError, subprocess.TimeoutExpired) as exc:

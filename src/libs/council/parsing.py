@@ -154,30 +154,100 @@ _DEFAULT_COUNTERARGUMENT = "The opposite recommendation may hold if a load-beari
 
 
 def _coerce_verification_requests(raw: Any) -> list[dict[str, str]]:
-    if not isinstance(raw, list):
+    if not isinstance(raw, (list, tuple)):
         return []
     out: list[dict[str, str]] = []
-    for idx, item in enumerate(raw):
+    for item in raw:
         if isinstance(item, dict):
-            instr = as_text(item.get("instruction") or item.get("check") or item.get("claim"), default="")
+            raw_id = as_text(item.get("id") or item.get("request_id"), default="").strip()
+            if raw_id == "?":
+                raw_id = ""
+            target = as_text(item.get("target") or item.get("file"), default="").strip()
+            instr = as_text(
+                item.get("instruction") or item.get("check") or item.get("claim"),
+                default="",
+            ).strip()
+            if not instr and (raw_id or target):
+                instr = f"Verify {target or raw_id}"
             if not instr:
                 continue
             out.append({
-                "id": as_text(item.get("id"), default=f"VR{idx + 1}"),
-                "target": as_text(item.get("target") or item.get("file"), default=""),
+                "id": raw_id,
+                "target": target,
                 "check_type": as_text(item.get("check_type") or item.get("type"), default="runtime"),
                 "instruction": instr,
                 "falsifies": as_text(item.get("falsifies"), default=""),
             })
         elif isinstance(item, str) and item.strip():
             out.append({
-                "id": f"VR{idx + 1}",
+                "id": "",
                 "target": "",
                 "check_type": "runtime",
                 "instruction": item.strip(),
                 "falsifies": "",
             })
     return out
+
+
+def canonicalize_verification_requests(deliberations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Canonicalize, deduplicate, and deterministically assign collision-free IDs to Stage 1 requests."""
+    order: list[str] = []
+    by_item: dict[str, dict[str, Any]] = {}
+    explicit_ids: set[str] = set()
+
+    for d in deliberations or []:
+        if not isinstance(d, dict):
+            continue
+        pid = str(d.get("persona") or d.get("role") or "critic").strip() or "critic"
+        for req in _coerce_verification_requests(d.get("verification_requests")):
+            instr = req["instruction"]
+            key = instr.lower()[:120]
+            rid = req["id"].strip()
+            if rid == "?":
+                rid = ""
+            if rid:
+                explicit_ids.add(rid)
+            if key not in by_item:
+                by_item[key] = {
+                    "item": instr,
+                    "personas": [],
+                    "kinds": ["verification_request"],
+                    "request_ids": [],
+                    "target": req["target"],
+                    "check_type": req["check_type"],
+                    "falsifies": req["falsifies"],
+                }
+                order.append(key)
+            rec = by_item[key]
+            if pid and pid not in rec["personas"]:
+                rec["personas"].append(pid)
+            if rid and rid not in rec["request_ids"]:
+                rec["request_ids"].append(rid)
+
+    used_ids: set[str] = set()
+    synth_counter = 1
+    result: list[dict[str, Any]] = []
+    for key in order:
+        rec = by_item[key]
+        rids: list[str] = rec["request_ids"]
+        if rids:
+            base_id = rids[0]
+            cand_id = base_id
+            suffix = 2
+            while cand_id in used_ids:
+                cand_id = f"{base_id}#{suffix}"
+                suffix += 1
+        else:
+            while f"REQ-{synth_counter}" in used_ids or f"REQ-{synth_counter}" in explicit_ids:
+                synth_counter += 1
+            cand_id = f"REQ-{synth_counter}"
+            synth_counter += 1
+        used_ids.add(cand_id)
+        rec["request_id"] = cand_id
+        if cand_id not in rids:
+            rec["request_ids"] = [cand_id, *rids]
+        result.append(rec)
+    return result
 
 
 def _coerce_findings(raw: Any) -> list[dict[str, Any]]:

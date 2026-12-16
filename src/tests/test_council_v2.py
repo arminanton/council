@@ -1676,9 +1676,9 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
     assert res_empty_p["provider"] == "agy"
     assert res_empty_p["ran"] is True
 
-    # COPILOT falls back explicitly to local_readonly rather than running plain-text copilot CLI
+    # COPILOT in run_deep_verifier_tmux fails loudly as unsupported_provider without running watchdog
     def _fail_watchdog(*_a, **_kw):
-        raise AssertionError("plain-text copilot should fall back to local_readonly without watchdog")
+        raise AssertionError("unsupported provider should not invoke watchdog")
 
     monkeypatch.setattr(watchdog, "run_with_watchdog", _fail_watchdog)
     repo_eff = tmp_path / "repo_eff"
@@ -1693,12 +1693,14 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
         workdir=str(repo_eff),
     )
     assert res_cop["provider"] == "copilot"
-    assert res_cop["strategy"] == "local_readonly"
-    assert res_cop["ran"] is True
+    assert res_cop["strategy"] == "unsupported_provider"
+    assert res_cop["verification_incomplete"] is True
+    assert res_cop["receipts"] and res_cop["receipts"][0]["criterion_id"] == "verifier_provider"
 
-    # run_verification(provider='copilot', strategy='agent') also avoids plain-text copilot CLI
+    # choose_strategy & _AGENT_PROVIDERS symmetry on copilot; run_verification redirects safely to local_readonly
     monkeypatch.setenv("COUNCIL_VERIFIER_STRATEGY", "agent")
     monkeypatch.setenv("COPILOT_CLI", "sh")
+    assert verifier_agent.choose_strategy("copilot", workdir=str(repo_eff)) == "agent"
     res_cop_agent = verifier_agent.run_verification(
         "Verify pkg/mod.py",
         [{"persona": "security_investigator", "falsifier": "Check pkg/mod.py"}],
@@ -1724,7 +1726,7 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
     monkeypatch.setenv("COUNCIL_WORKSPACE", str(tmp_path / "ws"))
     monkeypatch.setenv("COUNCIL_VERIFIER_HEARTBEAT_S", "0.05")
 
-    # Non-structured providers (claude, gemini, hermes) preserve out['provider'] & fall back to local_readonly without invoking agy
+    # Non-structured providers (claude, gemini, hermes) preserve out['provider'] & fail loudly in run_deep_verifier_tmux
     monkeypatch.setattr(watchdog, "run_with_watchdog", _fail_watchdog)
     for non_struct in ("claude", "gemini", "hermes"):
         res_ns = verifier_agent.run_deep_verifier_tmux(
@@ -1735,7 +1737,29 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
             workdir=str(repo_eff),
         )
         assert res_ns["provider"] == non_struct
-        assert res_ns["strategy"] == "local_readonly"
+        assert res_ns["strategy"] == "unsupported_provider"
+        assert res_ns["verification_incomplete"] is True
+        assert res_ns["receipts"] and res_ns["receipts"][0]["criterion_id"] == "verifier_provider"
+
+    # Relative audit_dir resolves to absolute path in run_deep_verifier_tmux
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        watchdog,
+        "run_with_watchdog",
+        lambda *_a, **kw: watchdog.WatchdogResult(
+            status="completed", exit_code=0, stdout="", log_path=str(kw["log_path"]), runner="subprocess"
+        ),
+    )
+    res_rel_audit = verifier_agent.run_deep_verifier_tmux(
+        question="Verify pkg/mod.py",
+        attributed=[{"request_ids": ["VR-1"], "personas": ["security_investigator"], "item": "Check pkg/mod.py", "target": "pkg/mod.py"}],
+        provider="agy",
+        model="gemini-4-neon-high",
+        audit_dir=Path("rel_audit"),
+        workdir=str(repo_eff),
+    )
+    assert Path(res_rel_audit["log_path"]).is_absolute()
+    assert str((tmp_path / "rel_audit").resolve()) in res_rel_audit["log_path"]
 
     # audit_verifier_manifest fail-closed cases + clean local_readonly allow
     audit_ws_dir = tmp_path / "ws" / "audit"
@@ -1744,7 +1768,7 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
     valid_audit_log.write_text(
         json.dumps({"event": "init", "conversation_id": "c-aud"})
         + "\n"
-        + json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"output": "REAL_OUT"}}})
+        + json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"output": "REAL_OUT_LONG R E"}}})
         + "\n",
         encoding="utf-8",
     )
@@ -1762,32 +1786,48 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
         {"provider": "agy", "missing_request_ids": ["VR-9"], "manifest": []},
         {"provider": "agy", "error": "crash", "manifest": []},
         {"provider": "agy", "stall_status": "max_wall_exceeded", "manifest": []},
-        {"provider": "agy", "watchdog": {"status": "cancelled"}, "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT"}]},
-        {"provider": "agy", "watchdog": "bad_type", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT"}]},
+        {"provider": "agy", "watchdog": {"status": "cancelled"}, "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG"}]},
+        {"provider": "agy", "watchdog": "bad_type", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG"}]},
         {"provider": "agy", "manifest": "bad_type"},
         {"provider": "agy", "missing_request_ids": "bad_type", "manifest": []},
-        {"provider": "agy", "log_path": 123, "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT"}]},
-        {"provider": "agy", "log_path": str(repo_forged_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT"}]},
-        {"provider": "agy", "log_path": str(symlink_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT"}]},
+        {"provider": "agy", "log_path": 123, "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG"}]},
+        {"provider": "agy", "log_path": str(repo_forged_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG"}]},
+        {"provider": "agy", "log_path": str(symlink_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG"}]},
         {"provider": "agy", "manifest": [{"request_id": "VR-1", "status": "BOGUS_STATUS"}]},
         {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "UNVERIFIABLE_WITH_REASON", "observed_excerpt": "reason"}]},
         {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "e"}]},
-        {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT", "artifact_paths": 123}]},
-        {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT", "artifact_paths": "pkg/mod.py"}]},
+        {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "E       "}]},
+        {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "R    E"}]},
+        {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG", "artifact_paths": 123}]},
+        {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG", "artifact_paths": "pkg/mod.py"}]},
         {"provider": "agy", "log_path": str(valid_audit_log), "manifest": ["not-a-dict"]},
-        {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT"}, {"request_id": "VR-2", "status": "UNVERIFIABLE_WITH_REASON", "observed_excerpt": ""}]},
+        {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG"}, {"request_id": "VR-2", "status": "UNVERIFIABLE_WITH_REASON", "observed_excerpt": ""}]},
         {"provider": "agy", "manifest": [{"request_id": "VR-1", "status": "UNVERIFIABLE_WITH_REASON", "observed_excerpt": "no log"}]},
         {"provider": "agy", "strategy": "local_readonly", "ran": True, "receipts": [{"status": "pass"}], "manifest": []},
     ):
         assert forensics.audit_verifier_manifest(bad_vr, repo_root=repo_eff)["ok"] is False
 
+    # Unrequested CONFIRMED_PASS cannot mask expected UNVERIFIABLE_WITH_REASON
+    assert forensics.audit_verifier_manifest(
+        {
+            "provider": "agy",
+            "log_path": str(valid_audit_log),
+            "manifest": [
+                {"request_id": "VR-EXTRA", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG"},
+                {"request_id": "VR-1", "status": "UNVERIFIABLE_WITH_REASON", "observed_excerpt": "blocked"},
+            ],
+        },
+        repo_root=repo_eff,
+        expected_request_ids=["VR-1"],
+    )["ok"] is False
+
     # External artifact_paths do not leak host path existence
     ext_real = forensics.audit_verifier_manifest(
-        {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT", "artifact_paths": ["/etc/passwd"]}]},
+        {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG", "artifact_paths": ["/etc/passwd"]}]},
         repo_root=repo_eff,
     )
     ext_fake = forensics.audit_verifier_manifest(
-        {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT", "artifact_paths": ["/nonexistent_probe_xyz"]}]},
+        {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG", "artifact_paths": ["/nonexistent_probe_xyz"]}]},
         repo_root=repo_eff,
     )
     assert ext_real["ok"] is False and ext_fake["ok"] is False
@@ -1796,7 +1836,7 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
 
     # Partial VR-1 only & bare local_readonly stub both fail when expected_request_ids=['VR-1', 'VR-2']
     assert forensics.audit_verifier_manifest(
-        {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT"}]},
+        {"provider": "agy", "log_path": str(valid_audit_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG"}]},
         repo_root=repo_eff,
         expected_request_ids=["VR-1", "VR-2"],
     )["ok"] is False
@@ -1806,12 +1846,13 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
         expected_request_ids=["VR-1", "VR-2"],
     )["ok"] is False
 
+    # Exit-0 empty-stdout local_readonly receipt passes when expected_request_ids is empty
     assert forensics.audit_verifier_manifest(
-        {"provider": "agy", "strategy": "local_readonly", "ran": True, "receipts": [{"criterion_id": "c1", "command": "git status --short", "status": "pass", "stdout_tail": "clean"}], "manifest": []},
+        {"provider": "agy", "strategy": "local_readonly", "ran": True, "receipts": [{"criterion_id": "local_git_status", "command": "git status --short", "status": "pass", "exit_code": 0, "stdout_tail": "", "stderr_tail": ""}], "manifest": []},
         repo_root=repo_eff,
     )["ok"] is True
 
-    # Symlinked COUNCIL_WORKSPACE ancestor is accepted, internal symlink inside audit/ is rejected
+    # Symlinked COUNCIL_WORKSPACE ancestor is accepted; self_sym, ext_sym, .. traversal, and eff_audit_root==repo_root are rejected
     real_ws = tmp_path / "real_ws"
     (real_ws / "audit").mkdir(parents=True, exist_ok=True)
     sym_ws = tmp_path / "sym_ws"
@@ -1820,19 +1861,41 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
     sym_ws_log.write_text(valid_audit_log.read_text(encoding="utf-8"), encoding="utf-8")
     monkeypatch.setenv("COUNCIL_WORKSPACE", str(sym_ws))
     assert forensics.audit_verifier_manifest(
-        {"provider": "agy", "log_path": str(sym_ws_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT"}]},
+        {"provider": "agy", "log_path": str(sym_ws_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG"}]},
         repo_root=repo_eff,
     )["ok"] is True
     (real_ws / "audit" / "sub_real").mkdir(exist_ok=True)
     (real_ws / "audit" / "sub_real" / "v.log").write_text(valid_audit_log.read_text(encoding="utf-8"), encoding="utf-8")
     (real_ws / "audit" / "sub_sym").symlink_to(real_ws / "audit" / "sub_real")
+    (real_ws / "audit" / "self_sym").symlink_to(real_ws / "audit")
+    ext_sym = tmp_path / "ext_sym"
+    ext_sym.symlink_to(real_ws / "audit")
+    for bad_sym_path in (
+        sym_ws / "audit" / "sub_sym" / "v.log",
+        sym_ws / "audit" / "self_sym" / "verifier-anc.log",
+        ext_sym / "verifier-anc.log",
+        sym_ws / "audit" / "sub_real" / ".." / "verifier-anc.log",
+    ):
+        assert forensics.audit_verifier_manifest(
+            {"provider": "agy", "log_path": str(bad_sym_path), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG"}]},
+            repo_root=repo_eff,
+        )["ok"] is False
+    # eff_audit_root == repo_root rejected via eff_reject_root
     assert forensics.audit_verifier_manifest(
-        {"provider": "agy", "log_path": str(sym_ws / "audit" / "sub_sym" / "v.log"), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT"}]},
-        repo_root=repo_eff,
+        {"provider": "agy", "log_path": str(sym_ws_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG"}]},
+        repo_root=sym_ws / "audit",
+        audit_root=sym_ws / "audit",
     )["ok"] is False
+    # Explicit verifier_log_path still read when raw_log_path is non-string (audit fails on invalid raw_log_path type, not missing log)
+    inv_raw_res = forensics.audit_verifier_manifest(
+        {"provider": "agy", "log_path": 123, "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG"}]},
+        verifier_log_path=sym_ws_log,
+        repo_root=repo_eff,
+    )
+    assert inv_raw_res["ok"] is False and inv_raw_res["verified_entries"] == 1
     monkeypatch.setenv("COUNCIL_WORKSPACE", str(tmp_path))
 
-    # _extract_expected_request_ids alignment (non-list guard, id-less/string synthesis, prefix non-shadowing, max_items=12 cap)
+    # Unified verification_requests canonicalization across parsing, verifier_agent, and forensics
     assert forensics._extract_expected_request_ids([{"verification_requests": 123}]) == []
     assert forensics._extract_expected_request_ids([
         {"verification_requests": ["Verify foo.py behavior"]},
@@ -1842,8 +1905,16 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
         {"verification_requests": [{"instruction": "Run pytest on bar.py"}]},
         {"verification_requests": [{"id": "VR-2", "instruction": "Run pytest on bar.py"}]},
     ]) == ["VR-2"]
+    mixed_delibs = json.loads(json.dumps([
+        {"verification_requests": [{"id": "VR-1", "instruction": ""}, {"id": "?", "instruction": "Check baz.py"}]},
+        {"verification_requests": [{"id": "VR-1", "instruction": "Different check"}, {"id": "REQ-1", "instruction": "Explicit REQ-1"}]},
+        {"verification_requests": ["short"]},
+        "not-a-dict",
+    ]))
+    assert forensics._extract_expected_request_ids(mixed_delibs) == ["VR-1", "REQ-2", "VR-1#2", "REQ-1", "REQ-3"]
     fifteen_reqs = [{"id": f"VR-{i}", "instruction": f"Check module_{i}.py carefully"} for i in range(1, 16)]
-    assert len(forensics._extract_expected_request_ids([{"verification_requests": fifteen_reqs}])) == 12
+    assert len(forensics._extract_expected_request_ids([{"verification_requests": fifteen_reqs}])) == 15
+    assert len(verifier_agent.build_brief_attributed("Check", [{"verification_requests": fifteen_reqs}], max_items=12)) == 15
 
     # _read_tail_complete_lines 513B + trailing 1024B line & 100B+413B + trailing 1024B line
     l1024 = b'{"z":"' + b"z" * (1024 - 9) + b'"}\n'
@@ -2023,7 +2094,30 @@ def test_watchdog_remain_on_exit_teardown_no_pid_kill_and_symlink_rejection(
     assert len(sub_kills) == 1
     monkeypatch.undo()
 
-    # 3. End-to-end _run_tmux_watchdog invalid rc_file immediate abort
+    # 3. _run_subprocess_watchdog _proc_start_time->None killpg fallback
+    killpg_calls: list[int] = []
+    monkeypatch.setattr(watchdog, "_proc_start_time", lambda _pid: None)
+
+    def _spy_killpg(pgid: int, sig: int) -> None:
+        killpg_calls.append(pgid)
+        with suppress(OSError):
+            os.kill(pgid, sig)
+
+    monkeypatch.setattr(watchdog.os, "killpg", _spy_killpg)
+    res_none_st = watchdog._run_subprocess_watchdog(
+        [sys.executable, "-c", "import time; time.sleep(10)"],
+        wd=str(tmp_path),
+        log_path=tmp_path / "none_st_sub.log",
+        heartbeat_s=0.05,
+        stall_s=0.15,
+        max_wall_s=5.0,
+        env={},
+    )
+    assert res_none_st.status == "VERIFIER_STALLED"
+    assert len(killpg_calls) == 1
+    monkeypatch.undo()
+
+    # 4. End-to-end _run_tmux_watchdog invalid rc_file immediate abort
     monkeypatch.setattr(
         watchdog,
         "_read_private_rc_checked",

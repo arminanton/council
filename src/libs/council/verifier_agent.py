@@ -59,7 +59,7 @@ logger = logging.getLogger(__name__)
 
 
 # Providers whose agent CLI can actually run tools for verification.
-_AGENT_PROVIDERS = {"codex", "codex-cli", "agy", "antigravity"}
+_AGENT_PROVIDERS = {"copilot", "copilot-cli", "codex", "codex-cli", "agy", "antigravity"}
 _STRUCTURED_DEEP_PROVIDERS = {"agy", "antigravity", "codex", "codex-cli"}
 _PLAIN_TEXT_DEEP_PROVIDERS = {"copilot", "copilot-cli"}
 
@@ -102,6 +102,8 @@ def choose_strategy(provider: str | None, *, workdir: str | None = None) -> str:
             if p in _AGENT_PROVIDERS:
                 if p in {"agy", "antigravity"}:
                     binary = os.environ.get("AGY_CLI", "agy")
+                elif p.startswith("copilot"):
+                    binary = os.environ.get("COPILOT_CLI", "copilot")
                 else:
                     binary = os.environ.get("CODEX_CLI", "codex")
                 if shutil.which(binary):
@@ -161,24 +163,20 @@ def build_brief(question: str, deliberations: list[dict[str, Any]], *, max_items
 def build_brief_attributed(
     question: str, deliberations: list[dict[str, Any]], *, max_items: int = 12
 ) -> list[dict[str, Any]]:
-    """Like :func:`build_brief` but keeps ATTRIBUTION: which persona asked for what.
+    """Like :func:`build_brief` but keeps ATTRIBUTION: which persona asked for what."""
+    from .parsing import canonicalize_verification_requests
 
-    William's refinement: the personas are drafted to seek DIFFERENT perspectives,
-    so the verifier must gather each persona's need as first-class evidence WITHOUT
-    letting one persona's framing contaminate another's lens. We therefore dedupe
-    the *checks* (the verifier runs each unique item once) but remember every
-    persona that asked for it, so the second pass can hand each persona back the
-    findings for ITS OWN concerns.
-
-    Returns a list of ``{"item": str, "personas": [persona_id, ...],
-    "kinds": [falsifier|assumption|counter, ...]}`` in first-seen order.
-    """
     order: list[str] = []
     by_item: dict[str, dict[str, Any]] = {}
 
-    def _add(text: Any, persona: str, kind: str, *, req_id: str = "", target: str = "", check_type: str = "", falsifies: str = "") -> None:
+    for rec in canonicalize_verification_requests(deliberations):
+        key = rec["item"].lower()[:120]
+        by_item[key] = rec
+        order.append(key)
+
+    def _add(text: Any, persona: str, kind: str) -> None:
         s = str(text or "").strip()
-        if not s or (len(s) < 8 and not req_id):
+        if not s or len(s) < 8:
             return
         key = s.lower()[:120]
         if key not in by_item:
@@ -187,9 +185,9 @@ def build_brief_attributed(
                 "personas": [],
                 "kinds": [],
                 "request_ids": [],
-                "target": target,
-                "check_type": check_type,
-                "falsifies": falsifies,
+                "target": "",
+                "check_type": "",
+                "falsifies": "",
             }
             order.append(key)
         rec = by_item[key]
@@ -197,45 +195,27 @@ def build_brief_attributed(
             rec["personas"].append(persona)
         if kind not in rec["kinds"]:
             rec["kinds"].append(kind)
-        if req_id and req_id not in rec["request_ids"]:
-            rec["request_ids"].append(req_id)
 
-    # 1. Stage 1 explicit verification_requests[] take highest priority
+    explicit_count = len(order)
     for d in deliberations or []:
         if not isinstance(d, dict):
             continue
         pid = str(d.get("persona") or d.get("role") or "critic")
-        raw_vrs = d.get("verification_requests")
-        if not isinstance(raw_vrs, (list, tuple)):
-            continue
-        for vr in raw_vrs:
-            if isinstance(vr, dict):
-                instr = str(vr.get("instruction") or vr.get("check") or "").strip()
-                if instr:
-                    _add(
-                        instr,
-                        pid,
-                        "verification_request",
-                        req_id=str(vr.get("id") or vr.get("request_id") or "").strip(),
-                        target=str(vr.get("target") or "").strip(),
-                        check_type=str(vr.get("check_type") or "").strip(),
-                        falsifies=str(vr.get("falsifies") or "").strip(),
-                    )
-            elif isinstance(vr, str) and vr.strip():
-                _add(vr.strip(), pid, "verification_request")
-
-    for d in deliberations or []:
-        pid = str(d.get("persona") or d.get("role") or "critic")
         _add(d.get("falsifier"), pid, "falsifier")
-        for a in (d.get("assumptions") or []):
-            _add(a, pid, "assumption")
+        raw_assump = d.get("assumptions")
+        if isinstance(raw_assump, (list, tuple)):
+            for a in raw_assump:
+                _add(a, pid, "assumption")
     # Counterarguments are secondary — include only if we have room.
-    if len(order) < max_items:
+    limit = max(max_items, explicit_count)
+    if len(order) < limit:
         for d in deliberations or []:
+            if not isinstance(d, dict):
+                continue
             pid = str(d.get("persona") or d.get("role") or "critic")
             _add(d.get("best_counterargument"), pid, "counter")
 
-    return [by_item[k] for k in order[:max_items]]
+    return [by_item[k] for k in order[:limit]]
 
 
 def _verifier_prompt(question: str, brief: list[str], context: str = "") -> str:
@@ -967,6 +947,8 @@ def run_verification(
     if audit_dir is None:
         base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.council/workspace")
         audit_dir = Path(base).expanduser().resolve() / "audit"
+    else:
+        audit_dir = Path(audit_dir).expanduser().resolve()
     from .watchdog import _ensure_private_dir
 
     try:
@@ -1255,7 +1237,7 @@ def run_deep_verifier_tmux(
     expected_ids: list[str] = []
     for idx, entry in enumerate(attributed, 1):
         rids = entry.get("request_ids") or [f"REQ-{idx}"]
-        rid = str(rids[0])
+        rid = str(entry.get("request_id") or rids[0])
         expected_ids.append(rid)
         req_lines.append(
             f"- [{rid}] (personas={entry.get('personas', [])}, target={entry.get('target') or '-'}): {entry.get('item')}"
@@ -1277,9 +1259,22 @@ def run_deep_verifier_tmux(
     if not norm_provider:
         eff_provider = "agy"
     elif norm_provider not in _STRUCTURED_DEEP_PROVIDERS:
+        err_msg = (
+            f"Provider {norm_provider!r} does not support structured Stage 2 manifest verification; "
+            "use one of: agy, antigravity, codex, codex-cli"
+        )
         out["provider"] = norm_provider
-        out["strategy"] = "local_readonly"
-        return _run_local_readonly_verification(question, [a["item"] for a in attributed], context, wd, out)
+        out["strategy"] = "unsupported_provider"
+        out["verification_incomplete"] = True
+        out["error"] = err_msg
+        out["receipts"] = [{
+            "criterion_id": "verifier_provider",
+            "command": f"provider={norm_provider}",
+            "status": "error",
+            "exit_code": 1,
+            "stderr_tail": err_msg,
+        }]
+        return out
     else:
         eff_provider = norm_provider
     out["provider"] = eff_provider
@@ -1291,6 +1286,8 @@ def run_deep_verifier_tmux(
     if audit_dir is None:
         base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.council/workspace")
         audit_dir = Path(base).expanduser().resolve() / "audit"
+    else:
+        audit_dir = Path(audit_dir).expanduser().resolve()
     _ensure_private_dir(audit_dir)
     log_path = audit_dir / f"verifier-{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}.log"
 

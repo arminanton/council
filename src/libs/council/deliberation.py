@@ -3258,7 +3258,9 @@ def adjudicate_verdicts(
                 forensic_error = f"Critic session forensic audit flagged unreliable/failed session(s): {', '.join(flagged_audits)}"
         if not forensic_error:
             has_ver_reqs = any(
-                isinstance(d, dict) and bool(d.get("verification_requests"))
+                isinstance(d, dict)
+                and isinstance(d.get("verification_requests"), (list, tuple))
+                and bool(d.get("verification_requests"))
                 for d in deliberations
             )
             expected_req_ids = forensics._extract_expected_request_ids(deliberations)
