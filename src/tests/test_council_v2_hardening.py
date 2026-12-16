@@ -700,7 +700,7 @@ def test_workstream_d_round_state_escalation_churn_stop_hook_and_runstore(
         session_id="s-loop",
         record_ledger=True,
     )
-    assert res_esc["verdict"] == "conditional"
+    assert res_esc["verdict"] == "deny"
     assert res_esc["escalation"] == "ESCALATED_TO_HUMAN"
     assert res_esc["round_phase"] == "ESCALATED_TO_HUMAN"
     assert ledger.is_session_escalated(str(repo), session_id="s-loop") is True
@@ -712,10 +712,12 @@ def test_workstream_d_round_state_escalation_churn_stop_hook_and_runstore(
     churn_out = contract.refinement_churn_conclude(tracker, k=4, max_rounds=3)
     assert churn_out.conclude is True and churn_out.reason == "max-non-converging-rounds"
 
-    # stop_stage0: respects ESCALATED_TO_HUMAN, expires stale subagent wait TTL, and caps attempts
+    # stop_stage0: respects ESCALATED_TO_HUMAN for the escalated git_state_hash, blocks on new edits,
+    # expires stale subagent wait TTL, and caps attempts
     stop_mod = _load_stop_hook()
-    (repo / "app.py").write_text("def ok():\n    return 2\n", encoding="utf-8")
     assert stop_mod.evaluate_stop({"conversationId": "s-loop", "workspacePaths": [str(repo)]}) == {"decision": "allow"}
+    (repo / "app.py").write_text("def ok():\n    return 2\n", encoding="utf-8")
+    assert stop_mod.evaluate_stop({"conversationId": "s-loop", "workspacePaths": [str(repo)]})["decision"] == "continue"
 
     tx = tmp_path / "stale_wait.jsonl"
     old_ts = time.time() - 1200.0
@@ -1077,5 +1079,102 @@ def test_track1c_validator_receipts_and_autocheck_hardening(
     (proj35 / "pyrightconfig.json").unlink()
     st_skip = autocheck.run_diff_scoped_static_checks(str(proj35), diff35[:200], py_names[:1])
     assert any(s.get("tool") == "pyright" and s.get("status") == "skipped" for s in st_skip["skipped_checks"])
+
+
+def test_track2_stop_hook_fail_closed_token_and_round_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    from council import client, deliberation, git_state, ledger
+
+    stop_mod = _load_stop_hook()
+    monkeypatch.setenv("COUNCIL_LEDGER_DIR", str(tmp_path / "ledger_t2"))
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(tmp_path / "ws_t2"))
+
+    # 1. Corrupt stdin / internal exception in main() fails closed (decision="continue")
+    monkeypatch.setattr(sys, "stdin", io.StringIO("{not-valid-json"))
+    out_buf = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out_buf)
+    assert stop_mod.main() == 0
+    assert json.loads(out_buf.getvalue())["decision"] == "continue"
+
+    # 2. Forged COUNCIL_SUBPROCESS=1 without valid token is rejected on dirty repo;
+    #    valid token matching live PID marker is allowed.
+    repo = tmp_path / "repo_t2"
+    repo.mkdir()
+    _init_git(repo)
+    (repo / "app.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    (repo / "app.py").write_text("def ok():\n    return 2\n", encoding="utf-8")
+
+    monkeypatch.setenv("COUNCIL_SUBPROCESS", "1")
+    monkeypatch.delenv("COUNCIL_SUBPROCESS_TOKEN", raising=False)
+    assert stop_mod.evaluate_stop({"conversationId": "s-forged", "workspacePaths": [str(repo)]})["decision"] == "continue"
+
+    audit_dir = client._audit_root()
+    marker = client._write_running_marker(
+        audit_dir, "run-t2", "agy", "m", audit_dir / "run-t2.log", ["agy"], os.getpid(), subprocess_token="tok-live-123"
+    )
+    try:
+        monkeypatch.setenv("COUNCIL_SUBPROCESS_TOKEN", "tok-live-123")
+        assert stop_mod.evaluate_stop({"conversationId": "s-forged", "workspacePaths": [str(repo)]}) == {"decision": "allow"}
+    finally:
+        marker.unlink(missing_ok=True)
+        monkeypatch.delenv("COUNCIL_SUBPROCESS", raising=False)
+        monkeypatch.delenv("COUNCIL_SUBPROCESS_TOKEN", raising=False)
+
+    # 3. Backdated 20-minute-old commit made during session (in transcript) is NOT bypassed
+    repo_old = tmp_path / "repo_old_t2"
+    repo_old.mkdir()
+    _init_git(repo_old)
+    old_date = "2020-01-01T00:00:00Z"
+    env_old = {**os.environ, "GIT_AUTHOR_DATE": old_date, "GIT_COMMITTER_DATE": old_date}
+    (repo_old / "lib.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_old, check=True, env=env_old)
+    subprocess.run(["git", "commit", "-q", "-m", "backdated"], cwd=repo_old, check=True, env=env_old)
+    tx_mut = tmp_path / "tx_mut.jsonl"
+    tx_mut.write_text(
+        json.dumps({"type": "USER_INPUT", "content": "edit"}) + "\n"
+        + json.dumps({"toolName": "run_command", "arguments": {"CommandLine": f"cd {repo_old} && git commit -m backdated"}}) + "\n",
+        encoding="utf-8",
+    )
+    assert stop_mod.evaluate_stop({
+        "conversationId": "s-old",
+        "workspacePaths": [str(repo_old)],
+        "transcriptPath": str(tx_mut),
+    })["decision"] == "continue"
+
+    # 4. Empty git_state_hash fails closed
+    with monkeypatch.context() as mp:
+        mp.setattr(git_state, "inspect_repo_changes", lambda *_a, **_kw: {"has_substantive_edits": True, "diff_text": "", "untracked_files": [], "git_state_hash": ""})
+        assert stop_mod.evaluate_stop({"conversationId": "s-emptyh", "workspacePaths": [str(repo)]})["decision"] == "continue"
+
+    # 5. Round state: rewording spec cannot reset round cap; conditional counts toward cap;
+    #    distinct blocker on round 3 does NOT false-escalate; DONE resets counter; deny stays deny.
+    monkeypatch.setenv("COUNCIL_MAX_ROUNDS", "5")
+    r1 = ledger.advance_round_state(str(repo), session_id="s-rw", goal="Fix bug A", blocker_fingerprints=["b1"], verdict="conditional", max_rounds=5)
+    r2 = ledger.advance_round_state(str(repo), session_id="s-rw", goal="Completely reworded spec B", blocker_fingerprints=["b2"], verdict="conditional", max_rounds=5)
+    r3 = ledger.advance_round_state(str(repo), session_id="s-rw", goal="Another reword C", blocker_fingerprints=["b3"], verdict="deny", max_rounds=5)
+    assert (r1["round_num"], r2["round_num"], r3["round_num"]) == (1, 2, 3)
+    assert r3["non_converging"] is False and r3["escalated"] is False
+    # Repeating b3 on round 4 triggers non_converging -> ESCALATED_TO_HUMAN
+    r4 = ledger.advance_round_state(str(repo), session_id="s-rw", goal="Reword D", blocker_fingerprints=["b3"], verdict="deny", max_rounds=5)
+    assert r4["non_converging"] is True and r4["escalated"] is True and r4["phase"] == "ESCALATED_TO_HUMAN"
+    # Clean allow resets counter
+    r_done = ledger.advance_round_state(str(repo), session_id="s-rw", goal="Clean", blocker_fingerprints=[], verdict="allow", max_rounds=5)
+    assert r_done["round_num"] == 0 and r_done["phase"] == "DONE" and r_done["escalated"] is False
+
+    # 6. Escalation still runs slop_scan BEFORE escalation allow, and cap release writes UNVERIFIED_STOP
+    h_repo = git_state.compute_git_state_hash(repo)
+    ledger.advance_round_state(str(repo), session_id="s-slop-esc", git_state_hash=h_repo, blocker_fingerprints=["x"], verdict="deny", max_rounds=1)
+    assert ledger.is_session_escalated(str(repo), session_id="s-slop-esc", git_state_hash=h_repo) is True
+    (repo / "app.py").write_text("def ok():\n    " + "raise " + "NotImplementedError('stub')\n", encoding="utf-8")
+    assert stop_mod.evaluate_stop({"conversationId": "s-slop-esc", "workspacePaths": [str(repo)]})["decision"] == "continue"
+
+    for _ in range(4):
+        stop_mod.evaluate_stop({"conversationId": "s-unv-stop", "workspacePaths": [str(repo)]})
+    rows = ledger.query_ledger(project_root=str(repo), session_id="s-unv-stop", limit=20)
+    assert any(row.get("tool") == "stop_hook" and row.get("verdict") == "unverified_stop" for row in rows)
 
 

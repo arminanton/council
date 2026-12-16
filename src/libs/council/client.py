@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -615,21 +616,31 @@ def _write_private_text(path: Path, text: str) -> None:
         fh.write(text)
 
 
-def _write_running_marker(audit_dir: Path, run_id: str, provider: str, model: str, log_path: Path, cmd: list[str], pid: int) -> Path:
+def _write_running_marker(
+    audit_dir: Path,
+    run_id: str,
+    provider: str,
+    model: str,
+    log_path: Path,
+    cmd: list[str],
+    pid: int,
+    *,
+    subprocess_token: str = "",
+) -> Path:
     marker = audit_dir / "_running" / f"{run_id}.run"
-    _write_private_text(
-        marker,
-        "\n".join([
-            f"run_id: {run_id}",
-            f"provider: {provider}",
-            f"model: {model}",
-            f"pid: {pid}",
-            f"started_at: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
-            f"log: {log_path}",
-            f"command: {f'{chr(32).join(cmd[:-1])} <PROMPT len={len(cmd[-1])} chars>' if cmd else ''}",
-            "",
-        ]),
-    )
+    lines = [
+        f"run_id: {run_id}",
+        f"provider: {provider}",
+        f"model: {model}",
+        f"pid: {pid}",
+        f"started_at: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
+        f"log: {log_path}",
+        f"command: {f'{chr(32).join(cmd[:-1])} <PROMPT len={len(cmd[-1])} chars>' if cmd else ''}",
+    ]
+    if subprocess_token:
+        lines.append(f"token: {subprocess_token}")
+    lines.append("")
+    _write_private_text(marker, "\n".join(lines))
     return marker
 
 
@@ -700,6 +711,7 @@ def _scrubbed_cli_env(provider: str | None = None) -> dict[str, str]:
         if val is not None:
             sub_env[k] = val
     sub_env["COUNCIL_SUBPROCESS"] = "1"
+    sub_env["COUNCIL_SUBPROCESS_TOKEN"] = secrets.token_hex(16)
     return sub_env
 
 
@@ -1165,7 +1177,16 @@ async def cli_call(
         if run_state is not None:
             run_state.add_child_pid(proc.pid)
         marker_cmd = [*command, "<stdin:stream-json>"] if used_stream_json else command
-        marker = _write_running_marker(audit_dir, run_id, provider, model, log_path, marker_cmd, proc.pid)
+        marker = _write_running_marker(
+            audit_dir,
+            run_id,
+            provider,
+            model,
+            log_path,
+            marker_cmd,
+            proc.pid,
+            subprocess_token=sub_env.get("COUNCIL_SUBPROCESS_TOKEN", ""),
+        )
         # Print live-attach hint to MCP stderr (visible in gateway logs) — exactly once per run.
         try:
             sys.stderr.write(

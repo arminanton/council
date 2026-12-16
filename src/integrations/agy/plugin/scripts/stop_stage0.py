@@ -118,7 +118,7 @@ def _extract_from_tool_call(name: str, args: dict[str, Any]) -> list[str]:
     return paths
 
 
-def _load_transcript_entries(transcript_path: str, *, full: bool = False) -> list[dict[str, Any]]:
+def _load_transcript_entries(transcript_path: str, *, full: bool = False, strict: bool = False) -> list[dict[str, Any]] | None:
     if not transcript_path:
         return []
     p = Path(transcript_path).expanduser()
@@ -133,12 +133,12 @@ def _load_transcript_entries(transcript_path: str, *, full: bool = False) -> lis
                 head = fh.read(4096).lstrip()
                 if head.startswith(b"["):
                     if size > 512 * 1024:
-                        return []
+                        return None if strict else []
                     text = (head + fh.read()).decode("utf-8", errors="replace")
                     arr = json.loads(text)
                     if isinstance(arr, list):
                         return [item for item in arr if isinstance(item, dict)]
-                    return []
+                    return None if strict else []
             entries: list[dict[str, Any]] = []
             with p.open("r", encoding="utf-8", errors="replace") as fh:
                 for line in fh:
@@ -148,6 +148,8 @@ def _load_transcript_entries(transcript_path: str, *, full: bool = False) -> lis
                     try:
                         obj = json.loads(line)
                     except Exception:
+                        if strict:
+                            return None
                         continue
                     if isinstance(obj, dict):
                         entries.append(obj)
@@ -161,7 +163,7 @@ def _load_transcript_entries(transcript_path: str, *, full: bool = False) -> lis
                 fh.readline()
             text = fh.read().decode("utf-8", errors="replace")
     except Exception:
-        return []
+        return None if strict else []
 
     stripped = text.lstrip()
     if stripped.startswith("["):
@@ -170,6 +172,8 @@ def _load_transcript_entries(transcript_path: str, *, full: bool = False) -> lis
             if isinstance(arr, list):
                 return [item for item in arr if isinstance(item, dict)]
         except (json.JSONDecodeError, ValueError, TypeError):
+            if strict:
+                return None
             arr = None
 
     entries = []
@@ -180,6 +184,8 @@ def _load_transcript_entries(transcript_path: str, *, full: bool = False) -> lis
         try:
             obj = json.loads(line)
         except Exception:
+            if strict:
+                return None
             continue
         if isinstance(obj, dict):
             entries.append(obj)
@@ -316,11 +322,11 @@ def _extract_tool_names_from_entry(entry: dict[str, Any]) -> list[str]:
 
 
 def _subagent_wait_ttl_s() -> float:
-    raw = os.environ.get("COUNCIL_SUBAGENT_WAIT_TTL_S", "900").strip()
+    raw = os.environ.get("COUNCIL_SUBAGENT_WAIT_TTL_S", "60").strip()
     try:
         return max(1.0, float(raw))
     except (TypeError, ValueError):
-        return 900.0
+        return 60.0
 
 
 def _parse_entry_ts(entry: dict[str, Any]) -> float | None:
@@ -439,17 +445,87 @@ _SAFE_LEADING_CD_RE = re.compile(
 )
 
 
-def _is_readonly_subagent_session(transcript_path: str) -> bool:
-    """Return True when the full transcript belongs to a read-only subagent session
-    (zero user-turn boundaries, non-empty, zero file-mutating/subagent-spawning tools,
-    and zero mutating or empty shell commands)."""
-    entries = _load_transcript_entries(transcript_path, full=True)
+def _is_verified_council_subprocess() -> bool:
+    """Verify COUNCIL_SUBPROCESS=1 against an active run marker token in audit/_running."""
+    if os.environ.get("COUNCIL_SUBPROCESS") != "1":
+        return False
+    tok = os.environ.get("COUNCIL_SUBPROCESS_TOKEN", "").strip()
+    if not tok:
+        return False
+    ws_base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.council/workspace")
+    run_dir = Path(ws_base) / "audit" / "_running"
+    if not run_dir.is_dir():
+        return False
+    try:
+        for mf in run_dir.glob("*.run"):
+            try:
+                txt = mf.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            m_tok = ""
+            m_pid = 0
+            for line in txt.splitlines():
+                if line.startswith("token:"):
+                    m_tok = line.split(":", 1)[1].strip()
+                elif line.startswith("pid:"):
+                    try:
+                        m_pid = int(line.split(":", 1)[1].strip())
+                    except ValueError:
+                        m_pid = 0
+            if m_tok and m_tok == tok and m_pid > 0:
+                try:
+                    os.kill(m_pid, 0)
+                    return True
+                except OSError:
+                    continue
+    except OSError:
+        return False
+    return False
+
+
+def _transcript_has_repo_mutation(transcript_path: str, repo_root: str) -> bool:
+    entries = _load_transcript_entries(transcript_path)
     if not entries:
         return False
+    last_user_idx = -1
+    for idx, entry in enumerate(entries):
+        if _is_user_turn_boundary(entry):
+            last_user_idx = idx
+    recent = entries[last_user_idx + 1 :] if last_user_idx >= 0 else entries[-200:]
+    repo_res = str(Path(repo_root).expanduser().resolve())
+    for entry in recent:
+        for raw_name, args in _extract_tool_calls_from_entry(entry):
+            base = _normalize_tool_name(raw_name)
+            if base in _FILE_TOOL_NAMES:
+                for p in _extract_from_tool_call(raw_name, args):
+                    try:
+                        if str(Path(p).expanduser().resolve()).startswith(repo_res):
+                            return True
+                    except OSError:
+                        continue
+            elif base in _CMD_TOOL_NAMES:
+                cmd = str(args.get("CommandLine") or args.get("command") or "")
+                if _MUTATING_CMD_RE.search(cmd):
+                    if repo_res in cmd or Path(repo_res).name in cmd or not _extract_cmd_paths(cmd):
+                        return True
+    return False
+
+
+def _is_readonly_subagent_session(transcript_path: str, payload: dict[str, Any] | None = None) -> bool:
+    """Return True when the full transcript belongs to a read-only subagent session
+    (no workspacePaths/cwd on payload, zero user-turn boundaries, non-empty, >=1 parsed tool call,
+    strictly valid JSON, zero file-mutating/subagent-spawning tools, and zero mutating or empty shell commands)."""
+    if isinstance(payload, dict) and (payload.get("workspacePaths") or payload.get("cwd")):
+        return False
+    entries = _load_transcript_entries(transcript_path, full=True, strict=True)
+    if not entries:
+        return False
+    tool_calls_seen = 0
     for entry in entries:
         if _is_user_turn_boundary(entry):
             return False
         for raw_name, args in _extract_tool_calls_from_entry(entry):
+            tool_calls_seen += 1
             base = _normalize_tool_name(raw_name)
             if base in _FILE_TOOL_NAMES or base in _SPAWN_TOOL_NAMES:
                 return False
@@ -460,14 +536,43 @@ def _is_readonly_subagent_session(transcript_path: str) -> bool:
                     cmd = m_cd.group(4)
                 if _is_mutating_shell_command(cmd):
                     return False
-    return True
+    return tool_calls_seen >= 1
+
+
+def _record_unverified_stop(
+    ledger_mod: Any,
+    *,
+    repo_root: str,
+    git_state_hash: str,
+    session_id: str,
+    reason: str,
+    blockers: list[str] | None = None,
+) -> None:
+    try:
+        ledger_mod.record_decision(
+            tool="stop_hook",
+            objective=f"UNVERIFIED_STOP in {repo_root}",
+            result={
+                "verdict": "unverified_stop",
+                "confidence": 0.0,
+                "reason": reason,
+                "meta": {"panel": "stop_hook", "unverified_stop": True},
+            },
+            project_root=repo_root,
+            risk_level="high",
+            stage0_payload={"stage0_all_passed": False, "stage0_blockers": blockers or ["unverified_stop"]},
+            git_state_hash=git_state_hash,
+            session_id=session_id,
+        )
+    except Exception as exc:
+        print(f"the-council stop_stage0 UNVERIFIED_STOP ledger warning: {exc}", file=sys.stderr)
 
 
 def evaluate_stop(payload: dict[str, Any]) -> dict[str, str]:
-    if os.environ.get("COUNCIL_SUBPROCESS") == "1":
+    if _is_verified_council_subprocess():
         return {"decision": "allow"}
     if not isinstance(payload, dict):
-        return {"decision": "allow"}
+        return {"decision": "continue", "reason": "Invalid Stop hook payload (fail-closed)."}
     if payload.get("continuationActive"):
         return {"decision": "allow"}
     if payload.get("fullyIdle") is False:
@@ -478,7 +583,7 @@ def evaluate_stop(payload: dict[str, Any]) -> dict[str, str]:
         return {"decision": "allow"}
 
     transcript_path = str(payload.get("transcriptPath") or "")
-    if _is_readonly_subagent_session(transcript_path):
+    if _is_readonly_subagent_session(transcript_path, payload=payload):
         return {"decision": "allow"}
     pending_wait = _has_pending_subagent_wait(transcript_path)
 
@@ -492,19 +597,20 @@ def evaluate_stop(payload: dict[str, Any]) -> dict[str, str]:
         return {"decision": "allow"}
 
     for repo_root in repos:
+        rstate_existing = None
+        try:
+            rstate_existing = ledger.get_round_state(repo_root, session_id=eff_sid)
+        except Exception:
+            rstate_existing = None
+        sess_base_sha = str((rstate_existing or {}).get("base_sha") or "").strip()
         info = inspect_repo_changes(repo_root, max_commit_age_seconds=600)
         if not info.get("has_substantive_edits"):
+            if _transcript_has_repo_mutation(transcript_path, repo_root) or (
+                sess_base_sha and sess_base_sha != str(info.get("git_state_hash") or "")
+            ):
+                info = inspect_repo_changes(repo_root, max_commit_age_seconds=None, base_ref=sess_base_sha)
+        if not info.get("has_substantive_edits"):
             continue
-
-        try:
-            if ledger.is_session_escalated(repo_root, session_id=eff_sid):
-                print(
-                    f"the-council stop_stage0: session {eff_sid or 'global'} is ESCALATED_TO_HUMAN in {repo_root}; allowing stop for human review.",
-                    file=sys.stderr,
-                )
-                continue
-        except Exception as esc_exc:
-            print(f"the-council stop_stage0 escalation check warning: {esc_exc}", file=sys.stderr)
 
         diff_text = str(info.get("diff_text") or "")
         raw_uf = info.get("untracked_files")
@@ -523,11 +629,18 @@ def evaluate_stop(payload: dict[str, Any]) -> dict[str, str]:
                     repo_root,
                     session_id=eff_sid,
                     git_state_hash=git_state_hash or "slop",
+                    bucket="slop",
                 )
                 if h_att > 3 or s_att > 8:
-                    print(
-                        f"the-council stop_stage0: stop-hook continuation limit reached (hash_attempts={h_att}, session_attempts={s_att}) on slop hits in {repo_root}; allowing stop for human review.",
-                        file=sys.stderr,
+                    msg = f"stop-hook continuation limit reached (hash_attempts={h_att}, session_attempts={s_att}) on slop hits in {repo_root}"
+                    print(f"the-council stop_stage0: {msg}; allowing stop for human review.", file=sys.stderr)
+                    _record_unverified_stop(
+                        ledger,
+                        repo_root=repo_root,
+                        git_state_hash=git_state_hash,
+                        session_id=eff_sid,
+                        reason=msg,
+                        blockers=[f"slop:{h.rh_id or h.rule}" for h in blocking[:4]],
                     )
                     continue
             except Exception as att_exc:
@@ -542,11 +655,21 @@ def evaluate_stop(payload: dict[str, Any]) -> dict[str, str]:
             }
 
         if not git_state_hash:
-            print(
-                f"the-council stop_stage0: empty git_state_hash for {repo_root}; failing open to prevent an unsatisfiable loop.",
-                file=sys.stderr,
-            )
-            continue
+            return {
+                "decision": "continue",
+                "reason": f"Empty git_state_hash for {repo_root}; cannot verify Council freshness (fail-closed).",
+            }
+
+        try:
+            if ledger.is_session_escalated(repo_root, session_id=eff_sid, git_state_hash=git_state_hash):
+                print(
+                    f"the-council stop_stage0: session {eff_sid or 'scoped'} is ESCALATED_TO_HUMAN in {repo_root} ({git_state_hash[:12]}); allowing stop for human review.",
+                    file=sys.stderr,
+                )
+                continue
+        except Exception as esc_exc:
+            print(f"the-council stop_stage0 escalation check warning: {esc_exc}", file=sys.stderr)
+
         if pending_wait:
             continue
         allowed_panels = (
@@ -563,39 +686,52 @@ def evaluate_stop(payload: dict[str, Any]) -> dict[str, str]:
                 allowed_panels=allowed_panels,
                 require_stage0_pass=True,
             )
-            is None
+            is not None
         ):
             try:
-                h_att, s_att = ledger.increment_stop_hook_attempts(
-                    repo_root,
-                    session_id=eff_sid,
+                ledger.reset_stop_hook_attempts(repo_root, session_id=eff_sid)
+            except Exception:
+                pass
+            continue
+
+        try:
+            h_att, s_att = ledger.increment_stop_hook_attempts(
+                repo_root,
+                session_id=eff_sid,
+                git_state_hash=git_state_hash,
+                bucket="verdict",
+            )
+            if h_att > 3 or s_att > 8:
+                msg = f"stop-hook continuation limit reached (hash_attempts={h_att}, session_attempts={s_att}) for {repo_root}"
+                print(f"the-council stop_stage0: {msg}; allowing stop for human review.", file=sys.stderr)
+                _record_unverified_stop(
+                    ledger,
+                    repo_root=repo_root,
                     git_state_hash=git_state_hash,
+                    session_id=eff_sid,
+                    reason=msg,
+                    blockers=["missing_fresh_verdict"],
                 )
-                if h_att > 3 or s_att > 8:
-                    print(
-                        f"the-council stop_stage0: stop-hook continuation limit reached (hash_attempts={h_att}, session_attempts={s_att}) for {repo_root}; allowing stop for human review.",
-                        file=sys.stderr,
-                    )
-                    continue
-            except Exception as att_exc:
-                print(f"the-council stop_stage0 attempt counter warning: {att_exc}", file=sys.stderr)
-            short_hash = git_state_hash[:12]
-            sid_hint = f', "session_id": {eff_sid!r}' if eff_sid else ""
-            return {
-                "decision": "continue",
-                "reason": (
-                    f"Code edits in {repo_root} ({short_hash}) have no fresh The Council True-CEO verdict yet. "
-                    f"Use MCP ServerName=\"council\" (NOT \"the-council\"): call prepare_blind_envelope(repo_path=..., spec=..., panel=\"auto\"{sid_hint}) -> "
-                    "parallel invoke_subagent reviewers -> arbiter invoke_subagent -> adjudicate_verdicts(...) "
-                    "(or ServerName=\"council\" ToolName=\"gate\") before concluding."
-                ),
-            }
+                continue
+        except Exception as att_exc:
+            print(f"the-council stop_stage0 attempt counter warning: {att_exc}", file=sys.stderr)
+        short_hash = git_state_hash[:12]
+        sid_hint = f', "session_id": {eff_sid!r}' if eff_sid else ""
+        return {
+            "decision": "continue",
+            "reason": (
+                f"Code edits in {repo_root} ({short_hash}) have no fresh The Council True-CEO verdict yet. "
+                f"Use MCP ServerName=\"council\" (NOT \"the-council\"): call prepare_blind_envelope(repo_path=..., spec=..., panel=\"auto\"{sid_hint}) -> "
+                "parallel invoke_subagent reviewers -> arbiter invoke_subagent -> adjudicate_verdicts(...) "
+                "(or ServerName=\"council\" ToolName=\"gate\") before concluding."
+            ),
+        }
 
     return {"decision": "allow"}
 
 
 def main() -> int:
-    if os.environ.get("COUNCIL_SUBPROCESS") == "1":
+    if _is_verified_council_subprocess():
         return _allow()
 
     try:
@@ -603,13 +739,13 @@ def main() -> int:
         payload = json.loads(raw) if raw.strip() else {}
     except Exception as exc:
         print(f"the-council stop_stage0 stdin parse error: {exc}", file=sys.stderr)
-        return _allow()
+        return _continue(f"The Council stop_stage0 stdin parse error (fail-closed): {exc}")
 
     try:
         result = evaluate_stop(payload)
     except Exception as exc:
         print(f"the-council stop_stage0 error: {exc}", file=sys.stderr)
-        return _allow()
+        return _continue(f"The Council stop_stage0 internal error (fail-closed): {exc}")
 
     if result.get("decision") == "continue":
         return _continue(result.get("reason", "Council verification required before finishing."))

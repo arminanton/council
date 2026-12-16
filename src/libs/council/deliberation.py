@@ -4107,51 +4107,31 @@ def adjudicate_verdicts(
         if resolved_root is not None:
             try:
                 curr_fps = _confirm_blocker_fingerprints(arbiter, stage0_data, forensic_error)
+                max_r = _max_rounds()
                 rstate = ledger.advance_round_state(
                     eff_repo,
                     session_id=eff_sid,
                     goal=eff_spec or f"Adjudicate {Path(eff_repo).name}",
                     phase="FULL" if str(result["verdict"]).lower() != "allow" else "DONE",
                     base_sha=resolved_hash,
+                    git_state_hash=resolved_hash,
                     blocker_fingerprints=curr_fps,
                     verdict=str(result["verdict"]),
+                    max_rounds=max_r,
                 )
-                round_num = int(rstate.get("round_num") or 1)
-                prev_fps = list(rstate.get("prev_blocker_fingerprints") or [])
-                round_phase = "FULL" if round_num == 1 else "DELTA_VERIFY"
-                max_r = _max_rounds()
-                non_converging = bool(
-                    round_num >= 3
-                    and curr_fps
-                    and (len(curr_fps) >= len(prev_fps) or curr_fps == prev_fps)
-                )
-                if str(result["verdict"]).lower() == "deny" and (round_num >= max_r or non_converging):
-                    round_phase = "ESCALATED_TO_HUMAN"
-                    ledger.set_round_phase(
-                        eff_repo,
-                        session_id=eff_sid,
-                        goal=eff_spec or f"Adjudicate {Path(eff_repo).name}",
-                        phase="ESCALATED_TO_HUMAN",
-                    )
+                round_num = int(rstate.get("round_num") or 0)
+                round_phase = str(rstate.get("phase") or "FULL")
+                if rstate.get("escalated"):
                     esc_reason = (
                         f"ESCALATED_TO_HUMAN after {round_num} round(s) (cap={max_r}); "
-                        f"unclosed blockers: {', '.join(curr_fps[:4]) or 'unresolved deny'}"
+                        f"unclosed blockers: {', '.join(curr_fps[:4]) or 'unresolved non-allow'}"
                     )
-                    result["verdict"] = "conditional"
-                    result["arbiter"]["verdict"] = "conditional"
                     result["escalation"] = "ESCALATED_TO_HUMAN"
                     result["round_phase"] = "ESCALATED_TO_HUMAN"
                     result["meta"]["escalation"] = "ESCALATED_TO_HUMAN"
                     result["meta"]["unclosed_blockers"] = curr_fps
                     result["meta"]["ceo_override_reason"] = esc_reason
                 else:
-                    if round_num > 1 and str(result["verdict"]).lower() != "allow":
-                        ledger.set_round_phase(
-                            eff_repo,
-                            session_id=eff_sid,
-                            goal=eff_spec or f"Adjudicate {Path(eff_repo).name}",
-                            phase=round_phase,
-                        )
                     result["round_phase"] = round_phase
                 result["meta"]["round_num"] = round_num
             except Exception as rs_exc:

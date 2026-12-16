@@ -331,11 +331,26 @@ def compute_git_state_hash(repo_path: str | Path) -> str:
     return h.hexdigest()
 
 
-def get_recent_commit_base(repo_path: str | Path, max_age_seconds: int = 3600) -> str:
-    """Return the base ref/SHA prior to consecutive recent first-parent commits within ``max_age_seconds``, or ``""``."""
+def get_recent_commit_base(repo_path: str | Path, max_age_seconds: int | None = 3600) -> str:
+    """Return the base ref/SHA prior to consecutive recent first-parent commits within ``max_age_seconds``,
+    or prior to ``HEAD`` when ``max_age_seconds`` is ``None``/``<= 0``. Returns ``""`` if none."""
     root = resolve_git_root(repo_path)
     if not root:
         return ""
+    if max_age_seconds is None or max_age_seconds <= 0:
+        head_proc = _git(root, "rev-parse", "--verify", "--end-of-options", "HEAD", timeout=3.0)
+        if head_proc is None or head_proc.returncode != 0:
+            return ""
+        has_parent = _git(root, "rev-parse", "--verify", "--end-of-options", "HEAD^", timeout=3.0)
+        if has_parent is not None and has_parent.returncode == 0:
+            return "HEAD^"
+        empty_proc = _git(root, "hash-object", "-t", "tree", "/dev/null", timeout=3.0)
+        empty_sha = (
+            empty_proc.stdout.decode("ascii", errors="ignore").strip()
+            if empty_proc is not None and empty_proc.returncode == 0
+            else ""
+        )
+        return empty_sha or "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
     log_proc = _git(root, "log", "--first-parent", "-n", "50", "--format=%H %ct", timeout=3.0)
     if log_proc is None or log_proc.returncode != 0:
         return ""
@@ -445,8 +460,13 @@ def _extract_diff_files(diff_text: str) -> list[str]:
     return files
 
 
-def inspect_repo_changes(repo_path: str | Path, max_commit_age_seconds: int = 600) -> dict[str, object]:
-    """Inspect uncommitted/untracked changes and recent commits (<= max_commit_age_seconds).
+def inspect_repo_changes(
+    repo_path: str | Path,
+    max_commit_age_seconds: int | None = 600,
+    *,
+    base_ref: str = "",
+) -> dict[str, object]:
+    """Inspect uncommitted/untracked changes and recent commits (<= max_commit_age_seconds, or HEAD against base_ref/HEAD^).
 
     Returns a dict with ``git_root``, ``git_state_hash``, ``diff_text``, ``files``,
     ``untracked_files``, ``source``, and ``has_substantive_edits``.
@@ -506,9 +526,16 @@ def inspect_repo_changes(repo_path: str | Path, max_commit_age_seconds: int = 60
         if uf not in uncommitted_files:
             uncommitted_files.append(uf)
 
-    recent_base = get_recent_commit_base(root, max_age_seconds=max_commit_age_seconds)
-    if recent_base:
-        combined_proc = _git(root, "diff", recent_base, "--no-color", "--no-ext-diff", timeout=5.0)
+    clean_base = (base_ref or "").strip()
+    recent_base = ""
+    if clean_base and not clean_base.startswith("-"):
+        ver_b = _git(root, "rev-parse", "--verify", "--end-of-options", clean_base, timeout=3.0)
+        if ver_b is not None and ver_b.returncode == 0:
+            recent_base = clean_base
+    if not recent_base:
+        recent_base = get_recent_commit_base(root, max_age_seconds=max_commit_age_seconds)
+    if recent_base and not recent_base.startswith("-"):
+        combined_proc = _git(root, "diff", "--no-color", "--no-ext-diff", "--end-of-options", recent_base, timeout=5.0)
         if combined_proc is not None and combined_proc.returncode == 0:
             combined_diff = combined_proc.stdout.decode("utf-8", errors="replace")
             combined_files = _extract_diff_files(combined_diff)

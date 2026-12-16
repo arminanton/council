@@ -19,7 +19,7 @@ Before finishing any non-trivial code edit, architecture change, specification, 
 
 2. **Mandatory Hardened Single-Shot Fix & Live Chat Reporting:**
    - **No "Second Try" Mindset:** Before applying fixes, map every finding to root causes, callers, type contracts, and error paths; apply all fixes and regression tests atomically; prove `ruff`/`mypy`/tests pass (host + Landlock) and prove every new test fails if the fix is reverted; capture fresh UI screenshots when UI files changed.
-   - **Anti-Eternal-Loop & Churn Protection:** Hard cap `COUNCIL_MAX_ROUNDS` (default `5`) and non-converging blocker fingerprinting transition repeated blocks to `ESCALATED_TO_HUMAN`; rely on `RefinementChurnTracker` for unattended `/autopilot` runs and never swallow `CONFIRMED_BLOCKER` defects.
+   - **Anti-Eternal-Loop & Churn Protection:** Hard cap `COUNCIL_MAX_ROUNDS` (default `5`) and non-converging blocker fingerprinting in `ledger.round_state` transition repeated non-allow blocks to `ESCALATED_TO_HUMAN` (preserving `verdict="deny"` intact), and never swallow `CONFIRMED_BLOCKER` defects.
    - **Mandatory Immediate 3-Table Chat Output:** Immediately after every Council run completes (never deferred across plan handoffs), print directly in chat: (1) **Critics Verdict & Verification Requests Table**, (2) **Deterministic Forensics & Verifier Manifest Table**, and (3) **Arbiter Synthesis & 5-Section Decision/Fix Table**.
 
 Never conclude substantive code changes with unresolved Stage 0 blockers, grounded vetoes, or without a fresh `allow` / non-veto `conditional` verdict matching the repository's `git_state_hash`.
