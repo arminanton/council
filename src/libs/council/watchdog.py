@@ -70,8 +70,8 @@ def _verifier_cpu_stall_cap(stall_s: float, max_wall_s: float) -> float:
             v = float(raw)
             if v > 0 and v == v and v != float("inf"):
                 cap = v
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError) as exc:
+            logger.debug("invalid COUNCIL_VERIFIER_CPU_STALL_S %r: %s", raw, exc)
     return min(cap, max_wall_s) if max_wall_s != float("inf") else cap
 
 

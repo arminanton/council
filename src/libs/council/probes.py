@@ -47,7 +47,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -209,15 +208,15 @@ def _playwright_index() -> Optional[str]:
         return env_pw
     nvm_dir = Path.home() / ".nvm" / "versions" / "node"
     if nvm_dir.is_dir():
-        for p in sorted(nvm_dir.glob("*/lib/node_modules/playwright/index.js"), key=_ver_key, reverse=True):
-            if p.exists():
-                return str(p)
+        for np_path in sorted(nvm_dir.glob("*/lib/node_modules/playwright/index.js"), key=_ver_key, reverse=True):
+            if np_path.exists():
+                return str(np_path)
     candidates = [
         os.path.expanduser("~/.nvm/versions/node/v22.22.3/lib/node_modules/playwright/index.js"),
     ]
-    for p in candidates:
-        if os.path.exists(p):
-            return p
+    for p_str in candidates:
+        if os.path.exists(p_str):
+            return p_str
     try:
         root = subprocess.run(["npm", "root", "-g"], capture_output=True, text=True, timeout=10).stdout.strip()
         cand = os.path.join(root, "playwright", "index.js")
@@ -1472,7 +1471,8 @@ def _run_browser_camofox(spec: ProbeSpec, base_url: str, *, timeout: float, work
             )
         # evaluate assertions against the rendered snapshot text
         text_present = (spec.assert_text in snapshot_text) if spec.assert_text else True
-        selectors_map = snap.get("selectors") if isinstance(snap, dict) and isinstance(snap.get("selectors"), dict) else {}
+        raw_selectors = snap.get("selectors") if isinstance(snap, dict) else None
+        selectors_map: dict[str, Any] = raw_selectors if isinstance(raw_selectors, dict) else {}
         if spec.expect_text_in and spec.expect_text_equals:
             if spec.expect_text_in in selectors_map:
                 text_equals = str(selectors_map[spec.expect_text_in]).strip() == spec.expect_text_equals
@@ -1814,7 +1814,7 @@ def _hermes_vision(image_path: str, question: str) -> Optional[str]:
     analyzer (async), bridged to sync. Returns the vision answer or None when unavailable
     (→ caller falls back to OCR). Never raises."""
     try:
-        from tools.vision_tools import _vision_analyze_native  # type: ignore
+        from tools.vision_tools import _vision_analyze_native
     except Exception:  # noqa: BLE001 — tool tree not importable in some test envs
         return None
     try:

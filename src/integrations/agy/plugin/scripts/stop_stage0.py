@@ -690,8 +690,8 @@ def evaluate_stop(payload: dict[str, Any]) -> dict[str, str]:
         ):
             try:
                 ledger.reset_stop_hook_attempts(repo_root, session_id=eff_sid)
-            except Exception:
-                pass
+            except Exception as rst_exc:
+                print(f"the-council stop_stage0 reset_stop_hook_attempts warning: {rst_exc}", file=sys.stderr)
             continue
 
         try:

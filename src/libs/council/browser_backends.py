@@ -129,12 +129,12 @@ def _playwright_index() -> Optional[str]:
     if env_pw and os.path.exists(env_pw):
         return env_pw
     if nvm_dir.is_dir():
-        for p in sorted(nvm_dir.glob("*/lib/node_modules/playwright/index.js"), key=_ver_key, reverse=True):
-            if p.exists():
-                return str(p)
-    for p in _PW_INDEX_CANDIDATES:
-        if os.path.exists(p):
-            return p
+        for np_path in sorted(nvm_dir.glob("*/lib/node_modules/playwright/index.js"), key=_ver_key, reverse=True):
+            if np_path.exists():
+                return str(np_path)
+    for p_str in _PW_INDEX_CANDIDATES:
+        if os.path.exists(p_str):
+            return p_str
     try:
         import subprocess
 

@@ -937,6 +937,8 @@ def test_track1c_validator_receipts_and_autocheck_hardening(
 ) -> None:
     from council import autocheck, contract as contract_mod, deliberation, git_state, probes, verification
 
+    monkeypatch.delenv("AUTOPILOT_VERIFICATION", raising=False)
+
     # 1. Per-verb flag bypasses blocked
     for bad in (
         "git grep -Oevil foo",
@@ -1352,5 +1354,95 @@ def test_track3_sharding_fencing_v2_unification_deadline_registry_and_installer(
     assert res_sh["meta"]["shard_coverage"]["shards"] >= 2
     assert res_sh["meta"]["prompt_truncated"] is False
     assert res_sh["meta"]["prompt_chars"] > 0
+
+
+def test_track4a_mutation_guards_m1_to_c2_5(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from council import findings_registry, forensics, ledger, profiles, verification, verifier_agent
+
+    # M1: || and ; exit-code-masking chain operators blocked in validate_command
+    assert verification.validate_command("pytest -q || true")[0] is False
+    assert verification.validate_command("pytest -q; true")[0] is False
+
+    # M7b: standalone autonomous_decisions invalid status -> OPEN; FIXED blocked on deny
+    db_m = tmp_path / "m7b.db"
+    res_m7 = findings_registry.record_findings_from_adjudication(
+        db_m,
+        project_root=str(tmp_path),
+        arbiter_verdict={
+            "verdict": "deny",
+            "autonomous_decisions": [
+                {"finding_id": "A1", "status": "INVALID_ST", "file": "x.py", "problem_statement": "p1"},
+                {"finding_id": "A2", "status": "FIXED", "file": "x.py", "problem_statement": "p2"},
+            ],
+        },
+        deliberations=[],
+        decision_id="d-m7",
+        stage0_passed=False,
+        touched_files=["x.py"],
+    )
+    assert [r["status"] for r in res_m7] == ["OPEN", "OPEN"]
+
+    # M9: findings_registry DB write errors surface loudly (never swallowed)
+    bad_db = tmp_path / "not_a_dir"
+    bad_db.write_text("file-blocking-dir", encoding="utf-8")
+    with pytest.raises(OSError):
+        findings_registry.upsert_finding_resolution(
+            bad_db / "nested.db",
+            project_root=str(tmp_path),
+            finding_key="k9",
+            title="t",
+        )
+
+    # M12: profiles._smoke_check_mcp_python failure path skips overwriting mcp_config.json
+    gh_m12 = tmp_path / "gh_m12"
+    (gh_m12 / "config").mkdir(parents=True)
+    cfg_m12 = gh_m12 / "config" / "mcp_config.json"
+    cfg_m12.write_text(json.dumps({"mcpServers": {"keep": {"command": "echo"}}}), encoding="utf-8")
+    monkeypatch.setattr(profiles, "_smoke_check_mcp_python", lambda *_a, **_kw: (False, "smoke fail"))
+    res_m12 = profiles.install_into_agy(gh_m12, apply=True)
+    assert res_m12["mcp_smoke_ok"] is False
+    assert "council" not in json.loads(cfg_m12.read_text(encoding="utf-8"))["mcpServers"]
+    assert "keep" in json.loads(cfg_m12.read_text(encoding="utf-8"))["mcpServers"]
+
+    # T2-1: round cap applies across mixed conditional + deny rounds
+    monkeypatch.setenv("COUNCIL_LEDGER_DIR", str(tmp_path / "ledger_m"))
+    for i in range(2):
+        r_c = ledger.advance_round_state(str(tmp_path), session_id="s-t21", verdict="conditional", max_rounds=3)
+        assert r_c["escalated"] is False
+    r_cap = ledger.advance_round_state(str(tmp_path), session_id="s-t21", verdict="deny", max_rounds=3)
+    assert r_cap["escalated"] is True and r_cap["phase"] == "ESCALATED_TO_HUMAN"
+
+    # T2-8: stop_stage0 cap release persists UNVERIFIED_STOP row in ledger
+    stop_mod = _load_stop_hook()
+    repo_t28 = tmp_path / "repo_t28"
+    repo_t28.mkdir()
+    _init_git(repo_t28)
+    (repo_t28 / "f.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_t28, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo_t28, check=True)
+    (repo_t28 / "f.py").write_text("x = 2\n", encoding="utf-8")
+    for _ in range(4):
+        stop_mod.evaluate_stop({"conversationId": "s-t28", "workspacePaths": [str(repo_t28)]})
+    rows_t28 = ledger.query_ledger(project_root=str(repo_t28), session_id="s-t28", limit=10)
+    assert any(r.get("tool") == "stop_hook" and r.get("verdict") == "unverified_stop" for r in rows_t28)
+
+    # C2-1: build_brief_attributed keeps >120-char shared-prefix falsifiers distinct via SHA-256
+    pref = "S" * 130
+    attr_c21 = verifier_agent.build_brief_attributed(
+        "Check",
+        [
+            {"persona": "c1", "falsifier": pref + " alpha"},
+            {"persona": "c2", "falsifier": pref + " beta"},
+        ],
+    )
+    assert len(attr_c21) == 2
+
+    # C2-5: forensics ellipsis matching rejects <6 non-whitespace char segments
+    (repo_t28 / "c25.py").write_text("def fn():\n    return 1\n", encoding="utf-8")
+    st_c25, _ = forensics._check_quote_against_file(repo_t28, "c25.py", 1, "def ... return")
+    assert st_c25 == "fabricated"
+
 
 

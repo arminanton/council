@@ -6,7 +6,6 @@ import json
 import logging
 import os
 import re
-import shlex
 import shutil
 import sqlite3
 import stat
@@ -24,11 +23,9 @@ from .config import builder_model_name, load_config, model_family, resolve_budge
 
 _ORIGINAL_CALL_MODEL = call_model
 from .git_state import (
-    _git,
     compute_git_state_hash,
     compute_nongit_dir_hash,
     get_recent_commit_base,
-    get_recent_commit_diff,
     has_substantive_code_edits,
     is_ignored_repo_path,
     list_nongit_files,
@@ -450,7 +447,8 @@ def _deliberator_output(
         record = parsing.coerce_deliberator(
             None, persona=persona, role=role, lens=lens, model=model,
             raw_text=f"ERROR: {exc}", parse_ok=False,
-            valid_receipt_ids=valid_receipt_ids, diff_files=diff_files,
+            valid_receipt_ids=valid_receipt_ids,
+            diff_files=set(diff_files) if diff_files is not None else None,
             repo_root=repo_root,
         )
         record["confidence"] = 0.0
@@ -1191,11 +1189,11 @@ def run_stage0_ground_truth(
                     )
             else:
                 tracked_set: set[str] = set()
-                for args in (
+                for name_args in (
                     ("diff", "--no-color", "--no-ext-diff", "--cached", "--name-only", "-z"),
                     ("diff", "--no-color", "--no-ext-diff", "--name-only", "-z"),
                 ):
-                    np = _git(git_root, *args, timeout=3.0)
+                    np = _git(git_root, *name_args, timeout=3.0)
                     if np is not None and np.returncode == 0 and np.stdout:
                         tracked_set.update(
                             item.decode("utf-8", errors="surrogateescape")
@@ -1899,14 +1897,15 @@ def run_council(
                     )
                     ui_unverified = bool(stage0_data.get("ui_unverified")) if stage0_data is not None else False
                     if stage0_data is not None and (stage0_data.get("required_categories") or stage0_data.get("ui_changed")):
-                        slop_blockers = [
-                            h for h in (stage0_data.get("slop_hits") or [])
+                        slop_blockers_list = [
+                            str(h.get("rule") or h.get("rh_id") or h.get("file") or "slop")
+                            for h in (stage0_data.get("slop_hits") or [])
                             if isinstance(h, dict) and str(h.get("severity") or "").strip().lower() == "block"
                         ]
                         scoped_vquality, scoped_vblockers, _ = _compute_scoped_receipt_quality(
                             effective_receipts,
                             required_categories=list(stage0_data.get("required_categories") or []),
-                            slop_blockers=slop_blockers,
+                            slop_blockers=slop_blockers_list,
                             ui_changed=bool(
                                 stage0_data.get("ui_changed")
                                 and ("browser" in (stage0_data.get("required_categories") or []))
@@ -2812,8 +2811,8 @@ def run_council_v2(
     if full_diff_path and os.path.isfile(full_diff_path):
         try:
             full_diff_text = Path(full_diff_path).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug("full_diff_path read skipped (%s): %s", full_diff_path, exc)
     prompt_budget = dossier.prompt_max_chars(provider)
     stage0_base_text = str(env.get("_stage0_block") or "")
     prior_findings_txt = str(env.get("_prior_findings_block") or "")
@@ -3045,7 +3044,8 @@ def run_council_v2(
     reset_backend_circuit_breaker(provider)
     deadline.check("forensics")
     _phase("forensics")
-    v_log_path = verifier_result.get("log_path") if isinstance(verifier_result, dict) else None
+    raw_v_log = verifier_result.get("log_path") if isinstance(verifier_result, dict) else None
+    v_log_path = str(raw_v_log) if raw_v_log is not None else None
     forensics_res = forensics.audit_critics_and_verifier(
         deliberations=deliberations,
         repo_root=env["repo_path"],
@@ -3560,11 +3560,11 @@ def prepare_blind_envelope(
         added_lenses = list(rec.added_lenses)
         routing_reasons = list(rec.routing_reasons)
     else:
-        eff_panel = requested_panel
-        if eff_panel in getattr(panels, "presets", {}):
-            eff_panel = panels.presets[eff_panel]
-        elif eff_panel in getattr(panels, "modes", {}):
-            eff_panel = panels.modes[eff_panel]
+        eff_panel: str | None = requested_panel
+        if requested_panel in getattr(panels, "presets", {}):
+            eff_panel = panels.presets[requested_panel]
+        elif requested_panel in getattr(panels, "modes", {}):
+            eff_panel = panels.modes[requested_panel]
         if not eff_panel:
             eff_panel = "ceo_gate" if _panel_available("ceo_gate") else None
         selected = select_panel(mode="deep", panel=eff_panel, panels=panels, roster=roster)
@@ -3982,20 +3982,20 @@ def adjudicate_verdicts(
             model = str(parsed.get("model") or "subagent")
         else:
             raw_text = str(item)
-            parsed = parsing.extract_json_object(raw_text)
-            if isinstance(parsed, dict) and isinstance(parsed.get("verdict"), str):
+            parsed_d = parsing.extract_json_object(raw_text)
+            parsed = parsed_d if isinstance(parsed_d, dict) else {}
+            if isinstance(parsed.get("verdict"), str):
                 v_map = {"approve": "allow", "reject": "deny", "revise": "conditional"}
                 parsed["verdict"] = v_map.get(parsed["verdict"].strip().lower(), parsed["verdict"])
-            p_dict = parsed if isinstance(parsed, dict) else {}
-            raw_persona = str(p_dict.get("persona") or f"critic_{idx + 1}")
+            raw_persona = str(parsed.get("persona") or f"critic_{idx + 1}")
             persona = _canonicalize_persona(raw_persona, roster)
-            role = str(p_dict.get("role") or (persona.title() if p_dict.get("persona") else "Critic"))
-            lens = str(p_dict.get("lens") or "")
-            model = str(p_dict.get("model") or "subagent")
-        parse_ok = parsing.has_required(parsed, arbiter=False, require_veto_keys=True)
+            role = str(parsed.get("role") or (persona.title() if parsed.get("persona") else "Critic"))
+            lens = str(parsed.get("lens") or "")
+            model = str(parsed.get("model") or "subagent")
+        parse_ok = parsing.has_required(parsed or None, arbiter=False, require_veto_keys=True)
         deliberations.append(
             parsing.coerce_deliberator(
-                parsed,
+                parsed or None,
                 persona=persona,
                 role=role,
                 lens=lens,
@@ -4003,14 +4003,14 @@ def adjudicate_verdicts(
                 raw_text=raw_text,
                 parse_ok=parse_ok,
                 valid_receipt_ids=valid_receipt_ids,
-                diff_files=diff_files,
+                diff_files=set(diff_files) if diff_files else None,
                 repo_root=eff_repo,
             )
         )
 
     if isinstance(arbiter_verdict, dict):
         arb_raw = json.dumps(arbiter_verdict, ensure_ascii=False, default=str)
-        arb_parsed = arbiter_verdict
+        arb_parsed: dict[str, Any] | None = arbiter_verdict
     else:
         arb_raw = str(arbiter_verdict)
         arb_parsed = parsing.extract_json_object(arb_raw)
@@ -4188,7 +4188,6 @@ def adjudicate_verdicts(
     if arbiter_profile != "true_ceo" and (norm_panel.lower() == "auto" or resolved_panel_name in {"ceo_gate", "ship_gate", "ship_gate_audited", "auto"}):
         forensic_error = f"Gate panel '{resolved_panel_name}' requires arbiter_profile='true_ceo' (got '{arbiter_profile}')"
     elif arbiter_profile == "true_ceo":
-        auto_forensics_used = False
         auto_verifier_audit: dict[str, Any] | None = None
         if critic_session_audits is None:
             auto_res = forensics.audit_critics_and_verifier(
@@ -4199,7 +4198,6 @@ def adjudicate_verdicts(
             )
             critic_session_audits = auto_res["critic_session_audits"]
             auto_verifier_audit = auto_res.get("verifier_audit")
-            auto_forensics_used = True
         if not critic_session_audits:
             forensic_error = "Missing mandatory critic_session_audits for true_ceo adjudication"
         else:

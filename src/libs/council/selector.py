@@ -22,10 +22,9 @@ modality yields an ``unobservable`` spec → the loop downgrades (invariant #4).
 
 from __future__ import annotations
 
+import importlib
 import logging
-import os
 import re
-from typing import Optional
 
 from . import probes as _probes
 from .probes import ProbeSpec
@@ -298,7 +297,7 @@ def _maybe_enrich(spec: ProbeSpec, criterion_text: str) -> ProbeSpec:
     if not thin:
         return spec
     try:
-        from . import council_gate as _cg
+        _cg = importlib.import_module(".council_gate", __package__)
 
         enricher = getattr(_cg, "enrich_probe_spec", None)
         if callable(enricher):

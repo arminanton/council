@@ -267,25 +267,27 @@ def record_findings_from_adjudication(
     for fid, auto in auto_by_id.items():
         if fid in handled_fids:
             continue
-        meta = by_id.get(fid)
-        if meta is None:
+        raw_meta = by_id.get(fid)
+        if raw_meta is None:
             # Reject autonomous decisions referencing unknown finding IDs when findings were supplied
             # or when the referenced file isn't in touched_files.
             auto_file = _normalize_finding_path(str(auto.get("file") or auto.get("file_path") or ""))
             if by_id or not auto_file or (norm_touched_set and auto_file not in norm_touched_set):
                 continue
-            meta = {"file": auto_file, "category": auto.get("category") or fid}
-        norm_f = _normalize_finding_path(str(meta.get("file") or ""))
+            meta_s: dict[str, Any] = {"file": auto_file, "category": auto.get("category") or fid}
+        else:
+            meta_s = raw_meta
+        norm_f = _normalize_finding_path(str(meta_s.get("file") or ""))
         if norm_touched_set and norm_f and norm_f not in norm_touched_set:
             continue
-        title = str(auto.get("problem_statement") or meta.get("claim") or fid)[:300]
+        title = str(auto.get("problem_statement") or meta_s.get("claim") or fid)[:300]
         raw_auto_st = str(auto.get("status") or "OPEN").strip().upper()
         if raw_auto_st not in _VALID_STATUSES:
             raw_auto_st = "OPEN"
         auto_st = "OPEN" if (raw_auto_st == "FIXED" and not verdict_allow) else raw_auto_st
         fkey = compute_finding_key(
             file_path=norm_f,
-            symbol_or_category=str(meta.get("category") or fid),
+            symbol_or_category=str(meta_s.get("category") or fid),
             title=title,
             explicit_id=fid,
         )
@@ -297,13 +299,13 @@ def record_findings_from_adjudication(
                 project_root=project_root,
                 finding_key=fkey,
                 title=title,
-                severity=str(meta.get("severity") or "warning"),
+                severity=str(meta_s.get("severity") or "warning"),
                 status=auto_st,
                 file_path=norm_f,
-                symbol_or_category=str(meta.get("category") or fid),
+                symbol_or_category=str(meta_s.get("category") or fid),
                 decision_adr_id=decision_id,
                 commit_sha=commit_sha,
-                regression_test=str(meta.get("verified_by") or ""),
+                regression_test=str(meta_s.get("verified_by") or ""),
                 resolution_summary=str(auto.get("detailed_rationale") or "")[:800],
                 autonomous_decision=auto,
                 findings_json_path=None,

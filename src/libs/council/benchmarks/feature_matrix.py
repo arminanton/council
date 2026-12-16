@@ -100,7 +100,7 @@ def _print_table(report: dict[str, Any]) -> None:
 
 def to_markdown(report: dict[str, Any], model: str = "") -> str:
     lines = [
-        f"# Council — capability & latency matrix",
+        "# Council — capability & latency matrix",
         "",
         f"_{report['scenarios']} scenarios, {report['total_seconds']}s total"
         + (f", model `{model}`" if model else "") + "._",

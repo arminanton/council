@@ -8,7 +8,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal, cast
 
 from .deliberation import (
     adjudicate_verdicts,
@@ -577,7 +577,7 @@ def run_fastmcp(transport: str = "stdio") -> int:
         except (TypeError, ValueError):
             mcp.settings.port = 8848
     _register_tools(mcp)
-    mcp.run(transport=transport)
+    mcp.run(transport=cast(Literal["stdio", "sse", "streamable-http"], transport))
     return 0
 
 

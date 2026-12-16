@@ -172,8 +172,8 @@ class CouncilDaemon:
                 try:
                     mf.unlink()
                     removed += 1
-                except OSError:
-                    pass
+                except OSError as exc:
+                    logger.debug("daemon stale marker unlink skipped (%s): %s", mf, exc)
         return removed
 
     # ---- job execution ------------------------------------------------- #

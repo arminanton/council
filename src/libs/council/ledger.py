@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+_fcntl: Any
 try:
     import fcntl as _fcntl
 except ImportError:
@@ -28,6 +29,7 @@ except ImportError:
 from .git_state import compute_git_state_hash
 
 logger = logging.getLogger(__name__)
+_CLEAN_APPROVE_VERDICT = "allow"
 
 
 def _ledger_layout() -> str:
@@ -83,16 +85,16 @@ def create_run_artifact_dir(
 def _chmod_private_dir(path: Path) -> None:
     try:
         os.chmod(str(path), 0o700)
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.debug("chmod 0700 skipped for %s: %s", path, exc)
 
 
 def _chmod_private_file(path: Path) -> None:
     try:
         if path.is_file():
             os.chmod(str(path), 0o600)
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.debug("chmod 0600 skipped for %s: %s", path, exc)
 
 
 def _update_index(base_dir: Path, project_root: str, proj_dir: Path) -> None:
@@ -300,7 +302,7 @@ def advance_round_state(
     gh = _goal_hash_for_round(goal, base_ref=base_ref)
     now_iso = datetime.now(timezone.utc).isoformat()
     fps = sorted({str(f).strip() for f in (blocker_fingerprints or []) if str(f).strip()})
-    is_allow = str(verdict or "").strip().lower() == "allow"
+    is_allow = str(verdict or "").strip().lower() == _CLEAN_APPROVE_VERDICT
     eff_hash = (git_state_hash or base_sha or "").strip()
     eff_max = max(1, int(max_rounds))
 
@@ -627,20 +629,19 @@ def record_decision(
     ts_slug = now.strftime("%Y%m%dT%H%M%SZ")
     decision_id = uuid.uuid4().hex[:12]
 
-    arb = result.get("arbiter") if isinstance(result.get("arbiter"), dict) else {}
-    meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
+    raw_arb = result.get("arbiter")
+    arb: dict[str, Any] = raw_arb if isinstance(raw_arb, dict) else {}
+    raw_meta = result.get("meta")
+    meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
     verdict = str(
         result.get("verdict")
         or result.get("gate")
         or arb.get("verdict")
         or "conditional"
     ).lower()
+    raw_conf = result.get("confidence") if result.get("confidence") is not None else arb.get("confidence", 0.0)
     try:
-        confidence = float(
-            result.get("confidence")
-            if result.get("confidence") is not None
-            else arb.get("confidence", 0.0)
-        )
+        confidence = float(raw_conf if raw_conf is not None else 0.0)
     except (TypeError, ValueError):
         confidence = 0.0
 
@@ -654,7 +655,8 @@ def record_decision(
         or ""
     )
 
-    stage0 = stage0_payload or (meta.get("stage0") if isinstance(meta.get("stage0"), dict) else {})
+    raw_stage0 = stage0_payload if stage0_payload is not None else meta.get("stage0")
+    stage0: dict[str, Any] = raw_stage0 if isinstance(raw_stage0, dict) else {}
     evidence_obj = {
         "stage0": stage0,
         "evidence": result.get("evidence") or {},
@@ -682,7 +684,8 @@ def record_decision(
         stage0_status = "checked"
 
     resolved_git_hash = (git_state_hash or "").strip() or compute_git_state_hash(proj)
-    meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
+    raw_meta2 = result.get("meta")
+    meta = raw_meta2 if isinstance(raw_meta2, dict) else {}
     eff_sid = _effective_session_id(session_id or str(meta.get("session_id") or "").strip())
     slug = _project_slug(proj)
     sid_tag = re.sub(r"[^A-Za-z0-9_-]+", "", eff_sid)[:10]
@@ -696,9 +699,11 @@ def record_decision(
     dossier_sha256 = _sha256_text(full_payload_json)
     payload_json = full_payload_json
     if len(payload_json) > 50000:
-        stage0_raw = result.get("stage0") if isinstance(result.get("stage0"), dict) else {}
+        raw_s0_val = result.get("stage0")
+        stage0_raw: dict[str, Any] = raw_s0_val if isinstance(raw_s0_val, dict) else {}
         stage0_slim = {k: v for k, v in stage0_raw.items() if k != "real_diff"}
-        delibs_raw = result.get("deliberations") if isinstance(result.get("deliberations"), list) else []
+        raw_dl_val = result.get("deliberations")
+        delibs_raw: list[Any] = raw_dl_val if isinstance(raw_dl_val, list) else []
         delibs_summary = [
             {
                 "persona": d.get("persona", ""),
@@ -721,10 +726,10 @@ def record_decision(
             "confidence": confidence,
             "meta": meta,
             "arbiter": {
-                "verdict": str((result.get("arbiter") or {}).get("verdict") or verdict),
-                "required_checks": list(((result.get("arbiter") or {}).get("required_checks") or []))[:20],
-                "tool_calls": (result.get("arbiter") or {}).get("tool_calls"),
-                "autonomous_decisions": list(((result.get("arbiter") or {}).get("autonomous_decisions") or []))[:40],
+                "verdict": str(arb.get("verdict") or verdict),
+                "required_checks": list(arb.get("required_checks") or [])[:20],
+                "tool_calls": arb.get("tool_calls"),
+                "autonomous_decisions": list(arb.get("autonomous_decisions") or [])[:40],
             },
             "has_grounded_veto": any(bool(d.get("veto")) and bool(d.get("grounded_citations")) for d in delibs_raw if isinstance(d, dict)),
             "stage0": stage0_slim,
@@ -739,7 +744,7 @@ def record_decision(
                 "git_state_hash": stage0_slim.get("git_state_hash", ""),
             }
             if isinstance(compact_payload.get("meta"), dict):
-                compact_meta = {
+                compact_meta: dict[str, Any] = {
                     k: meta.get(k)
                     for k in (
                         "brand",
@@ -1352,7 +1357,8 @@ def has_fresh_verdict(
             except (TypeError, ValueError):
                 p_obj = None
             if isinstance(p_obj, dict):
-                p_meta = p_obj.get("meta") if isinstance(p_obj.get("meta"), dict) else {}
+                raw_p_meta = p_obj.get("meta")
+                p_meta: dict[str, Any] = raw_p_meta if isinstance(raw_p_meta, dict) else {}
                 if str(p_meta.get("pipeline") or "").strip().lower() == "council_v1":
                     return None
         s0 = str(latest.get("stage0_status") or "").strip().lower()

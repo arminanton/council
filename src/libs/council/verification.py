@@ -818,9 +818,11 @@ def _scrubbed_env(
 ) -> dict[str, str]:
     """A minimal environment for the check: PATH + a handful of safe locale vars.
     Strips credentials/tokens/user identity so a verify command can't read them out."""
-    keep = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR",
-            "PYTHONPATH",
-            "VIRTUAL_ENV", "GOPATH", "GOCACHE", "GOMODCACHE", "CARGO_HOME", "RUSTUP_HOME")
+    keep: tuple[str, ...] = (
+        "PATH", "LANG", "LC_ALL", "TERM", "TMPDIR",
+        "PYTHONPATH",
+        "VIRTUAL_ENV", "GOPATH", "GOCACHE", "GOMODCACHE", "CARGO_HOME", "RUSTUP_HOME",
+    )
     if ephemeral_root is None:
         keep = keep + ("HOME",)
     env = {k: os.environ[k] for k in keep if k in os.environ}
@@ -1367,7 +1369,7 @@ def resolve_confined_venv_command(
     """Rewrite Python tool commands across pipeline segments to confined .venv/bin/<tool> when safely present."""
     sub_wd_path = Path(sub_wd).expanduser()
     root_path = Path(repo_wd).expanduser() if repo_wd is not None else None
-    segments = _split_shell_segments(cmd)
+    segments = _split_shell_segments(cmd) or []
     if len(segments) <= 1:
         rewritten, bound, vroot = _resolve_single_venv_segment(cmd, sub_wd_path, root_path, include_venv)
         return rewritten, bound, vroot
@@ -1588,7 +1590,8 @@ def _git_porcelain_snapshot(repo_wd: str | None) -> str | None:
         )
         if proc.returncode == 0:
             return proc.stdout
-    except Exception:  # noqa: BLE001
+    except Exception as exc:
+        logger.debug("git status snapshot skipped for %s: %s", repo_wd, exc)
         return None
     return None
 

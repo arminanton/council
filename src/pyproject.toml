@@ -5,3 +5,16 @@ pythonpath = ["libs"]
 [tool.council]
 source_model = "pristine-src-plus-workspace-overlay"
 package_install_as_runtime = false
+
+[tool.ruff]
+target-version = "py311"
+line-length = 140
+
+[tool.ruff.lint]
+select = ["E9", "F", "B006", "B007", "B018"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+follow_imports = "silent"
+warn_unused_ignores = true

@@ -49,7 +49,6 @@ import re
 import shlex
 import shutil
 import signal
-import sys
 import time
 import uuid
 from pathlib import Path
@@ -483,7 +482,7 @@ def _run_search_verification(question: str, brief: list[str], result: dict[str, 
                 findings.append({"label": item[:200], "status": status,
                                  "detail": detail, "command": f"web_search: {item[:80]}"})
                 receipts.append({
-                    "criterion_id": item[:80], "command": f"web_search",
+                    "criterion_id": item[:80], "command": "web_search",
                     "status": status, "exit_code": 0 if status == "pass" else None,
                     "stdout_tail": detail,
                 })
@@ -1298,7 +1297,7 @@ def run_deep_verifier_tmux(
         if entry.get("request_id"):
             used_ids.add(str(entry["request_id"]).strip())
 
-    req_lines: list[str] = []
+    req_lines: list[dict[str, Any]] = []
     expected_ids: list[str] = []
     brief_counter = 1
     req_counter = 1

@@ -582,8 +582,10 @@ def _load_or_backup_corrupt_mcp_config(mcp_cfg_path: Path) -> dict[str, Any]:
         bak_path = mcp_cfg_path.with_name(f"{mcp_cfg_path.name}.corrupt.{ts}.{os.getpid()}.bak")
         try:
             _shutil.copy2(mcp_cfg_path, bak_path)
-        except OSError:
-            pass
+        except OSError as bak_exc:
+            import logging as _logging
+
+            _logging.getLogger(__name__).debug("corrupt mcp_config backup failed (%s): %s", bak_path, bak_exc)
         raise ValueError(
             f"Corrupt {mcp_cfg_path}: backed up to {bak_path}; refusing to overwrite ({exc})"
         ) from exc
@@ -816,7 +818,7 @@ def _resolve_inherited_model(provider: str | None, model: str | None) -> tuple[s
     if provider and model:
         return provider, model
     try:
-        from agent.auxiliary_client import _read_main_model, _read_main_provider  # type: ignore
+        from agent.auxiliary_client import _read_main_model, _read_main_provider
 
         provider = provider or (_read_main_provider() or "")
         model = model or (_read_main_model() or "")

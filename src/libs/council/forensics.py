@@ -15,6 +15,7 @@ Replaces the 3 to 5 LLM forensic-auditor subagents completely:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import stat
@@ -24,6 +25,8 @@ from pathlib import Path
 from typing import Any
 
 from .parsing import canonicalize_verification_requests, validate_grounded_citations
+
+logger = logging.getLogger(__name__)
 
 _LINE_REF_RE = re.compile(r"^([^\s:]+):(\d+)(?:-(\d+))?$")
 _TEST_COUNT_RE = re.compile(r"\b(\d+)\s+passed\b", re.IGNORECASE)
@@ -853,8 +856,8 @@ def audit_verifier_manifest(
                 raw_log_txt = lp.read_text(encoding="utf-8", errors="replace")
                 if _BINARY_TRUNC_RE.search(raw_log_txt):
                     issues.append("Verifier log contains binary <truncated N bytes> marker")
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug("verifier log truncation scan skipped (%s): %s", lp, exc)
 
     raw_manifest = verifier_result.get("manifest")
     if raw_manifest is not None and not isinstance(raw_manifest, list):

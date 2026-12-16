@@ -120,8 +120,8 @@ def _active_cli_timeout_s() -> float:
         val = float(raw)
         if math.isfinite(val) and val > 0:
             return val
-    except (TypeError, ValueError):
-        pass
+    except (TypeError, ValueError) as exc:
+        logger.debug("invalid COUNCIL_CLI_TIMEOUT %r (%s); using 300.0s", raw, exc)
     return 300.0
 
 
@@ -1401,7 +1401,7 @@ async def cli_call(
         raw_stderr = bytes(stderr_buf).decode(errors="replace")
         prompt_truncated = bool(_BINARY_TRUNC_RE.search(raw_text) or _BINARY_TRUNC_RE.search(raw_stderr))
         if prompt_truncated:
-            logger.warning("Detected binary-level <truncated N bytes> marker in %s run %s", provider, run_id)
+            logger.error("Detected binary-level <truncated N bytes> marker in %s run %s", provider, run_id)
         if is_agy and used_stream_output:
             tool_calls: int | None = _count_agy_stream_tool_calls(raw_text)
             tool_calls_verified = True
@@ -1470,12 +1470,21 @@ def call_model(
             return hermes_native_call(system, prompt, model=model, max_tokens=max_tokens, cancel_check=cancel_check)
         active_run = current_run()
         eff_stateless = _STATELESS_MODE.get() if stateless is None else bool(stateless)
-        kwargs = {"provider": provider, "model": model, "max_tokens": max_tokens, "run_state": active_run, "stateless": eff_stateless}
         try:
             asyncio.get_running_loop()
         except RuntimeError:
             if cancel_check is None:
-                return asyncio.run(cli_call(system, prompt, **kwargs))
+                return asyncio.run(
+                    cli_call(
+                        system,
+                        prompt,
+                        provider=provider,
+                        model=model,
+                        max_tokens=max_tokens,
+                        run_state=active_run,
+                        stateless=eff_stateless,
+                    )
+                )
 
         result: ModelResponse | None = None
         error: BaseException | None = None
@@ -1483,7 +1492,17 @@ def call_model(
         def runner() -> None:
             nonlocal result, error
             try:
-                result = asyncio.run(cli_call(system, prompt, **kwargs))
+                result = asyncio.run(
+                    cli_call(
+                        system,
+                        prompt,
+                        provider=provider,
+                        model=model,
+                        max_tokens=max_tokens,
+                        run_state=active_run,
+                        stateless=eff_stateless,
+                    )
+                )
             except BaseException as exc:  # pragma: no cover - re-raised in caller thread
                 error = exc
 

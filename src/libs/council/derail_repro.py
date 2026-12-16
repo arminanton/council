@@ -46,7 +46,7 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Optional
 
 # ── playwright discovery (CLI/node layer, per the verified-present tooling) ──────
 # The user named playwright/camoufox CLIs as the observation layer; the python libs
@@ -86,12 +86,12 @@ def _playwright_index() -> Optional[str]:
 
     nvm_dir = Path.home() / ".nvm" / "versions" / "node"
     if nvm_dir.is_dir():
-        for p in sorted(nvm_dir.glob("*/lib/node_modules/playwright/index.js"), key=_ver_key, reverse=True):
-            if p.exists():
-                return str(p)
-    for p in _PW_INDEX_CANDIDATES:
-        if os.path.exists(p):
-            return p
+        for np_path in sorted(nvm_dir.glob("*/lib/node_modules/playwright/index.js"), key=_ver_key, reverse=True):
+            if np_path.exists():
+                return str(np_path)
+    for p_str in _PW_INDEX_CANDIDATES:
+        if os.path.exists(p_str):
+            return p_str
     # fall back to `npm root -g`
     try:
         root = subprocess.run(["npm", "root", "-g"], capture_output=True, text=True, timeout=10).stdout.strip()

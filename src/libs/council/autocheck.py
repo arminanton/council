@@ -39,7 +39,7 @@ import json
 import logging
 import os
 import re
-from typing import Any, Optional
+from typing import Any
 
 from . import verification as _verification
 from .contract import (
@@ -91,8 +91,8 @@ def _has_python_tests(root: str) -> bool:
             if entry.endswith(".py") and (entry.startswith("test_") or entry.endswith("_test.py")):
                 if os.path.isfile(os.path.join(root, entry)):
                     return True
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.debug("autocheck root python test scan skipped (%s): %s", root, exc)
     for dname in ("tests", "test"):
         tdir = os.path.join(root, dname)
         if not os.path.isdir(tdir):

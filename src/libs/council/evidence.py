@@ -160,7 +160,7 @@ def _resolve_validated_ips(url: str) -> tuple[str, str, list[str]]:
         infos = socket.getaddrinfo(host, port or (443 if scheme == "https" else 80), proto=socket.IPPROTO_TCP)
     except socket.gaierror as exc:
         raise BlockedURLError(f"dns resolution failed: {exc}") from exc
-    resolved = {info[4][0] for info in infos}
+    resolved = {str(info[4][0]) for info in infos}
     if not resolved:
         raise BlockedURLError("no addresses resolved")
     for ip in resolved:
@@ -209,8 +209,12 @@ def _build_pinned_opener(pinned_ip: str, *, ssl_context: Any | None = None) -> u
             return self.do_open(_PinnedHTTPConnection, req)
 
     class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+        def __init__(self, context: Any | None = None) -> None:
+            super().__init__(context=context)
+            self._pinned_context = context
+
         def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
-            return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
+            return self.do_open(_PinnedHTTPSConnection, req, context=self._pinned_context)
 
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}),

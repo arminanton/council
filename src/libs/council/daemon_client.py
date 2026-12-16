@@ -23,7 +23,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .daemon import _code_fingerprint, _effective_env_fingerprint, pid_path, socket_path
+from .daemon import (
+    _code_fingerprint,
+    _effective_env_fingerprint,
+    pid_path as pid_path,
+    socket_path,
+)
 from .runstore import ceiling_for
 
 logger = logging.getLogger(__name__)
@@ -93,6 +98,7 @@ def _spawn_daemon() -> None:
         "raise SystemExit(main())"
     )
     log = socket_path().parent / "council-daemon.log"
+    logf: Any = subprocess.DEVNULL
     try:
         log_fd = os.open(str(log), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         logf = os.fdopen(log_fd, "ab", buffering=0)

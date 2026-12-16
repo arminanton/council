@@ -118,7 +118,7 @@ def build_app():
         if p is None:
             return JSONResponse({"error": "openapi.yaml not found"}, status_code=404)
         try:
-            import yaml  # type: ignore
+            import yaml
 
             return JSONResponse(yaml.safe_load(p.read_text(encoding="utf-8")))
         except Exception as exc:  # noqa: BLE001

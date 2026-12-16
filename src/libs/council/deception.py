@@ -120,8 +120,13 @@ def _merge_overlay(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, A
             cur["note"] = spec["note"]
         merged = list(cur.get("patterns") or []) + list(spec.get("patterns") or [])
         # de-dup, preserve order
-        seen: set = set()
-        cur["patterns"] = [p for p in merged if not (p in seen or seen.add(p))]
+        seen: set[Any] = set()
+        deduped: list[Any] = []
+        for p in merged:
+            if p not in seen:
+                seen.add(p)
+                deduped.append(p)
+        cur["patterns"] = deduped
     for key in ("evidence_markers", "artifact_verbs"):
         if overlay.get(key):
             out[key] = list(out.get(key) or []) + list(overlay[key])

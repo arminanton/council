@@ -466,12 +466,12 @@ def _safe_kill(pid: int) -> None:
         if pgid > 0 and pgid != os.getpgrp():
             os.killpg(pgid, signal.SIGKILL)
             return
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
+    except (ProcessLookupError, PermissionError, OSError) as exc:
+        logger.debug("runstore: process-group kill skipped for pid %s: %s", pid, exc)
     try:
         os.kill(pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
+    except (ProcessLookupError, PermissionError, OSError) as exc:
+        logger.debug("runstore: pid kill skipped for pid %s: %s", pid, exc)
 
 
 # --------------------------------------------------------------------------- #
