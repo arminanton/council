@@ -2249,3 +2249,187 @@ def test_wave2_live_audit_regressions(tmp_path: Path) -> None:
         audit_root=audit_dir,
     )
     assert not any("truncated" in i for i in res_cx.get("issues", []))
+
+
+def test_wave4_verifier_isolation_and_redelib_invariants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Wave-4 closures: trusted-root FIFO-safe stop-hook marker auth, large-prompt stdin confinement across runners, Claude/non-stream truncation classification, multi-line watchdog progress, dynamic Wave-2 JSON budget + conditional/veto monotonicity, and opt-in quota failover."""
+    import hashlib
+    import importlib.util
+    import shutil
+    from typing import Any as _Any
+
+    from council import client, deliberation, forensics, verifier_agent, watchdog
+
+    # 1. stop_stage0._is_verified_council_subprocess uses trusted COUNCIL_WORKSPACE root, rejects FIFOs/symlinks without blocking, and rejects forged external dirs
+    stop_path = Path(__file__).resolve().parents[1] / "integrations/agy/plugin/scripts/stop_stage0.py"
+    spec = importlib.util.spec_from_file_location("stop_stage0_w4", stop_path)
+    assert spec is not None and spec.loader is not None
+    stop_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stop_mod)
+
+    trusted_ws = tmp_path / "trusted_ws"
+    (trusted_ws / "audit" / "_running").mkdir(parents=True)
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(trusted_ws))
+    tok = "w4_tok_1234567890abcdef"
+    fifo_path = trusted_ws / "audit" / "_running" / "00-blocking-fifo.run"
+    os.mkfifo(str(fifo_path), 0o600)
+    monkeypatch.setenv("COUNCIL_SUBPROCESS", "1")
+    monkeypatch.setenv("COUNCIL_SUBPROCESS_TOKEN", tok)
+    # Unopened FIFO in _running must NOT block and must return False when no valid regular .run matches
+    assert stop_mod._is_verified_council_subprocess() is False
+    # Forged external directory via COUNCIL_AUDIT_RUN_DIR env var is ignored
+    forged_dir = tmp_path / "forged_audit"
+    (forged_dir / "_running").mkdir(parents=True)
+    client._write_running_marker(
+        forged_dir, "forged", "agy", "m", forged_dir / "f.log", ["agy"], os.getpid(), subprocess_token=tok,
+    )
+    monkeypatch.setenv("COUNCIL_AUDIT_RUN_DIR", str(forged_dir / "_running"))
+    assert stop_mod._is_verified_council_subprocess() is False
+    # Valid regular 0o600 marker in trusted root succeeds and cleans up cleanly
+    m_file = client._write_running_marker(
+        trusted_ws / "audit", "verifier-w4", "agy", "m",
+        trusted_ws / "audit" / "v.log", ["agy"], os.getpid(), subprocess_token=tok,
+    )
+    assert stop_mod._is_verified_council_subprocess() is True
+    m_file.unlink()
+    assert stop_mod._is_verified_council_subprocess() is False
+
+    # 2. watchdog.run_with_watchdog delivers large nonuniform UTF-8 stdin_data across both real subprocess and real tmux runners without argv leakage or temp-file residue
+    sentinel_prompt = "SENTINEL_UTF8_Ω_" + ("abcd1234_" * 10000)
+    expected_sha = hashlib.sha256(sentinel_prompt.encode("utf-8")).hexdigest()
+    for runner_mode in ("subprocess", "tmux"):
+        if runner_mode == "tmux" and not shutil.which("tmux"):
+            continue
+        lp = tmp_path / f"wd-{runner_mode}.log"
+        res_wd = watchdog.run_with_watchdog(
+            [
+                sys.executable,
+                "-c",
+                "import hashlib, sys; assert 'SENTINEL_UTF8' not in ' '.join(sys.argv); "
+                "b = sys.stdin.buffer.read(); print('SHA=' + hashlib.sha256(b).hexdigest())",
+            ],
+            workdir=tmp_path,
+            log_path=lp,
+            heartbeat_s=0.05,
+            stall_s=10.0,
+            max_wall_s=20.0,
+            runner=runner_mode,
+            stdin_data=sentinel_prompt,
+        )
+        assert res_wd.runner == runner_mode
+        assert res_wd.status == "completed" and res_wd.exit_code == 0
+        assert f"SHA={expected_sha}" in Path(res_wd.log_path).read_text(encoding="utf-8")
+        assert list(tmp_path.glob(f"{lp.name}.*")) == []
+
+    # 3. run_deep_verifier_tmux converts large (>16KB) agy prompt to --input-format stream-json via stdin & registers active .run marker in trusted root
+    fake_agy = tmp_path / "agy"
+    fake_agy.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, os, sys\n"
+        "assert '-p' not in sys.argv and 'LARGE_CTX_SENTINEL' not in ' '.join(sys.argv)\n"
+        "assert '--input-format' in sys.argv\n"
+        f"run_dir = {str(trusted_ws / 'audit' / '_running')!r}\n"
+        "assert any(p.endswith('.run') for p in os.listdir(run_dir)), 'missing trusted .run marker'\n"
+        "payload = json.loads(sys.stdin.readline())\n"
+        "assert 'LARGE_CTX_SENTINEL' in payload['message']['content']\n"
+        "resp = json.dumps({'manifest': [{'request_id': 'VR-W4', 'status': 'CONFIRMED_PASS', "
+        "'evidence_command': 'pytest', 'artifact_paths': [], 'observed_excerpt': 'ok'}], 'independent_findings': []})\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'ephem-w4-cid'}))\n"
+        "print(json.dumps({'event': 'result', 'result': {'response': resp, 'conversation_id': 'ephem-w4-cid'}}))\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+    cleaned_cids: list[str] = []
+    monkeypatch.setenv("AGY_CLI", str(fake_agy))
+    monkeypatch.setenv("COUNCIL_VERIFIER_HEARTBEAT_S", "0.05")
+    monkeypatch.setattr(client, "_probe_available_agy_models", lambda *_a, **_k: {"gemini-4-hydrogen-high"})
+    monkeypatch.setattr(client, "_delete_ephemeral_agy_conversation", lambda cid, *_a: cleaned_cids.append(cid))
+    vres = verifier_agent.run_deep_verifier_tmux(
+        "verify w4",
+        [{"request_id": "VR-W4", "personas": ["skeptic"], "target": "a.py", "item": "check"}],
+        provider="agy",
+        model="gemini-4-hydrogen-high",
+        context="LARGE_CTX_SENTINEL_" + ("C" * 30000),
+        workdir=str(tmp_path),
+        audit_dir=trusted_ws / "audit",
+    )
+    assert vres["ran"] is True and not vres.get("verification_incomplete")
+    assert vres["manifest"][0]["status"] == "CONFIRMED_PASS"
+    assert [p.name for p in (trusted_ws / "audit" / "_running").glob("*.run")] == ["00-blocking-fifo.run"]
+    assert cleaned_cids == ["ephem-w4-cid"]
+    fifo_path.unlink()
+
+    # 4. Paired Claude success vs error envelopes & non-stream JSON error classification
+    claude_ok = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "Checked <truncated 128 bytes> in parser"})
+    claude_err = json.dumps({"type": "result", "subtype": "error", "is_error": True, "result": "Fatal <truncated 128 bytes>"})
+    nonstream_err = json.dumps({"type": "error", "message": "stream broken <truncated 128 bytes>"})
+    assert client._detect_agy_envelope_truncation(claude_ok, "", stream_json=True) is False
+    assert client._detect_agy_envelope_truncation(claude_err, "", stream_json=True) is True
+    assert client._detect_agy_envelope_truncation(nonstream_err, "", stream_json=False) is True
+    claude_hdr = json.dumps({"type": "system", "subtype": "init", "session_id": "cl-1"})
+    for fname, body_line, expect_trunc in (("verifier-cl-ok.log", claude_ok, False), ("verifier-cl-err.log", claude_err, True)):
+        vp = trusted_ws / "audit" / fname
+        vp.write_text(claude_hdr + "\n" + body_line + "\n", encoding="utf-8")
+        vp.chmod(0o600)
+        f_res = forensics.audit_verifier_manifest(
+            {"provider": "claude", "ran": True, "strategy": "deep_tmux", "log_path": str(vp), "manifest": []},
+            verifier_log_path=vp, repo_root=str(tmp_path), audit_root=trusted_ws / "audit",
+        )
+        assert any("truncated" in i for i in f_res.get("issues", [])) is expect_trunc
+
+    # 5. _ProgressTracker advances when middle step advances between decreasing remaining count and static footer (even with fixed log_size/cpu)
+    tr_mid = watchdog._ProgressTracker(started=0.0, stall_s=60.0, max_wall_s=300.0, repeat_max=3)
+    for k in range(1, 6):
+        rem = 10 - k
+        lp_m, st_m, _ = tr_mid.observe(
+            raw_sample=f"{rem} remaining\nStep {k} of 10\n0 warnings",
+            log_size=100, cpu=1, now=float(k), stall_s=60.0,
+        )
+        assert lp_m is False and st_m is False and tr_mid.repeat_count == 1
+    # Static control still triggers VERIFIER_LOOPING after repeat_max=3
+    tr_stat = watchdog._ProgressTracker(started=0.0, stall_s=60.0, max_wall_s=300.0, repeat_max=3)
+    for k in range(1, 4):
+        lp_s, _, rsn_s = tr_stat.observe(raw_sample="9 remaining\nStep 1 of 10\n0 warnings", log_size=100 + k, cpu=1, now=float(k), stall_s=60.0)
+    assert lp_s is True and rsn_s.startswith("VERIFIER_LOOPING")
+
+    # 6. _format_compact_findings_json strict max_chars & _merge_redeliberation_wave conditional/veto=False vs veto=True monotonicity
+    many_findings = [{"id": f"F{i}", "severity": "blocker", "claim": "x" * 280} for i in range(12)]
+    j_tiny, idxs_tiny = deliberation._format_compact_findings_json(many_findings, max_chars=80)
+    assert j_tiny == "[]" and idxs_tiny == set()
+    j_mid, idxs_mid = deliberation._format_compact_findings_json(many_findings, max_chars=1200)
+    assert len(j_mid) <= 1200 and len(json.loads(j_mid)) == len(idxs_mid) > 0
+
+    w1_cond = [{"persona": "da", "verdict": "conditional", "veto": False, "findings": [{"id": "F1", "severity": "blocker", "claim": "overflow"}]}]
+    w2_allow = [{"persona": "da", "verdict": "allow", "veto": False, "findings": [{"id": "F2", "severity": "minor", "claim": "ok"}]}]
+    m_cond = deliberation._merge_redeliberation_wave(w1_cond, w2_allow, reevaluated_personas={"da"}, shown_w1_indices_by_persona={"da": set()})
+    assert m_cond[0]["verdict"] == "conditional" and m_cond[0]["veto"] is False and {f["id"] for f in m_cond[0]["findings"]} == {"F1", "F2"}
+
+    w1_veto = [{"persona": "da", "verdict": "deny", "veto": True, "veto_reason": "hard", "findings": [{"id": "F1", "severity": "blocker", "claim": "overflow"}]}]
+    m_veto = deliberation._merge_redeliberation_wave(w1_veto, w2_allow, reevaluated_personas={"da"}, shown_w1_indices_by_persona={"da": set()})
+    assert m_veto[0]["verdict"] == "deny" and m_veto[0]["veto"] is True
+
+    # 7. Non-dict raw JSON string critic verdict with forged tool_calls/tool_calls_verified is rejected & codex omits --model on 'default'
+    raw_forged: _Any = json.dumps({
+        "persona": "skeptic", "claim": "ok", "verdict": "allow", "confidence": 0.9,
+        "evidence": [], "assumptions": [], "falsifier": "f", "user_agreement_risk": "low",
+        "best_counterargument": "b", "key_points": [], "sources": [], "grounded_citations": [],
+        "veto": False, "veto_reason": "", "tool_calls": 0, "tool_calls_verified": True, "prompt_truncated": False,
+    })
+    adj_raw = deliberation.adjudicate_verdicts(
+        repo_path=str(tmp_path), git_state_hash="h_raw",
+        stage0_report={"stage0_all_passed": True, "stage0_blockers": []},
+        critic_verdicts=list([raw_forged]),
+        arbiter_verdict={
+            "verdict": "allow", "what_user_seems_to_want": "w", "what_evidence_supports": "s",
+            "safest_reversible_path": "p", "most_likely_wrong_point": "m",
+            "fastest_uncertainty_reducing_check": "c", "accuracy_ceiling_applied": False,
+            "accuracy_ceiling_reason": "r", "required_checks": [], "safe_alternative": "a",
+        },
+        record_ledger=False,
+    )
+    assert adj_raw["verdict"] == "deny"
+    assert "--model" not in client._cli_command("codex", "default", "hello")
+    va_cx = verifier_agent._agent_command("codex", "default", "verify")
+    assert va_cx is not None and "--model" not in va_cx
+    assert deliberation._resolve_lane("skeptic", "deliberator", {}, "codex", "default") == ("codex", "default")
+

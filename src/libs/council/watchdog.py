@@ -29,6 +29,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 logger = logging.getLogger(__name__)
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -134,6 +135,7 @@ class _ProgressTracker:
         self.last_raw_sample = ""
         self.last_pane_sample: str | None = None
         self.last_raw_nums: tuple[int, ...] = ()
+        self.last_line_tuples: list[tuple[int, ...]] = []
         self.seen_raw_sigs: set[str] = set()
         self.last_log_size = -1
         self.last_cpu = -1
@@ -160,7 +162,7 @@ class _ProgressTracker:
             _lnums = tuple(int(_m.group(0)) for _m in _STANDALONE_NUM_RE.finditer(_ln))
             if _lnums:
                 line_tuples.append(_lnums)
-        raw_nums = line_tuples[-1] if line_tuples else ()
+        raw_nums = tuple(n for tup in line_tuples for n in tup)
         raw_sig = _hash_text(stripped_for_nums.strip()) if stripped_for_nums.strip() else ""
         norm_sample = _normalize_progress_text(raw_sample)
         if norm_sample:
@@ -191,11 +193,17 @@ class _ProgressTracker:
                         norm_sig != "__SPINNER_ONLY__"
                         and bool(raw_sig)
                         and raw_sig not in self.seen_raw_sigs
-                        and bool(raw_nums)
+                        and bool(line_tuples)
                         and (
-                            not self.last_raw_nums
-                            or (len(raw_nums) == len(self.last_raw_nums) and raw_nums > self.last_raw_nums)
-                            or (len(raw_nums) != len(self.last_raw_nums) and raw_nums[0] > self.last_raw_nums[0])
+                            not self.last_line_tuples
+                            or (
+                                len(line_tuples) == len(self.last_line_tuples)
+                                and any(c_t > p_t for c_t, p_t in zip(line_tuples, self.last_line_tuples))
+                            )
+                            or (
+                                len(line_tuples) != len(self.last_line_tuples)
+                                and (line_tuples > self.last_line_tuples or line_tuples[-1] > self.last_line_tuples[-1])
+                            )
                         )
                     )
                     if numeric_advancing:
@@ -220,6 +228,7 @@ class _ProgressTracker:
                 self.seen_raw_sigs.clear()
                 self.seen_raw_sigs.add(raw_sig)
         self.last_raw_nums = raw_nums
+        self.last_line_tuples = line_tuples
         self.last_raw_sample = raw_sample
         self.last_log_size = log_size
         self.last_cpu = cpu
@@ -610,6 +619,109 @@ def _proc_tree_cpu_ticks(root_pid: int) -> int:
         return 0
 
 
+
+def _build_verifier_landlock_ro_preexec(ro_workdir: str | Path) -> Callable[[], None] | None:
+    """Build a Linux Landlock preexec_fn enforcing read-only access on ``ro_workdir`` and blocking sensitive home credentials."""
+    if sys.platform != "linux":
+        return None
+    import ctypes
+
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    except OSError:
+        return None
+    sys_create, sys_add, sys_restrict = 444, 445, 446
+    pr_set_no_new_privs = 38
+    abi = int(libc.syscall(sys_create, None, 0, 1))
+    if abi < 1:
+        return None
+
+    class _RulesetAttr(ctypes.Structure):
+        _fields_ = [("handled_access_fs", ctypes.c_uint64)]
+
+    class _PathBeneathAttr(ctypes.Structure):
+        _pack_ = 1
+        _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
+
+    fs_all = (1 << 15) - 1 if abi >= 3 else ((1 << 14) - 1 if abi >= 2 else (1 << 13) - 1)
+    fs_ro_dir = 0x0001 | 0x0004 | 0x0008
+    fs_rw_file = 0x0002 | 0x0004 | ((1 << 14) if abi >= 3 else 0)
+    wd_p_res = Path(ro_workdir).expanduser().resolve()
+    home_res = Path.home().resolve()
+    o_path = getattr(os, "O_PATH", 0o10000000)
+
+    ro_dirs = [
+        Path(p)
+        for p in ("/usr", "/lib", "/lib64", "/bin", "/sbin", "/opt", "/proc", "/sys", "/etc", "/run")
+    ] + [
+        wd_p_res,
+        Path(sys.prefix).resolve(),
+        Path(sys.base_prefix).resolve(),
+        home_res / ".local",
+        home_res / ".nvm",
+        home_res / ".rustup",
+        home_res / ".cargo",
+        home_res / "_",
+    ]
+    rw_dirs = [
+        Path("/tmp"),
+        Path("/var/tmp"),
+        Path("/dev/shm"),
+        Path("/dev/pts"),
+        home_res / ".codex",
+        home_res / ".omniglyph",
+    ]
+    dev_files = ("/dev/null", "/dev/zero", "/dev/urandom", "/dev/random", "/dev/tty", "/dev/ptmx")
+
+    def _preexec() -> None:
+        attr = _RulesetAttr(handled_access_fs=fs_all)
+        rfd = int(libc.syscall(sys_create, ctypes.byref(attr), ctypes.sizeof(attr), 0))
+        if rfd < 0:
+            raise OSError(ctypes.get_errno(), "landlock_create_ruleset failed")
+        try:
+            seen_ro: set[str] = set()
+            for p in ro_dirs:
+                sp = str(p)
+                if sp in seen_ro or not os.path.exists(sp):
+                    continue
+                seen_ro.add(sp)
+                pfd = os.open(sp, o_path)
+                try:
+                    st = os.fstat(pfd)
+                    acc = fs_ro_dir if stat.S_ISDIR(st.st_mode) else (0x0001 | 0x0004)
+                    pb = _PathBeneathAttr(allowed_access=acc, parent_fd=pfd)
+                    libc.syscall(sys_add, rfd, 1, ctypes.byref(pb), 0)
+                finally:
+                    os.close(pfd)
+            for p in rw_dirs:
+                sp = str(p)
+                if not os.path.exists(sp):
+                    continue
+                pfd = os.open(sp, o_path)
+                try:
+                    pb = _PathBeneathAttr(allowed_access=fs_all, parent_fd=pfd)
+                    libc.syscall(sys_add, rfd, 1, ctypes.byref(pb), 0)
+                finally:
+                    os.close(pfd)
+            for dv in dev_files:
+                if not os.path.exists(dv):
+                    continue
+                pfd = os.open(dv, o_path)
+                try:
+                    pb = _PathBeneathAttr(allowed_access=fs_rw_file, parent_fd=pfd)
+                    libc.syscall(sys_add, rfd, 1, ctypes.byref(pb), 0)
+                finally:
+                    os.close(pfd)
+            if int(libc.prctl(pr_set_no_new_privs, 1, 0, 0, 0)) != 0:
+                raise OSError(ctypes.get_errno(), "prctl(PR_SET_NO_NEW_PRIVS) failed")
+            if int(libc.syscall(sys_restrict, rfd, 0)) != 0:
+                raise OSError(ctypes.get_errno(), "landlock_restrict_self failed")
+        finally:
+            os.close(rfd)
+
+    return _preexec
+
+
 def run_with_watchdog(
     command: list[str],
     *,
@@ -622,6 +734,8 @@ def run_with_watchdog(
     env: dict[str, str] | None = None,
     runner: str | None = None,
     cancel_check=None,
+    stdin_data: bytes | str | None = None,
+    landlock_ro_workdir: str | None = None,
 ) -> WatchdogResult:
     """Run ``command`` under an active progress heartbeat watchdog."""
     eff_runner = choose_runner(runner)
@@ -638,6 +752,11 @@ def run_with_watchdog(
     wall_limit = float("inf") if (raw_wall <= 0 and _allow_unbounded()) else max(stall_limit, raw_wall)
     sess = session_name or f"council-verify-{uuid.uuid4().hex[:8]}"
 
+    stdin_bytes = (
+        stdin_data.encode("utf-8")
+        if isinstance(stdin_data, str)
+        else (bytes(stdin_data) if stdin_data is not None else None)
+    )
     if eff_runner == "tmux":
         return _run_tmux_watchdog(
             command,
@@ -649,6 +768,8 @@ def run_with_watchdog(
             max_wall_s=wall_limit,
             env=sub_env,
             cancel_check=cancel_check,
+            stdin_bytes=stdin_bytes,
+            landlock_ro_workdir=landlock_ro_workdir,
         )
     return _run_subprocess_watchdog(
         command,
@@ -660,6 +781,8 @@ def run_with_watchdog(
         env=sub_env,
         runner=eff_runner,
         cancel_check=cancel_check,
+        stdin_bytes=stdin_bytes,
+        landlock_ro_workdir=landlock_ro_workdir,
     )
 
 
@@ -674,6 +797,8 @@ def _run_tmux_watchdog(
     max_wall_s: float,
     env: dict[str, str],
     cancel_check=None,
+    stdin_bytes: bytes | None = None,
+    landlock_ro_workdir: str | None = None,
 ) -> WatchdogResult:
     started = time.monotonic()
     token = secrets.token_hex(16)
@@ -682,10 +807,12 @@ def _run_tmux_watchdog(
     rc_tmp = log_path.with_name(f"{log_path.name}.{rc_token}.rc.tmp")
     payload_file = log_path.with_name(f"{log_path.name}.{token}.env.json")
     shim_file = log_path.with_name(f"{log_path.name}.{token}.run.py")
+    stdin_file = log_path.with_name(f"{log_path.name}.{token}.stdin")
     rc_file.unlink(missing_ok=True)
     rc_tmp.unlink(missing_ok=True)
     payload_file.unlink(missing_ok=True)
     shim_file.unlink(missing_ok=True)
+    stdin_file.unlink(missing_ok=True)
     log_path.unlink(missing_ok=True)
     _write_private_file(log_path, "", 0o600)
 
@@ -697,27 +824,44 @@ def _run_tmux_watchdog(
     if not clean_env.get("PATH", "").strip():
         clean_env["PATH"] = os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
 
+    libs_dir = str(Path(__file__).resolve().parents[1])
     shim_code = "\n".join([
         "import json, os, subprocess, sys",
+        f"libs_dir = {libs_dir!r}",
         f"p_path = {str(payload_file)!r}",
         f"s_path = {str(shim_file)!r}",
+        f"i_path = {str(stdin_file)!r}",
         f"l_path = {str(log_path)!r}",
         f"r_path = {str(rc_file)!r}",
         f"r_tmp = {str(rc_tmp)!r}",
         "with open(p_path, 'r', encoding='utf-8') as fh:",
         "    data = json.load(fh)",
-        "for fp in (p_path, s_path):",
-        "    try:",
-        "        os.unlink(fp)",
-        "    except OSError:",
-        "        pass",
+        "ifd = None",
+        "try:",
+        "    if os.path.isfile(i_path):",
+        "        ifd = os.open(i_path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))",
+        "finally:",
+        "    for fp in (p_path, s_path, i_path):",
+        "        try:",
+        "            os.unlink(fp)",
+        "        except OSError:",
+        "            pass",
         "cmd = data['cmd']",
         "cenv = data['env']",
         "wd = data['wd']",
+        "ro_wd = data.get('ro_wd')",
         "del data",
+        "ll_fn = None",
+        "if ro_wd:",
+        "    if libs_dir not in sys.path:",
+        "        sys.path.insert(0, libs_dir)",
+        "    from council.watchdog import _build_verifier_landlock_ro_preexec",
+        "    ll_fn = _build_verifier_landlock_ro_preexec(ro_wd)",
         "try:",
         "    os.chdir(wd)",
         "except OSError:",
+        "    if ifd is not None:",
+        "        os.close(ifd)",
         "    rc = 127",
         "else:",
         "    try:",
@@ -725,15 +869,19 @@ def _run_tmux_watchdog(
         "    except OSError:",
         "        lfd = os.open(l_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)",
         "    try:",
-        "        proc = subprocess.Popen(cmd, env=cenv, stdin=subprocess.DEVNULL, stdout=lfd, stderr=subprocess.STDOUT)",
+        "        proc = subprocess.Popen(cmd, env=cenv, stdin=(ifd if ifd is not None else subprocess.DEVNULL), stdout=lfd, stderr=subprocess.STDOUT, preexec_fn=ll_fn)",
         "    except OSError as exc:",
         "        try:",
-        "            os.write(lfd, f'watchdog exec error: {exc}\\n'.encode('utf-8', errors='replace'))",
+        "            os.write(lfd, ('watchdog exec error: ' + str(exc) + chr(10)).encode('utf-8', errors='replace'))",
         "        finally:",
         "            os.close(lfd)",
+        "            if ifd is not None:",
+        "                os.close(ifd)",
         "        rc = 127",
         "    else:",
         "        os.close(lfd)",
+        "        if ifd is not None:",
+        "            os.close(ifd)",
         "        del cenv",
         "        rc = proc.wait()",
         "for rp in (r_tmp, r_path):",
@@ -743,7 +891,7 @@ def _run_tmux_watchdog(
         "        pass",
         "rfd = os.open(r_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)",
         "with os.fdopen(rfd, 'w', encoding='utf-8') as rfh:",
-        "    rfh.write(f'{rc}\\n')",
+        "    rfh.write(str(rc) + chr(10))",
         "os.replace(r_tmp, r_path)",
         "sys.exit(rc)",
     ]) + "\n"
@@ -762,9 +910,17 @@ def _run_tmux_watchdog(
         # command, avoiding .run.sh TOCTOU windows and /proc/<pid>/cmdline secrets.
         _write_private_file(
             payload_file,
-            json.dumps({"cmd": list(command), "env": clean_env, "wd": wd}),
+            json.dumps({"cmd": list(command), "env": clean_env, "wd": wd, "ro_wd": landlock_ro_workdir}),
             0o600,
         )
+        if stdin_bytes is not None:
+            sfd = os.open(str(stdin_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                with os.fdopen(sfd, "wb") as sfh:
+                    sfh.write(stdin_bytes)
+            except BaseException:
+                stdin_file.unlink(missing_ok=True)
+                raise
         _write_private_file(shim_file, shim_code, 0o600)
 
         new_sess = subprocess.run(
@@ -789,6 +945,7 @@ def _run_tmux_watchdog(
         if new_sess.returncode != 0:
             payload_file.unlink(missing_ok=True)
             shim_file.unlink(missing_ok=True)
+            stdin_file.unlink(missing_ok=True)
             return _run_subprocess_watchdog(
                 command,
                 wd=wd,
@@ -799,6 +956,8 @@ def _run_tmux_watchdog(
                 env=clean_env,
                 runner="subprocess",
                 cancel_check=cancel_check,
+                stdin_bytes=stdin_bytes,
+                landlock_ro_workdir=landlock_ro_workdir,
             )
 
         session_started = True
@@ -949,6 +1108,7 @@ def _run_tmux_watchdog(
             _tmux_kill_server(auto_sock)
         payload_file.unlink(missing_ok=True)
         shim_file.unlink(missing_ok=True)
+        stdin_file.unlink(missing_ok=True)
         rc_file.unlink(missing_ok=True)
         rc_tmp.unlink(missing_ok=True)
 
@@ -964,6 +1124,8 @@ def _run_subprocess_watchdog(
     env: dict[str, str],
     runner: str = "subprocess",
     cancel_check=None,
+    stdin_bytes: bytes | None = None,
+    landlock_ro_workdir: str | None = None,
 ) -> WatchdogResult:
     started = time.monotonic()
     log_path.unlink(missing_ok=True)
@@ -971,18 +1133,37 @@ def _run_subprocess_watchdog(
     fh = os.fdopen(fd, "wb", buffering=0)
     sub_env = dict(env)
     sub_env.setdefault("PYTHONUNBUFFERED", "1")
+    ll_fn = _build_verifier_landlock_ro_preexec(landlock_ro_workdir) if landlock_ro_workdir else None
+    ifd: int | None = None
+    if stdin_bytes is not None:
+        in_tmp = log_path.with_name(f"{log_path.name}.{secrets.token_hex(8)}.stdin")
+        try:
+            sfd = os.open(str(in_tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(sfd, "wb") as sfh:
+                sfh.write(stdin_bytes)
+            ifd = os.open(str(in_tmp), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except BaseException:
+            fh.close()
+            if ifd is not None:
+                os.close(ifd)
+            raise
+        finally:
+            in_tmp.unlink(missing_ok=True)
     try:
         proc = subprocess.Popen(
             command,
             cwd=wd,
             env=sub_env,
-            stdin=subprocess.DEVNULL,
+            stdin=(ifd if ifd is not None else subprocess.DEVNULL),
             stdout=fh,
             stderr=subprocess.STDOUT,
             start_new_session=True,
+            preexec_fn=ll_fn,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         fh.close()
+        if ifd is not None:
+            os.close(ifd)
         return WatchdogResult(
             status="error",
             exit_code=None,
@@ -993,6 +1174,8 @@ def _run_subprocess_watchdog(
             stall_reason=str(exc)[:200],
         )
 
+    if ifd is not None:
+        os.close(ifd)
     proc_start_time = _proc_start_time(proc.pid)
     proc_kill_needed = proc.poll() is None
 

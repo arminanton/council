@@ -412,7 +412,10 @@ def _resolve_lane(persona: str, kind: str, meta: dict[str, Any], default_provide
     eff_prov = prov or default_provider
     eff_default_mdl = default_model
     if (not eff_default_mdl or eff_default_mdl.strip().lower() in placeholders) and eff_prov != "offline":
-        eff_default_mdl = resolve_budget_profile_models()["arbiter" if kind == "arbiter" else "deliberator"]
+        if eff_prov.strip().lower() in {"agy", "antigravity"}:
+            eff_default_mdl = resolve_budget_profile_models()["arbiter" if kind == "arbiter" else "deliberator"]
+        else:
+            eff_default_mdl = "default"
     return (eff_prov, mdl or eff_default_mdl)
 
 
@@ -722,6 +725,8 @@ def _merge_sharded_deliberations(waves: list[list[dict[str, Any]]]) -> list[dict
 
 def _format_compact_findings_json(findings: list[Any], max_chars: int = 8000) -> tuple[str, set[int]]:
     """Serialize Wave 1 findings as valid JSON without mid-string slicing, returning `(json_str, shown_indices)`."""
+    if max_chars < 2:
+        return "[]", set()
     compact: list[Any] = []
     shown_indices: set[int] = set()
     for idx, item in enumerate(findings):
@@ -737,8 +742,8 @@ def _format_compact_findings_json(findings: list[Any], max_chars: int = 8000) ->
             "claim": str(item.get("claim") or "")[:320],
         }
         trial = json.dumps(compact + [entry], ensure_ascii=False)
-        if len(trial) > max_chars and compact:
-            break
+        if len(trial) > max_chars:
+            continue
         compact.append(entry)
         shown_indices.add(idx)
     return json.dumps(compact, ensure_ascii=False), shown_indices
@@ -781,12 +786,24 @@ def _merge_redeliberation_wave(
                 if f_sig not in w2_sigs:
                     w2_findings.append(w1_f)
                     w2_sigs.add(f_sig)
-                if str(w1_f.get("severity") or "").lower() == "blocker" and w1.get("veto"):
+                f_sev = str(w1_f.get("severity") or "").strip().lower()
+                w1_verdict = str(w1.get("verdict") or "").strip().lower()
+                if f_sev == "blocker" and (w1.get("veto") or w1_verdict == "deny"):
                     merged["veto"] = True
                     if str(merged.get("verdict") or "").lower() != "deny":
                         merged["verdict"] = "deny"
                     if not merged.get("veto_reason"):
                         merged["veto_reason"] = str(w1_f.get("claim") or w1.get("veto_reason") or "")[:300]
+                elif (
+                    f_sev in {"blocker", "critical", "high"}
+                    or bool(w1_f.get("blocking"))
+                    or w1_verdict in {"deny", "conditional"}
+                ):
+                    cur_v = str(merged.get("verdict") or "").strip().lower()
+                    if w1_verdict == "deny" and cur_v != "deny":
+                        merged["verdict"] = "deny"
+                    elif cur_v not in {"deny", "conditional"}:
+                        merged["verdict"] = "conditional"
             merged["findings"] = w2_findings
         for union_key in ("grounded_citations", "sources", "checked_and_clear"):
             combined: list[Any] = []
@@ -2884,9 +2901,15 @@ def run_council_v2(
             if os.environ.get(env_key, "").strip().lower() == "inherit":
                 raise ValueError(f"Model 'inherit' is banned in {env_key}; configure an explicit model ID.")
         eff_base_model = "" if env_model.lower() in placeholders else env_model
-        delib_model = os.environ.get("COUNCIL_DELIBERATOR_MODEL", "").strip() or eff_base_model or profile_models["deliberator"]
-        verif_model = os.environ.get("COUNCIL_VERIFIER_MODEL", "").strip() or eff_base_model or profile_models["verifier"]
-        arb_model = os.environ.get("COUNCIL_ARBITER_MODEL", "").strip() or eff_base_model or profile_models["arbiter"]
+        if not eff_base_model and model.strip().lower() not in placeholders:
+            eff_base_model = model.strip()
+        is_agy_prov = provider.strip().lower() in {"agy", "antigravity"}
+        fb_delib = profile_models["deliberator"] if is_agy_prov else "default"
+        fb_verif = profile_models["verifier"] if is_agy_prov else "default"
+        fb_arb = profile_models["arbiter"] if is_agy_prov else "default"
+        delib_model = os.environ.get("COUNCIL_DELIBERATOR_MODEL", "").strip() or eff_base_model or fb_delib
+        verif_model = os.environ.get("COUNCIL_VERIFIER_MODEL", "").strip() or eff_base_model or fb_verif
+        arb_model = os.environ.get("COUNCIL_ARBITER_MODEL", "").strip() or eff_base_model or fb_arb
 
     deadline.check("stage0")
     _phase("stage0")
@@ -2937,6 +2960,7 @@ def run_council_v2(
     _phase(f"deliberating:{provider}/{delib_model}")
     waves: list[list[dict[str, Any]]] = []
     prompt_chars_list: list[int] = []
+    built_shard_contexts: list[str] = []
     shard_coverage: dict[str, Any] = {
         "shards": 1,
         "files_covered": len(diff_files_list),
@@ -3009,6 +3033,7 @@ def run_council_v2(
                 diff_files=diff_files_list,
             )
             prompt_chars_list.append(len(s_ctx) + len(objective_or_action))
+            built_shard_contexts.append(s_ctx)
             waves.append(
                 _run_deliberators(
                     personas_list,
@@ -3070,12 +3095,68 @@ def run_council_v2(
         )
 
     failures = [d for d in deliberations if d.get("error")]
+    fb_prov = os.environ.get("COUNCIL_FALLBACK_PROVIDER", "").strip()
+    if (
+        failures
+        and len(failures) == len(deliberations)
+        and fb_prov
+        and fb_prov.lower() != provider.strip().lower()
+        and shutil.which(fb_prov)
+        and all(
+            ("RESOURCE_EXHAUSTED" in str(d.get("error")) or "Individual quota reached" in str(d.get("error")))
+            for d in failures
+        )
+    ):
+        logger.warning("Council v2.0 provider %s hit quota exhaustion; failing over to opt-in %s", provider, fb_prov)
+        provider = fb_prov
+        delib_model = "default"
+        verif_model = "default"
+        arb_model = "default"
+        reset_backend_circuit_breaker()
+        _phase(f"quota-failover:{provider}/{delib_model}")
+        if needs_sharding:
+            waves = []
+            for s_idx, s_ctx in enumerate(built_shard_contexts):
+                _phase(f"deliberating:{provider}/{delib_model}:shard-{s_idx + 1}/{len(built_shard_contexts)}")
+                waves.append(
+                    _run_deliberators(
+                        personas_list,
+                        roster,
+                        objective_or_action,
+                        context=s_ctx,
+                        provider=provider,
+                        model=delib_model,
+                        evidence_search=False,
+                        max_tokens=max_tokens,
+                        cancel_check=_ck,
+                        valid_receipt_ids=valid_receipt_ids,
+                        diff_files=diff_files_list,
+                        repo_root=env["repo_path"],
+                    )
+                )
+            deliberations = _merge_sharded_deliberations(waves)
+        else:
+            deliberations = _run_deliberators(
+                personas_list,
+                roster,
+                objective_or_action,
+                context=single_ctx,
+                provider=provider,
+                model=delib_model,
+                evidence_search=False,
+                max_tokens=max_tokens,
+                cancel_check=_ck,
+                valid_receipt_ids=valid_receipt_ids,
+                diff_files=diff_files_list,
+                repo_root=env["repo_path"],
+            )
+        failures = [d for d in deliberations if d.get("error")]
     if failures and len(failures) == len(deliberations):
         raise CouncilBackendUnavailable(
             "All Council v2.0 deliberators failed (backend unavailable): "
-            + "; ".join(str(d.get("error"))[:120] for d in failures),
+            + "; ".join(str(d.get("error"))[:160] for d in failures),
             attempts=len(failures),
-            last_error="; ".join(str(d.get("error"))[:120] for d in failures[:3]),
+            last_error="; ".join(str(d.get("error"))[:160] for d in failures[:3]),
         )
 
     reset_backend_circuit_breaker(provider)
@@ -3136,22 +3217,36 @@ def run_council_v2(
                                     valid_receipt_ids.add(mc)
                             pblock, _pq, _ps = _format_receipts(mine_receipts)
                             if pblock:
+                                hdr_tail = "\n\n[Findings for your specific concerns]\n"
+                                max_hdr_cap = max(0, max_ctx_len // 2)
                                 w1_summary = ""
                                 if needs_sharding or (d.get("findings") or []):
-                                    w1_findings_json, shown_idxs = _format_compact_findings_json(
-                                        list(d.get("findings") or []), max_chars=8000
-                                    )
-                                    shown_w1_indices_by_persona[pid] = shown_idxs
-                                    w1_summary = (
+                                    claim_cap = min(800, max(64, max_hdr_cap // 6))
+                                    w1_prefix = (
                                         "\n\n[Your Wave 1 Merged Summary Across Shards]\n"
-                                        f"Wave 1 verdict={d.get('verdict')} veto={d.get('veto')} claim={str(d.get('claim') or '')[:800]}\n"
-                                        f"Wave 1 findings={w1_findings_json}\n"
-                                        "Re-evaluate your Wave 1 verdict/veto/findings against the Stage 2 receipts below: "
+                                        f"Wave 1 verdict={d.get('verdict')} veto={d.get('veto')} claim={str(d.get('claim') or '')[:claim_cap]}\n"
+                                        "Wave 1 findings="
+                                    )
+                                    w1_suffix = (
+                                        "\nRe-evaluate your Wave 1 verdict/veto/findings against the Stage 2 receipts below: "
                                         "retain findings that remain unrefuted, and clear provisional vetoes/findings disproven by Stage 2.\n"
                                     )
-                                hdr = f"{w1_summary}\n\n[Findings for your specific concerns]\n"
+                                    wrapper_len = len(w1_prefix) + len(w1_suffix) + len(hdr_tail)
+                                    unclamped_fits = (len(redelib_base_ctx) + len(pblock) + wrapper_len + 8000) <= max_ctx_len
+                                    findings_budget = 8000 if unclamped_fits else max(0, min(8000, max_hdr_cap - wrapper_len))
+                                    if findings_budget >= 2:
+                                        w1_findings_json, shown_idxs = _format_compact_findings_json(
+                                            list(d.get("findings") or []), max_chars=findings_budget
+                                        )
+                                        shown_w1_indices_by_persona[pid] = shown_idxs
+                                        w1_summary = f"{w1_prefix}{w1_findings_json}{w1_suffix}"
+                                    else:
+                                        shown_w1_indices_by_persona[pid] = set()
+                                hdr = f"{w1_summary}{hdr_tail}"
                                 if len(redelib_base_ctx) + len(hdr) + len(pblock) > max_ctx_len:
-                                    eff_hdr = hdr[: max(0, max_ctx_len // 2)]
+                                    eff_hdr = hdr if len(hdr) <= max_hdr_cap else hdr_tail[:max_hdr_cap]
+                                    if eff_hdr != hdr and pid in shown_w1_indices_by_persona:
+                                        shown_w1_indices_by_persona[pid] = set()
                                     avail_after_hdr = max(0, max_ctx_len - len(eff_hdr))
                                     p_budget = min(len(pblock), max(avail_after_hdr // 2, min(512, avail_after_hdr)))
                                     b_budget = max(0, avail_after_hdr - p_budget)

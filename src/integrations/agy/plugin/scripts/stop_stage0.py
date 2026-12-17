@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import sys
 import time
 from datetime import datetime, timezone
@@ -461,12 +462,29 @@ def _is_verified_council_subprocess() -> bool:
         run_dir = Path(ws_base) / "audit" / "_running"
     if not run_dir.is_dir():
         return False
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    uid = os.geteuid()
     try:
-        for mf in run_dir.glob("*.run"):
+        for idx, mf in enumerate(sorted(run_dir.glob("*.run"))):
+            if idx >= 128:
+                break
             try:
-                txt = mf.read_text(encoding="utf-8", errors="replace")
+                rfd = os.open(str(mf), open_flags)
             except OSError:
                 continue
+            try:
+                rst = os.fstat(rfd)
+                if not stat.S_ISREG(rst.st_mode) or rst.st_uid != uid or (rst.st_mode & 0o022) != 0:
+                    continue
+                txt = os.read(rfd, 8192).decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            finally:
+                try:
+                    os.close(rfd)
+                except OSError as close_exc:
+                    if os.environ.get("COUNCIL_DEBUG_HOOK"):
+                        sys.stderr.write(f"stop_stage0 close warning: {close_exc}\n")
             m_tok = ""
             m_pid = 0
             for line in txt.splitlines():

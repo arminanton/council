@@ -590,7 +590,7 @@ def hermes_native_call(system: str, prompt: str, *, model: str | None = None, ma
 
 def _cli_command(provider: str, model: str, prompt: str, *, stateless: bool = True) -> list[str]:
     if provider in ("codex-cli", "codex"):
-        binary = os.environ.get("CODEX_CLI", "codex")
+        binary = os.environ.get("CODEX_CLI", "").strip() or "codex"
         cmd = [
             binary,
             "exec",
@@ -602,10 +602,10 @@ def _cli_command(provider: str, model: str, prompt: str, *, stateless: bool = Tr
             "--sandbox",
             "read-only",
             "--ephemeral",
-            "--model",
-            model,
-            prompt,
         ]
+        if model and model.strip().lower() not in {"default", "auto", "offline", "offline-same-model", "same-model"}:
+            cmd += ["--model", model]
+        cmd.append(prompt)
         return cmd
     if provider in ("copilot-cli", "copilot"):
         binary = os.environ.get("COPILOT_CLI", "copilot")
@@ -1228,11 +1228,25 @@ def _strip_model_and_tool_payloads(obj: dict[str, Any]) -> dict[str, Any] | None
         return obj
     if ev == "result" or "response" in obj:
         rm = dict(obj)
+        is_err_env = (
+            bool(rm.get("is_error"))
+            or str(rm.get("status") or "").strip().lower() == "error"
+            or str(rm.get("subtype") or "").strip().lower() in {"error", "error_during_execution"}
+        )
         if isinstance(rm.get("result"), dict):
             rc = dict(rm["result"])
-            rc.pop("response", None)
+            rc_is_err = (
+                is_err_env
+                or bool(rc.get("is_error"))
+                or str(rc.get("status") or "").strip().lower() == "error"
+            )
+            if not rc_is_err:
+                rc.pop("response", None)
             rm["result"] = rc
-        rm.pop("response", None)
+        elif isinstance(rm.get("result"), str) and not is_err_env:
+            rm.pop("result", None)
+        if not is_err_env:
+            rm.pop("response", None)
         return rm
     if ev in {"item.started", "item.updated", "item.completed"} and isinstance(obj.get("item"), dict):
         rm_cx = dict(obj)
@@ -1261,11 +1275,16 @@ def _detect_agy_envelope_truncation(raw_text: str, raw_stderr: str, *, stream_js
             try:
                 obj = json.loads(stripped)
                 if isinstance(obj, dict):
-                    if "response" in obj or isinstance(obj.get("result"), dict):
-                        meta = _strip_model_and_tool_payloads(obj)
-                        return bool(meta and _BINARY_TRUNC_RE.search(json.dumps(meta, ensure_ascii=False)))
-                    if any(k in obj for k in ("claim", "verdict", "findings", "what_evidence_supports")):
+                    if (
+                        any(k in obj for k in ("claim", "verdict", "findings", "what_evidence_supports"))
+                        and "event" not in obj
+                        and "type" not in obj
+                        and "response" not in obj
+                        and "result" not in obj
+                    ):
                         return False
+                    meta = _strip_model_and_tool_payloads(obj)
+                    return bool(meta and _BINARY_TRUNC_RE.search(json.dumps(meta, ensure_ascii=False)))
             except (ValueError, TypeError) as exc:
                 logger.debug("non-stream json truncation check fallback: %s", exc)
         # For plain-text responses wrapping a JSON block, scan text outside the JSON block
@@ -1454,6 +1473,9 @@ async def cli_call(
         fmt_idx = command.index("--output-format")
         if fmt_idx + 1 < len(command) and command[fmt_idx + 1] == "text":
             command[fmt_idx + 1] = "json"
+    elif is_codex and len(full_prompt.encode("utf-8")) > _agy_argv_max_bytes() and command and command[-1] == full_prompt:
+        command = [*command[:-1], "-"]
+        stdin_payload = full_prompt.encode("utf-8")
     if not shutil.which(command[0]):
         raise FileNotFoundError(f"Council provider executable not found for {provider}: {command[0]}")
     # Default: 300s wall-clock cap. Reject <=0 / NaN / Inf unless COUNCIL_ALLOW_UNBOUNDED=1.
@@ -1648,17 +1670,34 @@ async def cli_call(
                         ephem_cid,
                         command[0] if command else "",
                     )
+            err_dec = bytes(stderr_buf).decode(errors="replace")
+            priority_lines = [
+                ln.strip()[:240]
+                for ln in err_dec.splitlines()
+                if ln.strip()
+                and not ln.lstrip().startswith("[omniglyph]")
+                and (
+                    "AGY_ERROR:" in ln
+                    or "RESOURCE_EXHAUSTED" in ln
+                    or "Individual quota reached" in ln
+                    or ln.lstrip().lower().startswith("error:")
+                )
+            ]
+            err_head = (" | ".join(priority_lines[-2:]) + " | ") if priority_lines else ""
             raise RuntimeError(
                 f"Council provider {provider} failed with code {rc}: "
-                f"{bytes(stderr_buf).decode(errors='replace')[-2000:]} "
+                f"{err_head}{err_dec[-1500:]} "
                 f"(full log: {log_path})"
             )
         raw_text = bytes(stdout_buf).decode(errors="replace").strip()
         raw_stderr = bytes(stderr_buf).decode(errors="replace")
-        prompt_truncated = (
-            _detect_agy_envelope_truncation(raw_text, raw_stderr, stream_json=used_stream_output)
-            if is_agy
-            else bool(_BINARY_TRUNC_RE.search(raw_stderr))
+        is_stream_fmt = bool(
+            used_stream_output
+            or (is_codex and "--json" in command)
+            or (prov_low in {"claude", "claude-cli", "claude-code"} and "stream-json" in command)
+        )
+        prompt_truncated = _detect_agy_envelope_truncation(
+            raw_text, raw_stderr, stream_json=is_stream_fmt
         )
         if prompt_truncated:
             logger.error("Detected binary-level <truncated N bytes> marker in %s run %s", provider, run_id)

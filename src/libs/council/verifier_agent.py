@@ -254,6 +254,32 @@ def _verifier_prompt(question: str, brief: list[str], context: str = "") -> str:
     )
 
 
+
+def _verifier_argv_max_bytes() -> int:
+    raw = os.environ.get("COUNCIL_VERIFIER_ARGV_MAX_BYTES", "16384").strip()
+    try:
+        return max(64, int(raw))
+    except ValueError:
+        return 16384
+
+
+def _linux_bwrap_userns_restricted() -> bool:
+    import sys as _sys
+
+    if _sys.platform != "linux":
+        return False
+    for sysctl_path, blocked_val in (
+        ("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "1"),
+        ("/proc/sys/kernel/unprivileged_userns_clone", "0"),
+    ):
+        try:
+            if Path(sysctl_path).read_text(encoding="utf-8").strip() == blocked_val:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _agent_command(provider: str, model: str, prompt: str) -> list[str] | None:
     """Build the tool-ENABLED agent command for a verification run.
 
@@ -291,10 +317,13 @@ def _agent_command(provider: str, model: str, prompt: str) -> list[str] | None:
         cmd += ["-p", prompt]
         return cmd
     if p in {"codex", "codex-cli"}:
-        binary = os.environ.get("CODEX_CLI", "codex")
+        binary = os.environ.get("CODEX_CLI", "").strip() or "codex"
         # codex read-only sandbox already permits reads; --json emits structured JSONL tool records.
-        return [binary, "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only",
-                "--ephemeral", "--model", model, prompt]
+        cmd_cx = [binary, "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral"]
+        if model and model.strip().lower() not in {"default", "auto", "offline", "offline-same-model", "same-model"}:
+            cmd_cx += ["--model", model]
+        cmd_cx.append(prompt)
+        return cmd_cx
     if p in {"agy", "antigravity"}:
         from .config import resolve_budget_profile_models
 
@@ -350,47 +379,79 @@ async def _run_agent_async(
         _is_truthy_env,
         _resolve_live_agy_command_model,
         _scrubbed_cli_env,
+        _write_running_marker,
     )
-    if (provider or "").strip().lower() in {"agy", "antigravity"}:
-        command = _resolve_live_agy_command_model(list(command))
+    prov_norm = (provider or "").strip().lower()
+    exec_cmd = list(command)
+    if prov_norm in {"agy", "antigravity"}:
+        exec_cmd = _resolve_live_agy_command_model(exec_cmd)
+    stdin_payload: bytes | None = None
+    if exec_cmd and len(exec_cmd[-1].encode("utf-8")) > _verifier_argv_max_bytes():
+        raw_prompt = exec_cmd[-1]
+        if prov_norm in {"agy", "antigravity"} and len(exec_cmd) >= 2 and exec_cmd[-2] == "-p":
+            exec_cmd = [*exec_cmd[:-2], "--input-format", "stream-json"]
+            stdin_payload = (
+                json.dumps({"event": "user", "message": {"content": raw_prompt}}, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+        elif prov_norm in {"codex", "codex-cli"}:
+            exec_cmd = [*exec_cmd[:-1], "-"]
+            stdin_payload = raw_prompt.encode("utf-8")
 
     run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-verifier-{uuid.uuid4().hex[:8]}"
     log_path = audit_dir / f"run-{run_id}.log"
+    cmd_summary = (
+        f"{' '.join(exec_cmd)} <STDIN>"
+        if stdin_payload is not None
+        else f"{' '.join(exec_cmd[:-1])} <PROMPT len={len(exec_cmd[-1]) if exec_cmd else 0}>"
+    )
     try:
         log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         log_fh = os.fdopen(log_fd, "wb", buffering=0)
         log_fh.write(
-            (f"# council VERIFIER run {run_id}\n# command: {' '.join(command[:-1])} "
-             f"<PROMPT len={len(command[-1])}>\n# timeout: {timeout}s\n"
-             f"# ---- output ----\n").encode("utf-8", "replace")
+            f"# council VERIFIER run {run_id}\n# command: {cmd_summary}\n# timeout: {timeout}s\n# ---- output ----\n".encode(
+                "utf-8", "replace"
+            )
         )
     except Exception:
         log_fh = None
 
+    (audit_dir / "_running").mkdir(parents=True, exist_ok=True)
     sub_env = _scrubbed_cli_env(provider)
-
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *command,
-            cwd=workdir or None,
-            env=sub_env,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
-    except Exception:
-        if log_fh:
-            try:
-                log_fh.close()
-            except OSError as close_exc:
-                logging.getLogger(__name__).debug("verifier log_fh close failed: %s", close_exc)
-        raise
-    if run_state is not None:
-        run_state.add_child_pid(proc.pid)
+    marker_cmd = [*exec_cmd, "<stdin>"] if stdin_payload is not None else exec_cmd
+    marker = _write_running_marker(
+        audit_dir,
+        run_id,
+        provider or "verifier",
+        "verifier",
+        log_path,
+        marker_cmd,
+        os.getpid(),
+        subprocess_token=sub_env.get("COUNCIL_SUBPROCESS_TOKEN", ""),
+    )
+    proc = None
     try:
         try:
-            out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            proc = await asyncio.create_subprocess_exec(
+                *exec_cmd,
+                cwd=workdir or None,
+                env=sub_env,
+                stdin=asyncio.subprocess.PIPE if stdin_payload is not None else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+        except Exception:
+            marker.unlink(missing_ok=True)
+            if log_fh:
+                try:
+                    log_fh.close()
+                except OSError as close_exc:
+                    logging.getLogger(__name__).debug("verifier log_fh close failed: %s", close_exc)
+            raise
+        if run_state is not None:
+            run_state.add_child_pid(proc.pid)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(stdin_payload), timeout=timeout)
         except asyncio.TimeoutError:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -408,7 +469,8 @@ async def _run_agent_async(
                     logging.getLogger(__name__).debug("verifier timeout log write failed: %s", log_exc)
             return "", 124
     finally:
-        if run_state is not None:
+        marker.unlink(missing_ok=True)
+        if proc is not None and run_state is not None:
             run_state.discard_child_pid(proc.pid)
     text = (out or b"").decode("utf-8", "replace")
     if log_fh:
@@ -1428,16 +1490,58 @@ def run_deep_verifier_tmux(
     if raw_max_wall <= 0 and os.environ.get("COUNCIL_ALLOW_UNBOUNDED", "").strip().lower() not in {"1", "true", "yes"}:
         raise ValueError("COUNCIL_VERIFIER_MAX_WALL_S must be > 0 unless COUNCIL_ALLOW_UNBOUNDED=1")
 
-    wres = run_with_watchdog(
-        command,
-        workdir=wd,
-        log_path=log_path,
-        heartbeat_s=_env_float("COUNCIL_VERIFIER_HEARTBEAT_S", 20.0),
-        stall_s=_env_float("COUNCIL_VERIFIER_STALL_S", 120.0),
-        max_wall_s=raw_max_wall,
-        env=_scrubbed_cli_env(eff_provider),
-        cancel_check=cancel_check,
+    from .client import _write_running_marker
+    from .watchdog import _build_verifier_landlock_ro_preexec
+
+    sub_env = _scrubbed_cli_env(eff_provider)
+    exec_cmd = list(command)
+    stdin_payload: bytes | None = None
+    ro_sandbox_wd: str | None = None
+    if eff_provider in {"codex", "codex-cli"} and _linux_bwrap_userns_restricted() and _build_verifier_landlock_ro_preexec(wd) is not None:
+        if "--sandbox" in exec_cmd:
+            sbx_idx = exec_cmd.index("--sandbox")
+            del exec_cmd[sbx_idx : min(len(exec_cmd), sbx_idx + 2)]
+        if "--dangerously-bypass-approvals-and-sandbox" not in exec_cmd:
+            ins_at = 2 if len(exec_cmd) >= 2 and exec_cmd[1] == "exec" else 1
+            exec_cmd.insert(ins_at, "--dangerously-bypass-approvals-and-sandbox")
+        ro_sandbox_wd = wd
+    if len(prompt.encode("utf-8")) > _verifier_argv_max_bytes():
+        if eff_provider in {"agy", "antigravity"} and len(exec_cmd) >= 2 and exec_cmd[-2] == "-p":
+            exec_cmd = [*exec_cmd[:-2], "--input-format", "stream-json"]
+            stdin_payload = (
+                json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+        elif eff_provider in {"codex", "codex-cli"} and exec_cmd and exec_cmd[-1] == prompt:
+            exec_cmd = [*exec_cmd[:-1], "-"]
+            stdin_payload = prompt.encode("utf-8")
+    (audit_dir / "_running").mkdir(parents=True, exist_ok=True)
+    v_run_id = log_path.stem
+    marker_cmd = [*exec_cmd, "<stdin>"] if stdin_payload is not None else exec_cmd
+    v_marker = _write_running_marker(
+        audit_dir,
+        v_run_id,
+        eff_provider,
+        model or "verifier",
+        log_path,
+        marker_cmd,
+        os.getpid(),
+        subprocess_token=sub_env.get("COUNCIL_SUBPROCESS_TOKEN", ""),
     )
+    try:
+        wres = run_with_watchdog(
+            exec_cmd,
+            workdir=wd,
+            log_path=log_path,
+            heartbeat_s=_env_float("COUNCIL_VERIFIER_HEARTBEAT_S", 20.0),
+            stall_s=_env_float("COUNCIL_VERIFIER_STALL_S", 120.0),
+            max_wall_s=raw_max_wall,
+            env=sub_env,
+            cancel_check=cancel_check,
+            stdin_data=stdin_payload,
+            landlock_ro_workdir=ro_sandbox_wd,
+        )
+    finally:
+        v_marker.unlink(missing_ok=True)
     out["log_path"] = wres.log_path
     out["watchdog"] = {
         "status": wres.status,
