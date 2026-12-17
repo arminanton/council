@@ -1676,6 +1676,8 @@ def _git_porcelain_snapshot(repo_wd: str | None) -> str | None:
                 path_part = ln[3:].strip().strip('"').replace("\\", "/")
                 if ln.startswith("?? ") and (
                     path_part.rstrip("/") in {".pytest_cache", "__pycache__", ".mypy_cache", ".ruff_cache"}
+                    or os.path.basename(path_part) == ".coverage"
+                    or os.path.basename(path_part).startswith(".coverage.")
                     or any(f"/{ed}" in f"/{path_part}" for ed in ephemeral_dirs)
                 ):
                     continue

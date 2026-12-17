@@ -370,7 +370,8 @@ class RunStore:
         status: str | None = None,
     ) -> None:
         with self._lock:
-            if st.status == "cancelled" and status != "cancelled":
+            cur_st = self._runs.get(st.key)
+            if (st.status == "cancelled" or (cur_st is not None and cur_st is not st)) and status != "cancelled":
                 return
             st.result = result
             st.error = error

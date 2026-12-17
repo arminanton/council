@@ -6,5 +6,5 @@ provider: copilot-cli
 model: claude-opus-4.7
 mode: standard
 audit_dir: audit
-max_parallel: 1
+max_parallel: 6
 panels_default: truth

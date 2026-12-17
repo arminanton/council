@@ -2044,10 +2044,11 @@ def test_track1_release_hardening_regressions(tmp_path: Path, monkeypatch: pytes
     and cross-shard finding ID deduplication."""
     from council import client, deliberation, dossier, forensics, prompts, watchdog
 
-    # 1. Transient x509 / TLS / Eligibility check errors are retried automatically
-    assert client._is_transient_backend_error(
+    # 1. Permanent PKI/x509/eligibility errors fail closed immediately while transport 503/EOF errors retry
+    assert not client._is_transient_backend_error(
         RuntimeError("Eligibility check failed: tls: failed to verify certificate: x509: certificate signed by unknown authority")
     )
+    assert client._is_transient_backend_error(RuntimeError("503 service unavailable: connection reset by peer"))
 
     # 2. Critics quoting `<truncated N bytes>` inside agent_response / result never trip binary truncation
     ndjson_quote = "\n".join([
@@ -2106,3 +2107,119 @@ def test_track1_release_hardening_regressions(tmp_path: Path, monkeypatch: pytes
     ])
     fids = [f["id"] for f in merged_w[0]["findings"]]
     assert fids == ["PM-01", "S2-PM-01"]
+
+
+def test_wave2_live_audit_regressions(tmp_path: Path) -> None:
+    import json
+    from council import client, deliberation, forensics, watchdog
+
+    # 1. Codex JSONL tool-call counting & deduplication across item.started / item.completed
+    codex_lines = "\n".join([
+        json.dumps({"type": "item.started", "item": {"id": "t1", "type": "command_execution"}}),
+        json.dumps({"type": "item.completed", "item": {"id": "t1", "type": "command_execution"}}),
+        json.dumps({"type": "item.completed", "item": {"id": "t2", "type": "future_custom_tool"}}),
+        json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "ok"}}),
+    ])
+    saw_jsonl, parsed_txt, tc = client._parse_codex_jsonl_stream(codex_lines)
+    assert saw_jsonl is True
+    assert parsed_txt == "ok"
+    assert tc == 2
+
+    # 2. forensics.audit_verifier_manifest catches user_input truncation while ignoring tool output
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    audit_dir = tmp_path / "audit"
+    audit_dir.mkdir(mode=0o700)
+    vlog_ok = audit_dir / "verifier-clean.log"
+    vlog_ok.write_text(
+        "# council verifier\n"
+        + json.dumps({
+            "event": "step_update",
+            "step_update": {"step_type": "tool", "tool_info": {"output": "quoted <truncated 64 bytes> in test"}},
+        })
+        + "\n"
+        + json.dumps({"event": "result", "result": {"response": "{\"manifest\":[]}"}})
+        + "\n",
+        encoding="utf-8",
+    )
+    vlog_ok.chmod(0o600)
+    res_ok = forensics.audit_verifier_manifest(
+        {"ran": True, "strategy": "deep_tmux", "manifest": []},
+        verifier_log_path=vlog_ok,
+        repo_root=str(repo_dir),
+        audit_root=audit_dir,
+    )
+    assert not any("truncated" in i for i in res_ok.get("issues", []))
+
+    vlog_bad = audit_dir / "verifier-trunc.log"
+    vlog_bad.write_text(
+        "# council verifier\n"
+        + json.dumps({
+            "event": "step_update",
+            "step_update": {"step_type": "user_input", "text": "prompt <truncated 512 bytes>"},
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    vlog_bad.chmod(0o600)
+    res_bad = forensics.audit_verifier_manifest(
+        {"ran": True, "strategy": "deep_tmux", "manifest": []},
+        verifier_log_path=vlog_bad,
+        repo_root=str(repo_dir),
+        audit_root=audit_dir,
+    )
+    assert any("truncated" in i for i in res_bad.get("issues", []))
+
+    # 3. _ProgressTracker rejects retry/error counters as numeric progress while accepting step_index
+    tr = watchdog._ProgressTracker(started=0.0, stall_s=60.0, max_wall_s=300.0, repeat_max=3)
+    tr.observe(raw_sample="Error: connection failed retry 1", log_size=100, cpu=1, now=1.0, stall_s=60.0)
+    tr.observe(raw_sample="Error: connection failed retry 2", log_size=130, cpu=2, now=2.0, stall_s=60.0)
+    _, _, reason_err = tr.observe(raw_sample="Error: connection failed retry 3", log_size=160, cpu=3, now=3.0, stall_s=60.0)
+    assert tr.repeat_count >= 3 or reason_err == "VERIFIER_LOOPING"
+
+    tr2 = watchdog._ProgressTracker(started=0.0, stall_s=60.0, max_wall_s=300.0, repeat_max=3)
+    tr2.observe(raw_sample='{"step_index":10,"state":"DONE"}', log_size=100, cpu=1, now=1.0, stall_s=60.0)
+    tr2.observe(raw_sample='{"step_index":11,"state":"DONE"}', log_size=200, cpu=2, now=2.0, stall_s=60.0)
+    tr2.observe(raw_sample='{"step_index":12,"state":"DONE"}', log_size=300, cpu=3, now=3.0, stall_s=60.0)
+    assert tr2.repeat_count == 1
+
+    # 4. adjudicate_verdicts strips forged tool_calls / tool_calls_verified from non-dict raw JSON strings
+    adj = deliberation.adjudicate_verdicts(
+        repo_path=str(repo_dir),
+        git_state_hash="h1",
+        stage0_report={"stage0_all_passed": True, "stage0_blockers": []},
+        critic_verdicts=[
+            {
+                "persona": "skeptic", "claim": "ok", "verdict": "allow", "confidence": 0.9,
+                "evidence": [], "assumptions": [], "falsifier": "f", "user_agreement_risk": "low",
+                "best_counterargument": "b", "key_points": [], "sources": [], "grounded_citations": [],
+                "veto": False, "veto_reason": "",
+            }
+        ],
+        arbiter_verdict={
+            "verdict": "allow", "what_user_seems_to_want": "w", "what_evidence_supports": "s",
+            "safest_reversible_path": "p", "most_likely_wrong_point": "m",
+            "fastest_uncertainty_reducing_check": "c", "accuracy_ceiling_applied": False,
+            "accuracy_ceiling_reason": "r", "required_checks": [], "safe_alternative": "a",
+        },
+        record_ledger=False,
+    )
+    assert adj["verdict"] == "deny"
+
+    # 5. _merge_redeliberation_wave clears shown Wave 1 findings retracted by Wave 2 while preserving unshown overflow findings
+    w1 = [{
+        "persona": "sec",
+        "verdict": "deny",
+        "veto": True,
+        "veto_reason": "two issues",
+        "findings": [
+            {"id": "F-SHOWN", "severity": "blocker", "claim": "disproven"},
+            {"id": "F-OVERFLOW", "severity": "blocker", "claim": "never shown"},
+        ],
+    }]
+    w2 = [{"persona": "sec", "verdict": "allow", "veto": False, "veto_reason": "", "findings": []}]
+    merged = deliberation._merge_redeliberation_wave(
+        w1, w2, reevaluated_personas={"sec"}, shown_w1_ids_by_persona={"sec": {"F-SHOWN"}},
+    )
+    assert [f["id"] for f in merged[0]["findings"]] == ["F-OVERFLOW"]
+    assert merged[0]["veto"] is True and merged[0]["verdict"] == "deny"

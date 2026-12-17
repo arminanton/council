@@ -671,7 +671,7 @@ def install_into_agy(
             agy_cli = (
                 os.environ.get("AGY_CLI", "").strip()
                 or _shutil.which("agy")
-                or (str(local_agy_wrap) if local_agy_wrap.exists() else "")
+                or (str(local_agy_wrap) if (local_agy_wrap.is_file() and os.access(local_agy_wrap, os.X_OK)) else "")
                 or agy_bin
                 or str(Path.home() / ".local" / "bin" / "agy-bin")
             )

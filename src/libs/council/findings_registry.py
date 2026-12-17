@@ -338,7 +338,7 @@ def record_findings_from_adjudication(
                 init_findings_table(conn)
                 conn.execute(
                     f"UPDATE findings_registry SET status='FIXED', decision_adr_id=?, commit_sha=?, updated_at=? "
-                    f"WHERE project_root=? AND status IN ('OPEN', 'FIX_REQUIRED') "
+                    f"WHERE project_root=? AND status = 'OPEN' "
                     f"AND file_path != '' AND file_path IN ({placeholders}){excl_clause}",
                     (decision_id, clean_sha, datetime.now(UTC).isoformat(), project_root, *norm_touched, *extra_params),
                 )

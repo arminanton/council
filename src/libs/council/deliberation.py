@@ -696,10 +696,16 @@ def _merge_sharded_deliberations(waves: list[list[dict[str, Any]]]) -> list[dict
                     if lk == "findings" and isinstance(item, dict):
                         raw_fid = str(item.get("id") or "").strip()
                         if raw_fid:
-                            if raw_fid in seen_finding_ids:
+                            cand_fid = raw_fid
+                            if cand_fid in seen_finding_ids:
                                 eff_item = dict(item)
-                                eff_item["id"] = f"S{r_idx}-{raw_fid}"
-                            seen_finding_ids.add(str(eff_item.get("id") or raw_fid))
+                                cand_fid = f"S{r_idx}-{raw_fid}"
+                                dup_n = 2
+                                while cand_fid in seen_finding_ids:
+                                    cand_fid = f"S{r_idx}-{raw_fid}-{dup_n}"
+                                    dup_n += 1
+                                eff_item["id"] = cand_fid
+                            seen_finding_ids.add(cand_fid)
                     ik = json.dumps(eff_item, sort_keys=True, ensure_ascii=False, default=str) if isinstance(eff_item, (dict, list)) else str(eff_item)
                     if ik not in seen_keys:
                         seen_keys.add(ik)
@@ -714,13 +720,39 @@ def _merge_sharded_deliberations(waves: list[list[dict[str, Any]]]) -> list[dict
     return merged
 
 
+def _format_compact_findings_json(findings: list[Any], max_chars: int = 8000) -> tuple[str, set[str]]:
+    """Serialize Wave 1 findings as valid JSON without mid-string slicing, returning `(json_str, shown_ids)`."""
+    compact: list[Any] = []
+    shown_ids: set[str] = set()
+    for item in findings:
+        if not isinstance(item, dict):
+            continue
+        fid = str(item.get("id") or "").strip()
+        entry = {
+            "id": fid,
+            "severity": item.get("severity", ""),
+            "category": item.get("category", ""),
+            "file": item.get("file", ""),
+            "line": item.get("line", 0),
+            "claim": str(item.get("claim") or "")[:320],
+        }
+        trial = json.dumps(compact + [entry], ensure_ascii=False)
+        if len(trial) > max_chars and compact:
+            break
+        compact.append(entry)
+        if fid:
+            shown_ids.add(fid)
+    return json.dumps(compact, ensure_ascii=False), shown_ids
+
+
 def _merge_redeliberation_wave(
     wave1: list[dict[str, Any]],
     wave2: list[dict[str, Any]],
     *,
     reevaluated_personas: set[str],
+    shown_w1_ids_by_persona: dict[str, set[str]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Merge Stage 2 re-deliberation (Wave 2) over Wave 1 so Stage 2 disproof can clear provisional vetoes."""
+    """Merge Stage 2 re-deliberation (Wave 2) over Wave 1, preserving any overflow Wave 1 findings omitted from the Wave 2 prompt."""
     w2_by_persona: dict[str, dict[str, Any]] = {}
     for rec in wave2:
         if isinstance(rec, dict):
@@ -735,6 +767,23 @@ def _merge_redeliberation_wave(
             out.append(w1)
             continue
         merged = dict(w2)
+        if shown_w1_ids_by_persona is not None and pid in shown_w1_ids_by_persona:
+            shown_ids = shown_w1_ids_by_persona[pid]
+            w2_findings = list(w2.get("findings") or [])
+            w2_fids = {str(f.get("id") or "").strip() for f in w2_findings if isinstance(f, dict) and f.get("id")}
+            for w1_f in (w1.get("findings") or []):
+                if not isinstance(w1_f, dict):
+                    continue
+                fid1 = str(w1_f.get("id") or "").strip()
+                if fid1 and fid1 not in shown_ids and fid1 not in w2_fids:
+                    w2_findings.append(w1_f)
+                    if str(w1_f.get("severity") or "").lower() == "blocker" and w1.get("veto"):
+                        merged["veto"] = True
+                        if merged.get("verdict") == "allow":
+                            merged["verdict"] = "deny"
+                        if not merged.get("veto_reason"):
+                            merged["veto_reason"] = str(w1.get("veto_reason") or w1_f.get("claim") or "")[:300]
+            merged["findings"] = w2_findings
         for union_key in ("grounded_citations", "sources", "checked_and_clear"):
             combined: list[Any] = []
             seen_u: set[str] = set()
@@ -3059,6 +3108,7 @@ def run_council_v2(
                             valid_receipt_ids.add(s_cid)
                 if verifier_result.get("ran") and verifier_result.get("findings"):
                     ctx_by_persona: dict[str, str] = {}
+                    shown_w1_ids_by_persona: dict[str, set[str]] = {}
                     max_ctx_len = max(1_000, prompt_budget - len(objective_or_action) - 128)
                     for d in deliberations:
                         pid = str(d.get("persona") or d.get("role") or "")
@@ -3083,8 +3133,11 @@ def run_council_v2(
                             pblock, _pq, _ps = _format_receipts(mine_receipts)
                             if pblock:
                                 w1_summary = ""
-                                if needs_sharding:
-                                    w1_findings_json = json.dumps(d.get("findings") or [], ensure_ascii=False)[:2500]
+                                if needs_sharding or (d.get("findings") or []):
+                                    w1_findings_json, shown_ids = _format_compact_findings_json(
+                                        list(d.get("findings") or []), max_chars=8000
+                                    )
+                                    shown_w1_ids_by_persona[pid] = shown_ids
                                     w1_summary = (
                                         "\n\n[Your Wave 1 Merged Summary Across Shards]\n"
                                         f"Wave 1 verdict={d.get('verdict')} veto={d.get('veto')} claim={str(d.get('claim') or '')[:800]}\n"
@@ -3127,6 +3180,7 @@ def run_council_v2(
                             wave1_deliberations,
                             redelib,
                             reevaluated_personas=set(ctx_by_persona),
+                            shown_w1_ids_by_persona=shown_w1_ids_by_persona,
                         )
             else:
                 verifier_result = {
@@ -3169,7 +3223,10 @@ def run_council_v2(
         }
 
     reset_backend_circuit_breaker(provider)
-    deadline.check("forensics")
+    try:
+        deadline.check("forensics")
+    except TimeoutError as _dl_exc:
+        logger.warning("%s; continuing post-Stage-2 forensics synthesis", _dl_exc)
     _phase("forensics")
     raw_v_log = verifier_result.get("log_path") if isinstance(verifier_result, dict) else None
     v_log_path = str(raw_v_log) if raw_v_log is not None else None
@@ -3182,7 +3239,10 @@ def run_council_v2(
     )
     critic_session_audits = forensics_res["critic_session_audits"]
 
-    deadline.check("stage3")
+    try:
+        deadline.check("stage3")
+    except TimeoutError as _dl_exc:
+        logger.warning("%s; continuing post-Stage-2 arbiter synthesis", _dl_exc)
     _phase(f"arbiter:{provider}/{arb_model}")
     arb_persona = str((env.get("arbiter_brief") or {}).get("persona") or "arbiter")
     arb_meta = roster.personas.get(arb_persona, {}) if hasattr(roster, "personas") else {}
@@ -4132,6 +4192,9 @@ def adjudicate_verdicts(
             diff_files=set(diff_files) if diff_files else None,
             repo_root=eff_repo,
         )
+        for _untrusted_k in ("tool_calls", "tool_calls_verified"):
+            coerced_d.pop(_untrusted_k, None)
+        coerced_d["prompt_truncated"] = False
         if isinstance(item, dict):
             if "tool_calls" in item:
                 coerced_d["tool_calls"] = item["tool_calls"]
@@ -4139,9 +4202,6 @@ def adjudicate_verdicts(
                 coerced_d["tool_calls_verified"] = bool(item["tool_calls_verified"])
             if "prompt_truncated" in item:
                 coerced_d["prompt_truncated"] = bool(item["prompt_truncated"])
-        else:
-            for _untrusted_k in ("tool_calls", "tool_calls_verified"):
-                coerced_d.pop(_untrusted_k, None)
         deliberations.append(coerced_d)
 
     if isinstance(arbiter_verdict, dict):
@@ -4153,6 +4213,9 @@ def adjudicate_verdicts(
     arb_ok = parsing.has_required(arb_parsed, arbiter=True)
     arbiter = parsing.coerce_arbiter(arb_parsed, raw_text=arb_raw, parse_ok=arb_ok)
     arbiter["model"] = str((arbiter_verdict or {}).get("model", "subagent")) if isinstance(arbiter_verdict, dict) else "subagent"
+    for _untrusted_ak in ("tool_calls", "tool_calls_verified"):
+        arbiter.pop(_untrusted_ak, None)
+    arbiter["prompt_truncated"] = False
     if isinstance(arbiter_verdict, dict):
         if "tool_calls" in arbiter_verdict:
             arbiter["tool_calls"] = arbiter_verdict["tool_calls"]
@@ -4160,10 +4223,6 @@ def adjudicate_verdicts(
             arbiter["tool_calls_verified"] = bool(arbiter_verdict["tool_calls_verified"])
         if "prompt_truncated" in arbiter_verdict:
             arbiter["prompt_truncated"] = bool(arbiter_verdict.get("prompt_truncated"))
-    else:
-        for _untrusted_ak in ("tool_calls", "tool_calls_verified"):
-            arbiter.pop(_untrusted_ak, None)
-        arbiter["prompt_truncated"] = bool(arbiter.get("prompt_truncated"))
 
     applied, ceiling_reason, cap = _enforce_accuracy_ceiling(
         deliberations,

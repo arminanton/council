@@ -883,7 +883,12 @@ def audit_verifier_manifest(
                     if not _s or _s.startswith("#"):
                         continue
                     if not _s.startswith("{"):
-                        if _BINARY_TRUNC_RE.search(_s):
+                        _sl = _s.lower()
+                        if _BINARY_TRUNC_RE.search(_s) and (
+                            _sl.startswith(("error:", "fatal:", "warning:", "prompt:", "stdin:", "envelope:", "[stderr]"))
+                            or "prompt" in _sl
+                            or "envelope" in _sl
+                        ):
                             trunc_hit = True
                             break
                         continue
@@ -896,7 +901,32 @@ def audit_verifier_manifest(
                         continue
                     if isinstance(_robj, dict):
                         _ev = str(_robj.get("event") or _robj.get("type") or "").strip()
-                        if _ev in {"init", "error", "system_message"} and _BINARY_TRUNC_RE.search(_s):
+                        if _ev == "result":
+                            _rm: dict[str, Any] = dict(_robj)
+                            if isinstance(_rm.get("result"), dict):
+                                _rc = dict(_rm["result"])
+                                _rc.pop("response", None)
+                                _rm["result"] = _rc
+                            _rm.pop("response", None)
+                            if _BINARY_TRUNC_RE.search(json.dumps(_rm, ensure_ascii=False)):
+                                trunc_hit = True
+                                break
+                            continue
+                        if _ev == "step_update":
+                            _su = _robj.get("step_update")
+                            if isinstance(_su, dict) and str(_su.get("step_type") or "").strip().lower() in {
+                                "agent_response",
+                                "planner_response",
+                                "tool",
+                            }:
+                                continue
+                        elif "response" in _robj:
+                            _rm2 = {k: v for k, v in _robj.items() if k != "response"}
+                            if _BINARY_TRUNC_RE.search(json.dumps(_rm2, ensure_ascii=False)):
+                                trunc_hit = True
+                                break
+                            continue
+                        if _BINARY_TRUNC_RE.search(_s):
                             trunc_hit = True
                             break
                 if trunc_hit:

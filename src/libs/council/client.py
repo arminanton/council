@@ -201,10 +201,6 @@ _TRANSIENT_ERROR_MARKERS = (
     "eof",
     "remote end closed",
     "backend unavailable",
-    "x509:",
-    "certificate signed by unknown authority",
-    "tls: failed to verify certificate",
-    "eligibility check failed",
 )
 
 _NON_TRANSIENT_CLI_MARKERS = (
@@ -646,8 +642,9 @@ def _cli_command(provider: str, model: str, prompt: str, *, stateless: bool = Tr
         # Never pass -y/--yolo or --skip-trust on untrusted diffs/prompts.
         return [binary, "-m", model, "-p", prompt]
     if provider.strip().lower() in ("agy", "antigravity"):
+        _env_agy = os.environ.get("AGY_CLI", "").strip()
         binary = (
-            os.environ.get("AGY_CLI", "").strip()
+            (_env_agy if (_env_agy and (shutil.which(_env_agy) or not shutil.which("agy"))) else None)
             or shutil.which("agy")
             or ("/home/ubuntu/.local/bin/agy" if os.path.exists("/home/ubuntu/.local/bin/agy") else None)
             or shutil.which("agy-bin")
@@ -879,12 +876,13 @@ def _delete_ephemeral_agy_conversation(conversation_id: str, binary: str = "") -
         except (urllib.error.URLError, urllib.error.HTTPError, http.client.HTTPException, OSError, TimeoutError, ValueError) as exc:
             logger.debug("ConversationService DeleteConversation failed for %s: %s", cid, exc)
     clean_bin = ""
-    if binary and (os.path.isfile(binary) or shutil.which(binary)):
-        if os.path.basename(binary) == "agy":
-            sib_bin = os.path.join(os.path.dirname(os.path.abspath(binary)), "agy-bin")
-            clean_bin = sib_bin if os.path.isfile(sib_bin) else binary
+    resolved_binary = (shutil.which(binary) or binary) if binary else ""
+    if resolved_binary and os.path.isfile(resolved_binary):
+        if os.path.basename(resolved_binary) == "agy":
+            sib_bin = os.path.join(os.path.dirname(os.path.abspath(resolved_binary)), "agy-bin")
+            clean_bin = sib_bin if os.path.isfile(sib_bin) else resolved_binary
         else:
-            clean_bin = binary
+            clean_bin = resolved_binary
     if not clean_bin:
         clean_bin = shutil.which("agy-bin") or shutil.which("agy") or ""
     if not clean_bin:
@@ -1125,12 +1123,18 @@ def _probe_available_agy_models(binary: str = "") -> set[str]:
     with _AGY_MODELS_LOCK:
         if _AGY_AVAILABLE_MODELS_CACHE is not None and (now - _AGY_AVAILABLE_MODELS_CACHE[0]) < 300.0:
             return set(_AGY_AVAILABLE_MODELS_CACHE[1])
-    local_agy_bin = str(Path.home() / ".local" / "bin" / "agy-bin")
-    probe_bin = shutil.which("agy-bin") or (local_agy_bin if os.path.isfile(local_agy_bin) else "")
-    if not probe_bin:
-        resolved_b = shutil.which(binary) if binary else ""
+    probe_bin = ""
+    if binary:
+        resolved_b = shutil.which(binary) or (binary if os.path.isfile(binary) else "")
         if resolved_b and os.path.basename(resolved_b) in ("agy", "agy-bin"):
-            probe_bin = resolved_b
+            if os.path.basename(resolved_b) == "agy":
+                sib_b = os.path.join(os.path.dirname(os.path.abspath(resolved_b)), "agy-bin")
+                probe_bin = sib_b if (os.path.isfile(sib_b) and os.access(sib_b, os.X_OK)) else resolved_b
+            else:
+                probe_bin = resolved_b
+    if not probe_bin:
+        local_agy_bin = str(Path.home() / ".local" / "bin" / "agy-bin")
+        probe_bin = shutil.which("agy-bin") or (local_agy_bin if os.path.isfile(local_agy_bin) else "")
     if not probe_bin or os.path.basename(probe_bin) not in ("agy", "agy-bin"):
         return set()
     models: set[str] = set()
@@ -1150,7 +1154,7 @@ def _probe_available_agy_models(binary: str = "") -> set[str]:
                 if not s or s.lower().startswith("fetching"):
                     continue
                 mid = s.split()[0].strip().lower()
-                if mid and "-" in mid:
+                if mid and re.match(r"^[a-z0-9][a-z0-9._-]*-[a-z0-9][a-z0-9._-]*$", mid):
                     models.add(mid)
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("agy models probe skipped: %s", exc)
@@ -1165,15 +1169,20 @@ def _fallback_agy_model_id(requested: str, available: set[str]) -> str:
     req_low = req.lower()
     if not available or req_low in available:
         return req
-    for tier in ("xhigh", "high", "medium", "low"):
-        if req_low.endswith(f"-{tier}") or ("neon" in req_low and tier == "xhigh") or ("orchestrator" in req_low and tier == "xhigh"):
-            cand = f"gemini-4-hydrogen-{tier}"
-            if cand in available:
-                return cand
-    for fallback in ("gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-high", "gemini-4-hydrogen-medium"):
-        if fallback in available:
-            return fallback
-    return sorted(available)[0]
+    tier_order: tuple[str, ...] = ("-xhigh", "-high", "-pro", "-medium", "-low")
+    if req_low.endswith("-low"):
+        tier_order = ("-low", "-medium", "-high", "-xhigh")
+    elif req_low.endswith("-medium"):
+        tier_order = ("-medium", "-high", "-xhigh", "-low")
+    elif req_low.endswith("-high") and "neon" not in req_low and "orchestrator" not in req_low:
+        tier_order = ("-high", "-xhigh", "-medium", "-low")
+    gem_models = sorted(m for m in available if m.startswith("gemini-"))
+    pool = gem_models or sorted(available)
+    for suffix in tier_order:
+        matches = [m for m in pool if m.endswith(suffix)]
+        if matches:
+            return matches[-1]
+    return pool[-1] if gem_models else req
 
 
 def _resolve_live_agy_command_model(command: list[str]) -> list[str]:
@@ -1238,10 +1247,18 @@ def _detect_agy_envelope_truncation(raw_text: str, raw_stderr: str, *, stream_js
             continue
         ev = str(obj.get("event") or "").strip()
         if ev == "result":
+            res_meta: dict[str, Any] = dict(obj)
+            if isinstance(res_meta.get("result"), dict):
+                rcopy = dict(res_meta["result"])
+                rcopy.pop("response", None)
+                res_meta["result"] = rcopy
+            res_meta.pop("response", None)
+            if _BINARY_TRUNC_RE.search(json.dumps(res_meta, ensure_ascii=False)):
+                return True
             continue
         if ev == "step_update":
             su = obj.get("step_update")
-            if isinstance(su, dict) and str(su.get("step_type") or "").strip().lower() in {"agent_response", "planner_response"}:
+            if isinstance(su, dict) and str(su.get("step_type") or "").strip().lower() in {"agent_response", "planner_response", "tool"}:
                 continue
         if _BINARY_TRUNC_RE.search(s):
             return True
@@ -1271,7 +1288,7 @@ def _parse_codex_jsonl_stream(raw_text: str) -> tuple[bool, str, int]:
             item = obj["item"]
             itype = str(item.get("type") or "").strip()
             iid = str(item.get("id") or "")
-            if itype in {"command_execution", "mcp_tool_call", "file_change", "web_search"}:
+            if itype and itype not in {"agent_message", "reasoning", "message", "thought"}:
                 key = iid or f"{ev_type}:{itype}:{tool_calls}"
                 if key not in seen_tool_ids:
                     seen_tool_ids.add(key)
