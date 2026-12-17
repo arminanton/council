@@ -573,19 +573,28 @@ def run_diff_scoped_static_checks(
 
     def _find_tool(name: str) -> str | None:
         exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        exe_dir_res = Path(exe_dir).resolve()
         root_res = Path(root).resolve()
-        for cand in (
+        for repo_cand in (
             os.path.join(root, ".venv", "bin", name),
             os.path.join(root, "venv", "bin", name),
-            os.path.join(exe_dir, name),
         ):
-            if os.path.isfile(cand) and os.access(cand, os.X_OK):
-                try:
-                    if not Path(cand).resolve().is_relative_to(root_res):
-                        continue
-                except OSError:
-                    continue
-                return cand
+            if os.path.lexists(repo_cand):
+                if os.path.isfile(repo_cand) and os.access(repo_cand, os.X_OK):
+                    try:
+                        if Path(repo_cand).resolve().is_relative_to(root_res):
+                            return repo_cand
+                    except OSError as exc:
+                        logger.debug("repo tool resolve skipped (%s): %s", repo_cand, exc)
+                # Fail closed when a repo-local venv binary/symlink escapes root_res
+                return None
+        own_cand = os.path.join(exe_dir, name)
+        if os.path.isfile(own_cand) and os.access(own_cand, os.X_OK):
+            try:
+                if Path(own_cand).resolve().is_relative_to(exe_dir_res):
+                    return own_cand
+            except OSError as exc:
+                logger.debug("exe_dir tool resolve skipped (%s): %s", own_cand, exc)
         return shutil.which(name)
 
     def _run_confined_static(cmd: list[str], *, tool_timeout: float) -> subprocess.CompletedProcess[str]:
@@ -723,7 +732,7 @@ def run_diff_scoped_static_checks(
                     )
                     parsed_any = False
                     for line in (proc.stdout or "").splitlines():
-                        m = re.match(r"^([^:\s]+):(\d+):\s*error:\s*(.+)$", line.strip())
+                        m = re.match(r"^([^:\s]+):(\d+)(?::\d+)?:\s*error:\s*(.+)$", line.strip())
                         if not m:
                             continue
                         parsed_any = True

@@ -155,7 +155,13 @@ def build_blind_envelope(
             manifest_lines.append(f"Full untruncated diff artifact: {full_diff_path.strip()}")
         if diff_files:
             manifest_lines.append(f"Changed files manifest ({len(diff_files)}): {', '.join(diff_files)}")
-        parts.append("[FULL DIFF ARTIFACT & FILE MANIFEST]\n" + "\n".join(manifest_lines))
+        parts.append(
+            _fence(
+                "DIFF_MANIFEST",
+                "[FULL DIFF ARTIFACT & FILE MANIFEST]\n" + "\n".join(manifest_lines),
+                n,
+            )
+        )
     if stage0_block.strip():
         parts.append(
             _fence(

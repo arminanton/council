@@ -277,8 +277,8 @@ def main(argv: list[str] | None = None) -> int:
         from . import profiles as _profiles
 
         apply = not args.dry_run
-        ghome = _profiles.resolve_gemini_home(args.gemini_home)
         try:
+            ghome = _profiles.resolve_gemini_home(args.gemini_home)
             res = _profiles.uninstall_from_agy(ghome, apply=apply)
         except ValueError as exc:
             if args.json:

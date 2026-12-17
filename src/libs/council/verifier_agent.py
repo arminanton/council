@@ -340,7 +340,15 @@ async def _run_agent_async(
     run_state=None,
 ) -> tuple[str, int]:
     """Run the verifier subprocess with a hard deadline + audit log. Returns (stdout, rc)."""
-    from .client import _scrubbed_cli_env
+    from .client import (
+        _delete_ephemeral_agy_conversation,
+        _extract_agy_json_response,
+        _is_truthy_env,
+        _resolve_live_agy_command_model,
+        _scrubbed_cli_env,
+    )
+    if (provider or "").strip().lower() in {"agy", "antigravity"}:
+        command = _resolve_live_agy_command_model(list(command))
 
     run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-verifier-{uuid.uuid4().hex[:8]}"
     log_path = audit_dir / f"run-{run_id}.log"
@@ -407,6 +415,10 @@ async def _run_agent_async(
             log_fh.close()
         except OSError as exc:
             logger.debug("verifier_agent: audit I/O error: %s", exc)
+    if (provider or "").strip().lower() in {"agy", "antigravity"} and not _is_truthy_env("COUNCIL_KEEP_AGY_SESSIONS"):
+        _, ephem_cid = _extract_agy_json_response(text)
+        if ephem_cid:
+            await asyncio.to_thread(_delete_ephemeral_agy_conversation, ephem_cid, command[0] if command else "")
     return text, proc.returncode if proc.returncode is not None else 0
 
 
@@ -1280,6 +1292,7 @@ def run_deep_verifier_tmux(
         _delete_ephemeral_agy_conversation,
         _extract_agy_json_response,
         _is_truthy_env,
+        _resolve_live_agy_command_model,
         _scrubbed_cli_env,
     )
     from .watchdog import _ensure_private_dir, run_with_watchdog
@@ -1373,6 +1386,8 @@ def run_deep_verifier_tmux(
         eff_provider = norm_provider
     out["provider"] = eff_provider
     command = _agent_command(eff_provider, model, prompt)
+    if command and eff_provider in {"agy", "antigravity"}:
+        command = _resolve_live_agy_command_model(command)
     if not command or not shutil.which(command[0]):
         err_msg = f"Structured verifier CLI binary for provider {eff_provider!r} not found on PATH"
         out["verification_incomplete"] = True

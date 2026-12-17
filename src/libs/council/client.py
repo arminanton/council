@@ -201,6 +201,10 @@ _TRANSIENT_ERROR_MARKERS = (
     "eof",
     "remote end closed",
     "backend unavailable",
+    "x509:",
+    "certificate signed by unknown authority",
+    "tls: failed to verify certificate",
+    "eligibility check failed",
 )
 
 _NON_TRANSIENT_CLI_MARKERS = (
@@ -591,9 +595,13 @@ def hermes_native_call(system: str, prompt: str, *, model: str | None = None, ma
 def _cli_command(provider: str, model: str, prompt: str, *, stateless: bool = True) -> list[str]:
     if provider in ("codex-cli", "codex"):
         binary = os.environ.get("CODEX_CLI", "codex")
-        return [
+        cmd = [
             binary,
             "exec",
+        ]
+        if stateless:
+            cmd.append("--json")
+        cmd += [
             "--skip-git-repo-check",
             "--sandbox",
             "read-only",
@@ -602,6 +610,7 @@ def _cli_command(provider: str, model: str, prompt: str, *, stateless: bool = Tr
             model,
             prompt,
         ]
+        return cmd
     if provider in ("copilot-cli", "copilot"):
         binary = os.environ.get("COPILOT_CLI", "copilot")
         # Council personas REASON from the prompt; they do not need to run tools.
@@ -869,9 +878,15 @@ def _delete_ephemeral_agy_conversation(conversation_id: str, binary: str = "") -
                 logger.debug("ConversationService DeleteConversation returned HTTP %s for %s; falling back to CLI", status, cid)
         except (urllib.error.URLError, urllib.error.HTTPError, http.client.HTTPException, OSError, TimeoutError, ValueError) as exc:
             logger.debug("ConversationService DeleteConversation failed for %s: %s", cid, exc)
-    clean_bin = (
-        binary if (binary and (os.path.isfile(binary) or shutil.which(binary))) else ""
-    ) or shutil.which("agy-bin") or shutil.which("agy")
+    clean_bin = ""
+    if binary and (os.path.isfile(binary) or shutil.which(binary)):
+        if os.path.basename(binary) == "agy":
+            sib_bin = os.path.join(os.path.dirname(os.path.abspath(binary)), "agy-bin")
+            clean_bin = sib_bin if os.path.isfile(sib_bin) else binary
+        else:
+            clean_bin = binary
+    if not clean_bin:
+        clean_bin = shutil.which("agy-bin") or shutil.which("agy") or ""
     if not clean_bin:
         return False
     try:
@@ -1099,6 +1114,175 @@ def _create_stateless_empty_workspace() -> Path:
     return ws
 
 
+_AGY_MODELS_LOCK = threading.Lock()
+_AGY_AVAILABLE_MODELS_CACHE: tuple[float, set[str]] | None = None
+
+
+def _probe_available_agy_models(binary: str = "") -> set[str]:
+    """Query `agy-bin models` once per process (5m TTL) when executing against a real agy installation."""
+    global _AGY_AVAILABLE_MODELS_CACHE
+    now = time.monotonic()
+    with _AGY_MODELS_LOCK:
+        if _AGY_AVAILABLE_MODELS_CACHE is not None and (now - _AGY_AVAILABLE_MODELS_CACHE[0]) < 300.0:
+            return set(_AGY_AVAILABLE_MODELS_CACHE[1])
+    local_agy_bin = str(Path.home() / ".local" / "bin" / "agy-bin")
+    probe_bin = shutil.which("agy-bin") or (local_agy_bin if os.path.isfile(local_agy_bin) else "")
+    if not probe_bin:
+        resolved_b = shutil.which(binary) if binary else ""
+        if resolved_b and os.path.basename(resolved_b) in ("agy", "agy-bin"):
+            probe_bin = resolved_b
+    if not probe_bin or os.path.basename(probe_bin) not in ("agy", "agy-bin"):
+        return set()
+    models: set[str] = set()
+    try:
+        proc = subprocess.run(
+            [probe_bin, "models"],
+            env=_scrubbed_cli_env("agy"),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=8.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for ln in (proc.stdout or "").splitlines():
+                s = ln.strip()
+                if not s or s.lower().startswith("fetching"):
+                    continue
+                mid = s.split()[0].strip().lower()
+                if mid and "-" in mid:
+                    models.add(mid)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("agy models probe skipped: %s", exc)
+    if models:
+        with _AGY_MODELS_LOCK:
+            _AGY_AVAILABLE_MODELS_CACHE = (now, set(models))
+    return models
+
+
+def _fallback_agy_model_id(requested: str, available: set[str]) -> str:
+    req = (requested or "").strip()
+    req_low = req.lower()
+    if not available or req_low in available:
+        return req
+    for tier in ("xhigh", "high", "medium", "low"):
+        if req_low.endswith(f"-{tier}") or ("neon" in req_low and tier == "xhigh") or ("orchestrator" in req_low and tier == "xhigh"):
+            cand = f"gemini-4-hydrogen-{tier}"
+            if cand in available:
+                return cand
+    for fallback in ("gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-high", "gemini-4-hydrogen-medium"):
+        if fallback in available:
+            return fallback
+    return sorted(available)[0]
+
+
+def _resolve_live_agy_command_model(command: list[str]) -> list[str]:
+    """Rewrite unavailable agy `--model` IDs (e.g. neon on hydrogen-only accounts) before real execution."""
+    if not command or "--model" not in command:
+        return command
+    bin_base = os.path.basename(command[0])
+    if bin_base not in ("agy", "agy-bin"):
+        return command
+    m_idx = command.index("--model")
+    if m_idx + 1 >= len(command):
+        return command
+    req_model = command[m_idx + 1]
+    avail = _probe_available_agy_models(command[0])
+    if not avail or req_model.lower() in avail:
+        return command
+    new_model = _fallback_agy_model_id(req_model, avail)
+    if new_model == req_model:
+        return command
+    logger.info("Mapping unavailable agy model %r -> %r (available: %s)", req_model, new_model, sorted(avail))
+    out = list(command)
+    out[m_idx + 1] = new_model
+    if "--effort" in out:
+        e_idx = out.index("--effort")
+        eff_val = out[e_idx + 1].lower() if e_idx + 1 < len(out) else ""
+        if not new_model.lower().endswith(f"-{eff_val}"):
+            del out[e_idx : min(len(out), e_idx + 2)]
+    return out
+
+
+def _detect_agy_envelope_truncation(raw_text: str, raw_stderr: str, *, stream_json: bool) -> bool:
+    """Detect binary `<truncated N bytes>` markers strictly in transport/envelope/tool events, never in model response text."""
+    if _BINARY_TRUNC_RE.search(raw_stderr or ""):
+        return True
+    if not raw_text:
+        return False
+    if not stream_json:
+        if raw_text.lstrip().startswith("{"):
+            try:
+                obj = json.loads(raw_text)
+                if isinstance(obj, dict) and "response" in obj:
+                    without_resp = {k: v for k, v in obj.items() if k != "response"}
+                    return bool(_BINARY_TRUNC_RE.search(json.dumps(without_resp, ensure_ascii=False)))
+            except (ValueError, TypeError) as exc:
+                logger.debug("non-stream json truncation check fallback: %s", exc)
+        return bool(_BINARY_TRUNC_RE.search(raw_text))
+    for ln in raw_text.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if not s.startswith("{"):
+            if _BINARY_TRUNC_RE.search(s):
+                return True
+            continue
+        try:
+            obj = json.loads(s)
+        except (ValueError, TypeError):
+            if _BINARY_TRUNC_RE.search(s):
+                return True
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ev = str(obj.get("event") or "").strip()
+        if ev == "result":
+            continue
+        if ev == "step_update":
+            su = obj.get("step_update")
+            if isinstance(su, dict) and str(su.get("step_type") or "").strip().lower() in {"agent_response", "planner_response"}:
+                continue
+        if _BINARY_TRUNC_RE.search(s):
+            return True
+    return False
+
+
+def _parse_codex_jsonl_stream(raw_text: str) -> tuple[bool, str, int]:
+    """Parse `codex exec --json` JSONL output into `(saw_jsonl, response_text, tool_calls)`."""
+    saw_jsonl = False
+    tool_calls = 0
+    messages: list[str] = []
+    seen_tool_ids: set[str] = set()
+    for ln in (raw_text or "").splitlines():
+        s = ln.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ev_type = str(obj.get("type") or "").strip()
+        if ev_type in {"thread.started", "turn.started", "turn.completed", "item.started", "item.completed", "error"}:
+            saw_jsonl = True
+        if ev_type in {"item.started", "item.completed"} and isinstance(obj.get("item"), dict):
+            item = obj["item"]
+            itype = str(item.get("type") or "").strip()
+            iid = str(item.get("id") or "")
+            if itype in {"command_execution", "mcp_tool_call", "file_change", "web_search"}:
+                key = iid or f"{ev_type}:{itype}:{tool_calls}"
+                if key not in seen_tool_ids:
+                    seen_tool_ids.add(key)
+                    tool_calls += 1
+            elif ev_type == "item.completed" and itype == "agent_message":
+                txt = str(item.get("text") or "").strip()
+                if txt:
+                    messages.append(txt)
+    return saw_jsonl, ("\n".join(messages) if messages else raw_text), tool_calls
+
+
 def _count_agy_stream_tool_calls(raw_text: str) -> int:
     """Count executed tool-call steps in agy stream-json output (excluding PreToolUse denials)."""
     count = 0
@@ -1154,8 +1338,16 @@ async def cli_call(
     if provider == "offline":
         return await offline_call(system, prompt, model=model, max_tokens=max_tokens)
     full_prompt = f"{system}\n\n{prompt}"
-    is_agy = provider.strip().lower() in ("agy", "antigravity")
+    prov_low = provider.strip().lower()
+    is_agy = prov_low in ("agy", "antigravity")
+    is_codex = prov_low in ("codex", "codex-cli")
     is_stateless = _STATELESS_MODE.get() if stateless is None else bool(stateless)
+    if is_stateless and prov_low == "gemini-cli":
+        raise ValueError(
+            "Stateless zero-tool isolation is not supported for provider 'gemini-cli' "
+            "(no deterministic tool-disable flag or structured tool-call telemetry); "
+            "use 'agy', 'codex', or 'copilot-cli'."
+        )
     try:
         _sig = inspect.signature(_cli_command)
         _accepts_stateless = "stateless" in _sig.parameters or any(
@@ -1168,6 +1360,8 @@ async def cli_call(
         if _accepts_stateless
         else _cli_command(provider, model, full_prompt)
     )
+    if is_agy:
+        command = _resolve_live_agy_command_model(command)
     keep_agy = _is_truthy_env("COUNCIL_KEEP_AGY_SESSIONS")
     used_stream_json = False
     used_stream_output = False
@@ -1220,6 +1414,8 @@ async def cli_call(
         stateless_ws = _create_stateless_agy_workspace() if is_agy else _create_stateless_empty_workspace()
     workdir = str(stateless_ws) if stateless_ws is not None else (os.environ.get("COUNCIL_WORKDIR") or None)
 
+    log_fh = None
+    marker: Path | None = None
     try:
         # Live-attach observability: per-run log with header + tee of stdout/stderr.
         audit_dir = _audit_root()
@@ -1408,15 +1604,29 @@ async def cli_call(
             )
         raw_text = bytes(stdout_buf).decode(errors="replace").strip()
         raw_stderr = bytes(stderr_buf).decode(errors="replace")
-        prompt_truncated = bool(_BINARY_TRUNC_RE.search(raw_text) or _BINARY_TRUNC_RE.search(raw_stderr))
+        prompt_truncated = (
+            _detect_agy_envelope_truncation(raw_text, raw_stderr, stream_json=used_stream_output)
+            if is_agy
+            else bool(_BINARY_TRUNC_RE.search(raw_stderr))
+        )
         if prompt_truncated:
             logger.error("Detected binary-level <truncated N bytes> marker in %s run %s", provider, run_id)
+        codex_text: str | None = None
         if is_agy and used_stream_output:
             tool_calls: int | None = _count_agy_stream_tool_calls(raw_text)
             tool_calls_verified = True
+        elif is_codex and "--json" in command:
+            saw_cjson, parsed_ctext, c_tcs = _parse_codex_jsonl_stream(raw_text)
+            if saw_cjson:
+                codex_text = parsed_ctext
+                tool_calls = c_tcs
+                tool_calls_verified = True
+            else:
+                tool_calls = None
+                tool_calls_verified = False
         elif (
             is_stateless
-            and provider.strip().lower() in {"copilot", "copilot-cli"}
+            and prov_low in {"copilot", "copilot-cli"}
             and "--available-tools" in command
         ):
             at_idx = command.index("--available-tools")
@@ -1438,10 +1648,10 @@ async def cli_call(
                     ephem_cid,
                     command[0] if command else "",
                 )
+        elif codex_text is not None:
+            text = codex_text
         else:
             text = raw_text
-        if not prompt_truncated and _BINARY_TRUNC_RE.search(text):
-            prompt_truncated = True
         return ModelResponse(
             text=text,
             tokens=max(1, len(text.split())),

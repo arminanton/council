@@ -1550,16 +1550,23 @@ def test_post_shard_review_five_blocker_fixes(
         else:
             seen_contexts.append(str(kwargs.get("context") or ""))
         res_d = orig_run_delibs(*args, **kwargs)
-        # Wave 1 (sharded calls before re-deliberation) emits a veto & blocker;
-        # Wave 2 (context_by_persona set) tries to drop it, testing Wave 1 survival.
+        # Wave 1 (sharded calls before re-deliberation) emits a provisional veto on res_d[0]
+        # and an unaddressed veto on res_d[1]; Wave 2 clears res_d[0] after Stage 2 receipts.
         if not kwargs.get("context_by_persona"):
             if res_d:
                 res_d[0]["veto"] = True
-                res_d[0]["veto_reason"] = "wave1 critical veto"
+                res_d[0]["veto_reason"] = "wave1 provisional veto"
+                res_d[0]["verdict"] = "deny"
                 res_d[0]["grounded_citations"] = ["m1.py:1"]
-                res_d[0]["findings"] = [{"id": "F-W1", "file": "m1.py", "category": "bug", "claim": "wave1-blocker-1", "severity": "blocker"}]
+                res_d[0]["findings"] = [{"id": "F-W1", "file": "m1.py", "category": "bug", "claim": "wave1-disproven-1", "severity": "blocker"}]
+            if len(res_d) > 1:
+                res_d[1]["veto"] = True
+                res_d[1]["veto_reason"] = "wave1 unreevaluated veto"
+                res_d[1]["grounded_citations"] = ["m2.py:1"]
+                res_d[1]["findings"] = [{"id": "F-W2", "file": "m2.py", "category": "bug", "claim": "wave1-blocker-kept", "severity": "blocker"}]
         else:
             for item_d in res_d:
+                item_d["verdict"] = "allow"
                 item_d["veto"] = False
                 item_d["veto_reason"] = ""
                 item_d["findings"] = []
@@ -1595,13 +1602,16 @@ def test_post_shard_review_five_blocker_fixes(
             ],
         },
     )
-    monkeypatch.setattr(verifier_agent, "findings_for_persona", lambda vr, _pid: vr["findings"])
+    first_persona = deliberation.prepare_blind_envelope(repo_path=str(repo), spec="p", panel="fast")["personas"][0]
+    monkeypatch.setattr(verifier_agent, "findings_for_persona", lambda vr, pid: vr["findings"] if pid == first_persona else [])
     res_sh_rd = deliberation.run_council_v2("Shard redelib test", repo_path=str(repo), panel="fast", session_id="s-sh-rd")
     assert any("Scope note: Other changed files are audited in parallel shards" in c for c in seen_contexts)
     redelib_ctxs = [c for c in seen_contexts if "[Findings for your specific concerns]" in c]
     assert redelib_ctxs and all(len(c) < 6000 for c in redelib_ctxs)
-    assert any(d.get("veto") is True and "wave1 critical veto" in str(d.get("veto_reason") or "") for d in res_sh_rd["deliberations"])
-    assert any("wave1-blocker-1" in str(f.get("claim") or "") for d in res_sh_rd["deliberations"] for f in (d.get("findings") or []))
+    by_p = {d["persona"]: d for d in res_sh_rd["deliberations"]}
+    assert by_p[first_persona].get("veto") is False
+    assert any(d.get("veto") is True and "wave1 unreevaluated veto" in str(d.get("veto_reason") or "") for d in res_sh_rd["deliberations"])
+    assert any("wave1-blocker-kept" in str(f.get("claim") or "") for d in res_sh_rd["deliberations"] for f in (d.get("findings") or []))
 
 
 def test_live_audit_d259a27_13_blocker_regressions(
@@ -1735,10 +1745,38 @@ def test_live_audit_d259a27_13_blocker_regressions(
     monkeypatch.setattr(client.shutil, "which", lambda *_a: "/usr/bin/true")
     r_cop = asyncio.run(client.cli_call("sys", "hi", provider="copilot-cli", model="gpt-5", stateless=True))
     assert r_cop.tool_calls == 0 and r_cop.tool_calls_verified is True
-    r_codex = asyncio.run(client.cli_call("sys", "hi", provider="codex", model="gpt-5.3-codex", stateless=True))
-    assert r_codex.tool_calls is None and r_codex.tool_calls_verified is False
-    r_gem = asyncio.run(client.cli_call("sys", "hi", provider="gemini-cli", model="gemini-4", stateless=True))
-    assert r_gem.tool_calls is None and r_gem.tool_calls_verified is False
+    r_codex_plain = asyncio.run(client.cli_call("sys", "hi", provider="codex", model="gpt-5.3-codex", stateless=True))
+    assert r_codex_plain.tool_calls is None and r_codex_plain.tool_calls_verified is False
+
+    async def _fake_codex_jsonl_exec(*_a: Any, **_kw: Any):
+        class _PC:
+            pid = 999998
+            returncode = 0
+            stdin = _Stdin()
+            stdout = _Stream(
+                (
+                    json.dumps({"type": "thread.started", "thread_id": "th-1"})
+                    + "\n"
+                    + json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "codex-clean"}})
+                    + "\n"
+                ).encode("utf-8")
+            )
+            stderr = _Stream(b"")
+
+            async def wait(self) -> int:
+                return 0
+
+            def kill(self) -> None:
+                return None
+
+        return _PC()
+
+    monkeypatch.setattr(client.asyncio, "create_subprocess_exec", _fake_codex_jsonl_exec)
+    r_codex_ok = asyncio.run(client.cli_call("sys", "hi", provider="codex", model="gpt-5.3-codex", stateless=True))
+    assert r_codex_ok.text == "codex-clean" and r_codex_ok.tool_calls == 0 and r_codex_ok.tool_calls_verified is True
+
+    with pytest.raises(ValueError, match="Stateless zero-tool isolation is not supported for provider 'gemini-cli'"):
+        asyncio.run(client.cli_call("sys", "hi", provider="gemini-cli", model="gemini-4", stateless=True))
 
     fa = forensics.audit_critics_and_verifier(
         deliberations=[{"persona": "skeptic", "parse_ok": True, "tool_calls": 0, "tool_calls_verified": False, "grounded_citations": ["app.py:1"]}],
@@ -1762,6 +1800,9 @@ def test_live_audit_d259a27_13_blocker_regressions(
         "pytest --pyargs evil",
         "git grep -f /tmp/pats foo",
         "git grep --file=/tmp/pats foo",
+        "git -C . grep -f /tmp/pats foo",
+        "git grep -nOsh foo",
+        "git grep --open-files-in-pager=sh foo",
         "git grep --no-index foo",
     ):
         assert verification.validate_command(bad_cmd)[0] is False, f"Expected reject: {bad_cmd}"
@@ -1995,3 +2036,73 @@ def test_live_audit_d259a27_13_blocker_regressions(
 
 
 
+
+
+def test_track1_release_hardening_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression coverage for Track 1 release blockers: x509 retry, envelope-only truncation,
+    single-line diff chunking, rename diff file precedence, monotonic numeric watchdog progress,
+    and cross-shard finding ID deduplication."""
+    from council import client, deliberation, dossier, forensics, prompts, watchdog
+
+    # 1. Transient x509 / TLS / Eligibility check errors are retried automatically
+    assert client._is_transient_backend_error(
+        RuntimeError("Eligibility check failed: tls: failed to verify certificate: x509: certificate signed by unknown authority")
+    )
+
+    # 2. Critics quoting `<truncated N bytes>` inside agent_response / result never trip binary truncation
+    ndjson_quote = "\n".join([
+        json.dumps({"event": "init", "conversation_id": "c-1"}),
+        json.dumps({
+            "event": "step_update",
+            "step_update": {"step_type": "agent_response", "text_delta": "Regex matches <truncated 128 bytes> in tests"},
+        }),
+        json.dumps({"event": "result", "result": {"conversation_id": "c-1", "status": "SUCCESS", "response": '{"claim":"<truncated 128 bytes>"}'}})
+    ])
+    assert client._detect_agy_envelope_truncation(ndjson_quote, "", stream_json=True) is False
+    ndjson_real_trunc = "\n".join([
+        json.dumps({"event": "init", "conversation_id": "c-2"}),
+        json.dumps({"event": "step_update", "step_update": {"step_type": "user_input", "text": "prompt <truncated 4096 bytes>"}}),
+    ])
+    assert client._detect_agy_envelope_truncation(ndjson_real_trunc, "", stream_json=True) is True
+
+    # 3. Single oversized diff line > max_chars is chunked below budget, and rename prefers +++ b/new
+    rename_diff = "diff --git a/old dir/a.py b/new dir/b.py\n--- a/old dir/a.py\n+++ b/new dir/b.py\n@@ -1 +1 @@\n+" + ("Z" * 5000) + "\n"
+    assert dossier._extract_diff_block_file(rename_diff) == "new dir/b.py"
+    shards = dossier.split_diff_into_shards(rename_diff, max_shard_diff_chars=1500)
+    assert len(shards) >= 3 and all(len(s["diff"]) <= 1600 for s in shards)
+
+    # 4. prompts.build_blind_envelope fences DIFF_MANIFEST with per-run nonce
+    env_txt = prompts.build_blind_envelope(
+        objective_or_spec="spec", real_diff="diff --git a/a.py b/a.py\n+x=1", stage0_block="ok",
+        diff_files=["a.py"], nonce="deadbeef",
+    )
+    assert "<<DIFF_MANIFEST deadbeef>>" in env_txt and "<<END DIFF_MANIFEST deadbeef>>" in env_txt
+
+    # 5. Watchdog _ProgressTracker allows monotonic numeric steps ("Processing item 1..20") without false VERIFIER_LOOPING
+    pt = watchdog._ProgressTracker(started=0.0, stall_s=20.0, max_wall_s=300.0, repeat_max=4)
+    for idx in range(1, 12):
+        loop, stalled, _ = pt.observe(
+            now=float(idx), raw_sample=f"Checking record {idx}", log_size=idx * 50, cpu=idx * 2, stall_s=20.0
+        )
+        assert loop is False and stalled is False
+
+    # 6. Forensics semicolon-collapsed multiline & unified-diff hunk quotes verify as minor_slip, not fabricated
+    repo_f = tmp_path / "repo_forensics"
+    repo_f.mkdir()
+    (repo_f / "d.py").write_text("try:\n    os.kill(pid, 0)\n    alive = True\nexcept OSError:\n    alive = False\n", encoding="utf-8")
+    st_semi, _ = forensics._check_quote_against_file(
+        repo_f, "d.py", 1, "try: os.kill(pid, 0); alive = True except OSError: alive = False"
+    )
+    assert st_semi == "minor_slip"
+    st_diff, _ = forensics._check_quote_against_file(
+        repo_f, "d.py", 1, "-    old_call()\n+    os.kill(pid, 0)\n+    alive = True"
+    )
+    assert st_diff == "minor_slip"
+
+    # 7. Cross-shard duplicate finding IDs are namespaced rather than colliding
+    merged_w = deliberation._merge_sharded_deliberations([
+        [{"persona": "pm", "verdict": "deny", "parse_ok": True, "findings": [{"id": "PM-01", "claim": "c1"}]}],
+        [{"persona": "pm", "verdict": "deny", "parse_ok": True, "findings": [{"id": "PM-01", "claim": "c2"}]}],
+    ])
+    fids = [f["id"] for f in merged_w[0]["findings"]]
+    assert fids == ["PM-01", "S2-PM-01"]

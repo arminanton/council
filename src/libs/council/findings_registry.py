@@ -284,7 +284,7 @@ def record_findings_from_adjudication(
         else:
             meta_s = raw_meta
         norm_f = _normalize_finding_path(str(meta_s.get("file") or ""))
-        if norm_touched_set and norm_f and norm_f not in norm_touched_set:
+        if raw_meta is None and norm_touched_set and norm_f and norm_f not in norm_touched_set:
             continue
         title = str(auto.get("problem_statement") or meta_s.get("claim") or fid)[:300]
         raw_auto_st = str(auto.get("status") or "OPEN").strip().upper()

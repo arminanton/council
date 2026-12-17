@@ -322,11 +322,11 @@ def _extract_tool_names_from_entry(entry: dict[str, Any]) -> list[str]:
 
 
 def _subagent_wait_ttl_s() -> float:
-    raw = os.environ.get("COUNCIL_SUBAGENT_WAIT_TTL_S", "60").strip()
+    raw = os.environ.get("COUNCIL_SUBAGENT_WAIT_TTL_S", "900").strip()
     try:
         return max(1.0, float(raw))
     except (TypeError, ValueError):
-        return 60.0
+        return 900.0
 
 
 def _parse_entry_ts(entry: dict[str, Any]) -> float | None:
@@ -489,11 +489,13 @@ def _is_verified_council_subprocess() -> bool:
 
 
 def _path_in_repo(raw: str, repo_p: Path) -> bool:
+    if not raw or "\x00" in raw:
+        return False
     try:
         cand = Path(raw).expanduser()
         resolved = (repo_p / cand).resolve() if not cand.is_absolute() else cand.resolve()
         return resolved.is_relative_to(repo_p)
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
@@ -615,7 +617,8 @@ def evaluate_stop(payload: dict[str, Any]) -> dict[str, str]:
         rstate_existing = None
         try:
             rstate_existing = ledger.get_round_state(repo_root, session_id=eff_sid)
-        except Exception:
+        except Exception as rs_exc:
+            print(f"the-council stop_stage0 round_state read warning: {rs_exc}", file=sys.stderr)
             rstate_existing = None
         sess_base_sha = str((rstate_existing or {}).get("base_sha") or "").strip()
         info = inspect_repo_changes(repo_root, max_commit_age_seconds=600)
@@ -652,7 +655,7 @@ def evaluate_stop(payload: dict[str, Any]) -> dict[str, str]:
                     _record_unverified_stop(
                         ledger,
                         repo_root=repo_root,
-                        git_state_hash=git_state_hash,
+                        git_state_hash=git_state_hash or "slop",
                         session_id=eff_sid,
                         reason=msg,
                         blockers=[f"slop:{h.rh_id or h.rule}" for h in blocking[:4]],
@@ -670,6 +673,27 @@ def evaluate_stop(payload: dict[str, Any]) -> dict[str, str]:
             }
 
         if not git_state_hash:
+            try:
+                eh_att, es_att = ledger.increment_stop_hook_attempts(
+                    repo_root,
+                    session_id=eff_sid,
+                    git_state_hash="empty_hash",
+                    bucket="empty_hash",
+                )
+                if eh_att > 3 or es_att > 8:
+                    msg = f"stop-hook continuation limit reached on empty git_state_hash in {repo_root}"
+                    print(f"the-council stop_stage0: {msg}; allowing stop for human review.", file=sys.stderr)
+                    _record_unverified_stop(
+                        ledger,
+                        repo_root=repo_root,
+                        git_state_hash="empty_hash",
+                        session_id=eff_sid,
+                        reason=msg,
+                        blockers=["empty_git_state_hash"],
+                    )
+                    continue
+            except Exception as eh_exc:
+                print(f"the-council stop_stage0 empty-hash counter warning: {eh_exc}", file=sys.stderr)
             return {
                 "decision": "continue",
                 "reason": f"Empty git_state_hash for {repo_root}; cannot verify Council freshness (fail-closed).",

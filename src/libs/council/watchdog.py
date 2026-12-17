@@ -89,7 +89,9 @@ _TOKEN_COUNTER_RE = re.compile(
     re.IGNORECASE,
 )
 _PROGRESS_TOKEN_RE = re.compile(
-    r"\b\d+\s*/\s*\d+\b|\b\d+(?:\.\d+)?%|\b\d+\s*(?:passed|failed|skipped|completed|done|verified|tests|files|items|checks)\b",
+    r"\b\d+\s*(?:/|of)\s*\d+\b|\b\d+(?:\.\d+)?%"
+    r"|\b(?:step|shard|round|attempt|chunk|batch|item|page|turn)s?\s+#?\d+\b"
+    r"|\b\d+\s*(?:passed|failed|skipped|completed|done|verified|tests|files|items|checks)\b",
     re.IGNORECASE,
 )
 _STANDALONE_NUM_RE = re.compile(r"(?<![A-Za-z0-9_.-])\d+(?![A-Za-z0-9_.-])")
@@ -130,6 +132,8 @@ class _ProgressTracker:
         self.repeat_max = repeat_max if repeat_max is not None else _verifier_repeat_max()
         self.last_norm_sig = ""
         self.last_raw_sample = ""
+        self.last_raw_nums: tuple[int, ...] = ()
+        self.seen_raw_sigs: set[str] = set()
         self.last_log_size = -1
         self.last_cpu = -1
         self.repeat_count = 0
@@ -138,11 +142,18 @@ class _ProgressTracker:
 
     def observe(self, *, raw_sample: str, log_size: int, cpu: int, now: float, stall_s: float) -> tuple[bool, bool, str]:
         first_tick = self.last_log_size == -1
+        log_grew = not first_tick and log_size > self.last_log_size
         io_changed = (log_size != self.last_log_size) or (raw_sample != self.last_raw_sample)
+        stripped_for_nums = _TOKEN_COUNTER_RE.sub(
+            " ",
+            _ELAPSED_RE.sub(" ", _CLOCK_TS_RE.sub(" ", _ISO_TS_RE.sub(" ", raw_sample or ""))),
+        )
+        raw_nums = tuple(int(m.group(0)) for m in _STANDALONE_NUM_RE.finditer(stripped_for_nums))
+        raw_sig = _hash_text(stripped_for_nums.strip()) if stripped_for_nums.strip() else ""
         norm_sample = _normalize_progress_text(raw_sample)
         if norm_sample:
             norm_sig = _hash_text(norm_sample)
-        elif raw_sample.strip() or (not first_tick and log_size > self.last_log_size) or (first_tick and log_size > 0):
+        elif raw_sample.strip():
             norm_sig = "__SPINNER_ONLY__"
         else:
             norm_sig = ""
@@ -164,17 +175,36 @@ class _ProgressTracker:
                         self.last_progress = now
                         self.repeat_count = 1
                 else:
-                    self.repeat_count += 1
+                    numeric_advancing = (
+                        norm_sig != "__SPINNER_ONLY__"
+                        and bool(raw_sig)
+                        and raw_sig not in self.seen_raw_sigs
+                        and bool(raw_nums)
+                        and len(raw_nums) == len(self.last_raw_nums)
+                        and raw_nums > self.last_raw_nums
+                    )
+                    if numeric_advancing:
+                        self.last_progress = now
+                        self.repeat_count = 1
+                    else:
+                        self.repeat_count += 1
+                        if log_grew and self.repeat_count < self.repeat_max:
+                            self.last_progress = now
                     self.last_norm_sig = norm_sig
-            else:
-                if not first_tick and log_size > self.last_log_size:
-                    self.last_progress = now
+            elif log_grew:
+                self.last_progress = now
         elif not first_tick and cpu > self.last_cpu:
             if (now - self.last_io_progress) < self.cpu_only_cap:
                 self.last_progress = now
             else:
                 cpu_capped = True
 
+        if raw_sig:
+            self.seen_raw_sigs.add(raw_sig)
+            if len(self.seen_raw_sigs) > 256:
+                self.seen_raw_sigs.clear()
+                self.seen_raw_sigs.add(raw_sig)
+        self.last_raw_nums = raw_nums
         self.last_raw_sample = raw_sample
         self.last_log_size = log_size
         self.last_cpu = cpu
@@ -232,16 +262,18 @@ def _interruptible_sleep(duration_s: float, *, deadline: float, cancel_check=Non
 
 
 def choose_runner(preferred: str | None = None) -> str:
-    raw = (
-        (preferred or "").strip().lower()
-        or os.environ.get("COUNCIL_VERIFIER_RUNNER", "").strip().lower()
-        or "tmux"
-    )
+    explicit = (preferred or "").strip().lower()
+    env_pref = os.environ.get("COUNCIL_VERIFIER_RUNNER", "").strip().lower()
+    raw = explicit or env_pref or "auto"
     if raw == "herdr":
         raise ValueError("Verifier runner 'herdr' is not implemented; use 'tmux', 'subprocess', or 'auto'")
     if raw not in ("tmux", "subprocess", "auto"):
         raise ValueError(f"Unsupported verifier runner {raw!r}; expected 'tmux', 'subprocess', or 'auto'")
-    if raw in ("tmux", "auto") and shutil.which("tmux"):
+    if raw == "tmux":
+        if not shutil.which("tmux"):
+            raise RuntimeError("Verifier runner 'tmux' explicitly requested, but 'tmux' is not installed on PATH")
+        return "tmux"
+    if raw == "auto" and shutil.which("tmux"):
         return "tmux"
     return "subprocess"
 
@@ -277,6 +309,39 @@ def _proc_start_time(pid: int) -> int | None:
         return None
 
 
+def _collect_proc_descendants(root_pid: int) -> list[int]:
+    if root_pid <= 0 or not os.path.isdir("/proc"):
+        return []
+    children_map: dict[int, list[int]] = {}
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            cpid = int(entry.name)
+            try:
+                st_txt = Path(f"/proc/{cpid}/stat").read_text(encoding="utf-8", errors="replace")
+                rp = st_txt.rfind(")")
+                if rp == -1:
+                    continue
+                ppid = int(st_txt[rp + 2 :].split()[1])
+                children_map.setdefault(ppid, []).append(cpid)
+            except (OSError, ValueError, IndexError):
+                continue
+    except OSError:
+        return []
+    descendants: list[int] = []
+    stack = list(children_map.get(root_pid, ()))
+    seen: set[int] = {root_pid}
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        descendants.append(cur)
+        stack.extend(children_map.get(cur, ()))
+    return descendants
+
+
 def _kill_process_tree(pid: int, *, expected_start_time: int | None = None) -> None:
     if pid <= 0:
         return
@@ -284,16 +349,34 @@ def _kill_process_tree(pid: int, *, expected_start_time: int | None = None) -> N
         cur_start = _proc_start_time(pid)
         if cur_start is None or cur_start != expected_start_time:
             return
+    descendants = _collect_proc_descendants(pid)
     try:
         pgid = os.getpgid(pid)
         if pgid > 0 and pgid != os.getpgrp():
             os.killpg(pgid, signal.SIGTERM)
-            time.sleep(0.2)
-            os.killpg(pgid, signal.SIGKILL)
         else:
             os.kill(pid, signal.SIGTERM)
-            time.sleep(0.2)
-            os.kill(pid, signal.SIGKILL)
+        for dpid in reversed(descendants):
+            try:
+                os.kill(dpid, signal.SIGTERM)
+            except OSError as exc:
+                logger.debug("SIGTERM descendant %s skipped: %s", dpid, exc)
+        time.sleep(0.2)
+        if pgid > 0 and pgid != os.getpgrp():
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError as exc:
+                logger.debug("SIGKILL pgid %s skipped: %s", pgid, exc)
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError as exc:
+                logger.debug("SIGKILL pid %s skipped: %s", pid, exc)
+        for dpid in reversed(descendants):
+            try:
+                os.kill(dpid, signal.SIGKILL)
+            except OSError as exc:
+                logger.debug("SIGKILL descendant %s skipped: %s", dpid, exc)
     except OSError:
         try:
             os.kill(pid, signal.SIGKILL)
@@ -777,8 +860,14 @@ def _run_tmux_watchdog(
             log_size = log_path.stat().st_size if log_path.is_file() else 0
             cpu = _proc_tree_cpu_ticks(pane_pid)
             raw_sample_lines = pane_txt.splitlines()[-20:]
-            if not any(ln.strip() for ln in raw_sample_lines) and log_size > 0:
-                raw_sample_lines = _read_tail(log_path, 8192).splitlines()[-20:]
+            pane_sample = "\n".join(raw_sample_lines)
+            if log_size > 0 and (
+                not any(ln.strip() for ln in raw_sample_lines)
+                or (pane_sample == tracker.last_raw_sample and log_size > tracker.last_log_size)
+            ):
+                log_lines = _read_tail(log_path, 8192).splitlines()[-20:]
+                if any(ln.strip() for ln in log_lines):
+                    raw_sample_lines = log_lines
             raw_sample = "\n".join(raw_sample_lines)
             looping, stalled, reason = tracker.observe(
                 raw_sample=raw_sample,
@@ -862,11 +951,13 @@ def _run_subprocess_watchdog(
     log_path.unlink(missing_ok=True)
     fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     fh = os.fdopen(fd, "wb", buffering=0)
+    sub_env = dict(env)
+    sub_env.setdefault("PYTHONUNBUFFERED", "1")
     try:
         proc = subprocess.Popen(
             command,
             cwd=wd,
-            env=env,
+            env=sub_env,
             stdin=subprocess.DEVNULL,
             stdout=fh,
             stderr=subprocess.STDOUT,

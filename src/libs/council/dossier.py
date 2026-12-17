@@ -305,15 +305,22 @@ def prompt_max_chars(provider: str = "agy") -> int:
 
 
 def _extract_diff_block_file(block: str) -> str:
-    for line in block.splitlines()[:10]:
+    hdr = block.splitlines()[:12]
+    for line in hdr:
         if line.startswith("+++ b/"):
-            return line[6:].strip()
+            cand = line[6:].strip()
+            if cand and cand != "/dev/null":
+                return cand
+    for line in hdr:
         if line.startswith("--- a/"):
-            return line[6:].strip()
+            cand = line[6:].strip()
+            if cand and cand != "/dev/null":
+                return cand
+    for line in hdr:
         if line.startswith("diff --git "):
-            parts = line.split()
-            if len(parts) >= 4 and parts[3].startswith("b/"):
-                return parts[3][2:]
+            m = re.match(r"^diff --git a/(.+?) b/(.+)$", line)
+            if m:
+                return m.group(2).strip()
     return ""
 
 
@@ -339,14 +346,21 @@ def _split_file_block_by_hunks(file_block: str, max_chars: int) -> list[str]:
     if not hunks:
         if len(file_block) <= max_chars:
             return [file_block]
-        # Pure binary/header block: split by lines cleanly
+        # Pure binary/header block: split by lines cleanly (and chunk oversized single lines)
+        line_cap = max(256, max_chars)
         out: list[str] = []
         buf = ""
-        for ln in lines:
-            if len(buf) + len(ln) > max_chars and buf:
-                out.append(buf)
-                buf = ""
-            buf += ln
+        for raw_ln in lines:
+            pieces_ln = (
+                [raw_ln[i : i + line_cap] for i in range(0, len(raw_ln), line_cap)]
+                if len(raw_ln) > line_cap
+                else [raw_ln]
+            )
+            for ln in pieces_ln:
+                if len(buf) + len(ln) > max_chars and buf:
+                    out.append(buf)
+                    buf = ""
+                buf += ln
         if buf:
             out.append(buf)
         return out or [file_block]
@@ -360,19 +374,30 @@ def _split_file_block_by_hunks(file_block: str, max_chars: int) -> list[str]:
             continue
         h_head = h_lines[0]
         cont_head = h_head.rstrip("\r\n") + " (shard continuation)\n"
-        body_budget = max(512, max_chars - len(header) - len(cont_head) - 16)
+        body_budget = max(256, max_chars - len(header) - len(cont_head) - 16)
         cur_chunk: list[str] = []
         cur_len = 0
         first = True
-        for bln in h_lines[1:]:
-            if cur_chunk and cur_len + len(bln) > body_budget:
-                prefix = h_head if first else cont_head
-                expanded_hunks.append(prefix + "".join(cur_chunk))
-                cur_chunk = []
-                cur_len = 0
-                first = False
-            cur_chunk.append(bln)
-            cur_len += len(bln)
+        for raw_bln in h_lines[1:]:
+            if len(raw_bln) > body_budget:
+                lead = raw_bln[0] if raw_bln[:1] in ("+", "-", " ") else ""
+                slice_w = max(64, body_budget - len(lead) - 1)
+                body_str = raw_bln[len(lead) :]
+                sub_lines = [
+                    lead + body_str[i : i + slice_w] + ("" if body_str[i : i + slice_w].endswith("\n") else "\n")
+                    for i in range(0, len(body_str), slice_w)
+                ]
+            else:
+                sub_lines = [raw_bln]
+            for bln in sub_lines:
+                if cur_chunk and cur_len + len(bln) > body_budget:
+                    prefix = h_head if first else cont_head
+                    expanded_hunks.append(prefix + "".join(cur_chunk))
+                    cur_chunk = []
+                    cur_len = 0
+                    first = False
+                cur_chunk.append(bln)
+                cur_len += len(bln)
         if cur_chunk:
             prefix = h_head if first else cont_head
             expanded_hunks.append(prefix + "".join(cur_chunk))

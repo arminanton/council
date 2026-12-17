@@ -667,10 +667,12 @@ def install_into_agy(
             if not isinstance(servers, dict):
                 servers = {}
                 mcp_data["mcpServers"] = servers
+            local_agy_wrap = Path.home() / ".local" / "bin" / "agy"
             agy_cli = (
                 os.environ.get("AGY_CLI", "").strip()
-                or agy_bin
                 or _shutil.which("agy")
+                or (str(local_agy_wrap) if local_agy_wrap.exists() else "")
+                or agy_bin
                 or str(Path.home() / ".local" / "bin" / "agy-bin")
             )
             servers["council"] = {

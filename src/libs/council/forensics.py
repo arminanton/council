@@ -187,12 +187,34 @@ def _check_quote_against_file(
     if _normalize_code_ws(q) in _normalize_code_ws(window):
         return "minor_slip", f"multiline/delimiter whitespace collapsed at {rel_file}:{line_spec}"
 
+    # Check semicolon-collapsed single-line Python paraphrases (e.g. `try: x; y except E: z`)
+    semi_norm_q = _normalize_code_ws(q.replace(";", " "))
+    if semi_norm_q and len(semi_norm_q) >= 12 and semi_norm_q in _normalize_code_ws(window):
+        return "minor_slip", f"semicolon/multiline whitespace collapsed at {rel_file}:{line_spec}"
+
     # Check whole file for off-by-N line-number slip vs truly invented quote
     full_text = "\n".join(lines)
     if q in full_text or _normalize_ws(q) in _normalize_ws(full_text):
         return "minor_slip", f"quote found elsewhere in {rel_file} (line-number off-by-N slip vs {line_spec})"
-    if _normalize_code_ws(q) in _normalize_code_ws(full_text):
+    norm_full_code = _normalize_code_ws(full_text)
+    if _normalize_code_ws(q) in norm_full_code or (semi_norm_q and len(semi_norm_q) >= 12 and semi_norm_q in norm_full_code):
         return "minor_slip", f"quote found elsewhere in {rel_file} (multiline/delimiter whitespace collapsed vs {line_spec})"
+
+    # Support unified-diff hunk quotes (`+ ...` / `- ...`): keep post-image (`+` and context) lines and match working tree
+    q_lines = q.splitlines()
+    if any(ln.lstrip().startswith(("+", "-")) for ln in q_lines):
+        post_lines = [
+            (ln[1:] if ln.startswith("+") else (ln.lstrip()[1:] if ln.lstrip().startswith("+") else ln))
+            for ln in q_lines
+            if not ln.startswith("---")
+            and not ln.startswith("+++")
+            and not ln.startswith("@@")
+            and not ln.startswith("-")
+            and not ln.lstrip().startswith("-")
+        ]
+        post_q = "\n".join(pl for pl in post_lines if pl.strip()).strip()
+        if len("".join(post_q.split())) >= 8 and _normalize_code_ws(post_q) in norm_full_code:
+            return "minor_slip", f"unified-diff quote post-image verified in {rel_file} (vs {line_spec})"
 
     # Support ellipsis-joined quotes (`...` or `\u2026`): verify ordered presence of >=6-char segments within bounded proximity
     if "..." in q or "\u2026" in q:
@@ -855,7 +877,29 @@ def audit_verifier_manifest(
             searchable_log = _normalize_ws(extracted) if extracted else ""
             try:
                 raw_log_txt = lp.read_text(encoding="utf-8", errors="replace")
-                if _BINARY_TRUNC_RE.search(raw_log_txt):
+                trunc_hit = False
+                for _rln in raw_log_txt.splitlines():
+                    _s = _rln.strip()
+                    if not _s or _s.startswith("#"):
+                        continue
+                    if not _s.startswith("{"):
+                        if _BINARY_TRUNC_RE.search(_s):
+                            trunc_hit = True
+                            break
+                        continue
+                    try:
+                        _robj = json.loads(_s)
+                    except (ValueError, TypeError):
+                        if _BINARY_TRUNC_RE.search(_s):
+                            trunc_hit = True
+                            break
+                        continue
+                    if isinstance(_robj, dict):
+                        _ev = str(_robj.get("event") or _robj.get("type") or "").strip()
+                        if _ev in {"init", "error", "system_message"} and _BINARY_TRUNC_RE.search(_s):
+                            trunc_hit = True
+                            break
+                if trunc_hit:
                     issues.append("Verifier log contains binary <truncated N bytes> marker")
             except OSError as exc:
                 logger.debug("verifier log truncation scan skipped (%s): %s", lp, exc)
@@ -1034,7 +1078,7 @@ def audit_critics_and_verifier(
             session_ok = False
             flaws.append("critic returned schema-invalid or unparseable JSON")
 
-        if d.get("prompt_truncated") or _BINARY_TRUNC_RE.search(str(d.get("claim") or "")):
+        if d.get("prompt_truncated"):
             status = "TOOL_ERROR"
             reliability = "low"
             session_ok = False

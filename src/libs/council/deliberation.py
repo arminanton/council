@@ -689,12 +689,21 @@ def _merge_sharded_deliberations(waves: list[list[dict[str, Any]]]) -> list[dict
         for lk in list_keys:
             seen_items: list[Any] = []
             seen_keys: set[str] = set()
-            for r in recs:
+            seen_finding_ids: set[str] = set()
+            for r_idx, r in enumerate(recs, 1):
                 for item in (r.get(lk) or []):
-                    ik = json.dumps(item, sort_keys=True, ensure_ascii=False, default=str) if isinstance(item, (dict, list)) else str(item)
+                    eff_item = item
+                    if lk == "findings" and isinstance(item, dict):
+                        raw_fid = str(item.get("id") or "").strip()
+                        if raw_fid:
+                            if raw_fid in seen_finding_ids:
+                                eff_item = dict(item)
+                                eff_item["id"] = f"S{r_idx}-{raw_fid}"
+                            seen_finding_ids.add(str(eff_item.get("id") or raw_fid))
+                    ik = json.dumps(eff_item, sort_keys=True, ensure_ascii=False, default=str) if isinstance(eff_item, (dict, list)) else str(eff_item)
                     if ik not in seen_keys:
                         seen_keys.add(ik)
-                        seen_items.append(item)
+                        seen_items.append(eff_item)
             base[lk] = seen_items
         base["backend_tokens"] = sum(int(r.get("backend_tokens") or 0) for r in recs)
         tcs = [r.get("tool_calls") for r in recs]
@@ -703,6 +712,46 @@ def _merge_sharded_deliberations(waves: list[list[dict[str, Any]]]) -> list[dict
         base["prompt_truncated"] = any(bool(r.get("prompt_truncated")) for r in recs)
         merged.append(base)
     return merged
+
+
+def _merge_redeliberation_wave(
+    wave1: list[dict[str, Any]],
+    wave2: list[dict[str, Any]],
+    *,
+    reevaluated_personas: set[str],
+) -> list[dict[str, Any]]:
+    """Merge Stage 2 re-deliberation (Wave 2) over Wave 1 so Stage 2 disproof can clear provisional vetoes."""
+    w2_by_persona: dict[str, dict[str, Any]] = {}
+    for rec in wave2:
+        if isinstance(rec, dict):
+            pid = str(rec.get("persona") or rec.get("role") or "")
+            if pid:
+                w2_by_persona[pid] = rec
+    out: list[dict[str, Any]] = []
+    for w1 in wave1:
+        pid = str(w1.get("persona") or w1.get("role") or "")
+        w2 = w2_by_persona.get(pid)
+        if pid not in reevaluated_personas or w2 is None or w2.get("error") or not w2.get("parse_ok", True):
+            out.append(w1)
+            continue
+        merged = dict(w2)
+        for union_key in ("grounded_citations", "sources", "checked_and_clear"):
+            combined: list[Any] = []
+            seen_u: set[str] = set()
+            for src in (w1.get(union_key) or [], w2.get(union_key) or []):
+                for it in src:
+                    k_it = json.dumps(it, sort_keys=True, ensure_ascii=False, default=str) if isinstance(it, (dict, list)) else str(it)
+                    if k_it not in seen_u:
+                        seen_u.add(k_it)
+                        combined.append(it)
+            merged[union_key] = combined
+        merged["backend_tokens"] = int(w1.get("backend_tokens") or 0) + int(w2.get("backend_tokens") or 0)
+        tc1, tc2 = w1.get("tool_calls"), w2.get("tool_calls")
+        merged["tool_calls"] = (int(tc1) + int(tc2)) if (tc1 is not None and tc2 is not None) else None
+        merged["tool_calls_verified"] = bool(w1.get("tool_calls_verified")) and bool(w2.get("tool_calls_verified"))
+        merged["prompt_truncated"] = bool(w1.get("prompt_truncated")) or bool(w2.get("prompt_truncated"))
+        out.append(merged)
+    return out
 
 
 def _run_deliberators(
@@ -1405,8 +1454,12 @@ def run_stage0_ground_truth(
             logger.debug("stage0 diff-scoped static checks skipped: %s", exc)
 
     if run_autocheck and autocheck_enabled and wd is not None and wd.is_dir() and has_substantive_code_edits(diff_files_list):
+        from . import verification as _verif_mod
+
         has_trusted_exec_receipt = any(
             r.get("trusted") is True
+            and str(r.get("status") or "").strip().lower() in {"pass", "fail"}
+            and not _verif_mod._is_trivial_verify_command(str(r.get("command") or ""))
             and _classify_receipt_category(r) in {"test", "lint", "type", "build", "vet"}
             for r in receipts
         )
@@ -2824,7 +2877,8 @@ def run_council_v2(
     prompt_budget = dossier.prompt_max_chars(provider)
     stage0_base_text = str(env.get("_stage0_block") or "")
     prior_findings_txt = str(env.get("_prior_findings_block") or "")
-    overhead_chars = len(objective_or_action) + len(stage0_base_text) + len(prior_findings_txt) + 4096
+    claim_chars = 0 if blind else len(context or "")
+    overhead_chars = len(objective_or_action) + len(stage0_base_text) + len(prior_findings_txt) + claim_chars + 8192
 
     deadline.check("stage1")
     _phase(f"deliberating:{provider}/{delib_model}")
@@ -2840,6 +2894,32 @@ def run_council_v2(
         full_diff_text.strip()
         and (len(deliberator_context) + len(objective_or_action) > prompt_budget or len(full_diff_text) + overhead_chars > prompt_budget)
     )
+    single_ctx = deliberator_context
+    if not needs_sharding and full_diff_path and full_diff_text.strip() and len(full_diff_text) > len(str(stage0_report.get("real_diff") or "")):
+        s_dossier_single = dossier.build_ground_truth_dossier(
+            repo_root=env["repo_path"],
+            diff_text=full_diff_text,
+            diff_files=diff_files_list,
+            stage0_block=stage0_base_text,
+            prior_findings_block=prior_findings_txt,
+        )
+        cand_single_ctx = prompts.build_blind_envelope(
+            objective_or_spec=objective_or_action,
+            real_diff=full_diff_text,
+            stage0_block=s_dossier_single["text"] or stage0_base_text,
+            builder_claim=context,
+            blind=blind,
+            full_diff_path=full_diff_path,
+            diff_files=diff_files_list,
+        )
+        if len(cand_single_ctx) + len(objective_or_action) > prompt_budget:
+            needs_sharding = True
+        else:
+            single_ctx = cand_single_ctx
+            deliberator_context = single_ctx
+    elif not needs_sharding and len(single_ctx) + len(objective_or_action) > prompt_budget and full_diff_text.strip():
+        needs_sharding = True
+
     if needs_sharding:
         shard_cap = max(2_000, min(85_000, max(2_000, prompt_budget - overhead_chars - 24_000)))
         shards = dossier.split_diff_into_shards(full_diff_text, max_shard_diff_chars=shard_cap)
@@ -2919,25 +2999,6 @@ def run_council_v2(
             diff_files=diff_files_list,
         )[: max(1_000, prompt_budget - len(objective_or_action) - 256)]
     else:
-        single_ctx = deliberator_context
-        if full_diff_path and full_diff_text.strip() and len(full_diff_text) > len(str(stage0_report.get("real_diff") or "")):
-            s_dossier = dossier.build_ground_truth_dossier(
-                repo_root=env["repo_path"],
-                diff_text=full_diff_text,
-                diff_files=diff_files_list,
-                stage0_block=stage0_base_text,
-                prior_findings_block=prior_findings_txt,
-            )
-            single_ctx = prompts.build_blind_envelope(
-                objective_or_spec=objective_or_action,
-                real_diff=full_diff_text,
-                stage0_block=s_dossier["text"] or stage0_base_text,
-                builder_claim=context,
-                blind=blind,
-                full_diff_path=full_diff_path,
-                diff_files=diff_files_list,
-            )
-            deliberator_context = single_ctx
         prompt_chars_list.append(len(single_ctx) + len(objective_or_action))
         redelib_base_ctx = deliberator_context
         deliberations = _run_deliberators(
@@ -3021,7 +3082,17 @@ def run_council_v2(
                                     valid_receipt_ids.add(mc)
                             pblock, _pq, _ps = _format_receipts(mine_receipts)
                             if pblock:
-                                hdr = "\n\n[Findings for your specific concerns]\n"
+                                w1_summary = ""
+                                if needs_sharding:
+                                    w1_findings_json = json.dumps(d.get("findings") or [], ensure_ascii=False)[:2500]
+                                    w1_summary = (
+                                        "\n\n[Your Wave 1 Merged Summary Across Shards]\n"
+                                        f"Wave 1 verdict={d.get('verdict')} veto={d.get('veto')} claim={str(d.get('claim') or '')[:800]}\n"
+                                        f"Wave 1 findings={w1_findings_json}\n"
+                                        "Re-evaluate your Wave 1 verdict/veto/findings against the Stage 2 receipts below: "
+                                        "retain findings that remain unrefuted, and clear provisional vetoes/findings disproven by Stage 2.\n"
+                                    )
+                                hdr = f"{w1_summary}\n\n[Findings for your specific concerns]\n"
                                 if len(redelib_base_ctx) + len(hdr) + len(pblock) > max_ctx_len:
                                     base_limit = max(
                                         512,
@@ -3036,8 +3107,9 @@ def run_council_v2(
                     if ctx_by_persona:
                         _phase(f"re-deliberating:{provider}/{delib_model}")
                         wave1_deliberations = deliberations
+                        redelib_targets = [p for p in personas_list if p in ctx_by_persona]
                         redelib = _run_deliberators(
-                            personas_list,
+                            redelib_targets or personas_list,
                             roster,
                             objective_or_action,
                             context=redelib_base_ctx,
@@ -3051,10 +3123,11 @@ def run_council_v2(
                             diff_files=diff_files_list,
                             repo_root=env["repo_path"],
                         )
-                        if needs_sharding:
-                            deliberations = _merge_sharded_deliberations([wave1_deliberations, redelib])
-                        else:
-                            deliberations = redelib
+                        deliberations = _merge_redeliberation_wave(
+                            wave1_deliberations,
+                            redelib,
+                            reevaluated_personas=set(ctx_by_persona),
+                        )
             else:
                 verifier_result = {
                     "ran": False,
@@ -4060,12 +4133,15 @@ def adjudicate_verdicts(
             repo_root=eff_repo,
         )
         if isinstance(item, dict):
-            if "tool_calls" in item and "tool_calls" not in coerced_d:
+            if "tool_calls" in item:
                 coerced_d["tool_calls"] = item["tool_calls"]
-            if "tool_calls_verified" in item and "tool_calls_verified" not in coerced_d:
+            if "tool_calls_verified" in item:
                 coerced_d["tool_calls_verified"] = bool(item["tool_calls_verified"])
-            if "prompt_truncated" in item and "prompt_truncated" not in coerced_d:
+            if "prompt_truncated" in item:
                 coerced_d["prompt_truncated"] = bool(item["prompt_truncated"])
+        else:
+            for _untrusted_k in ("tool_calls", "tool_calls_verified"):
+                coerced_d.pop(_untrusted_k, None)
         deliberations.append(coerced_d)
 
     if isinstance(arbiter_verdict, dict):
@@ -4078,12 +4154,15 @@ def adjudicate_verdicts(
     arbiter = parsing.coerce_arbiter(arb_parsed, raw_text=arb_raw, parse_ok=arb_ok)
     arbiter["model"] = str((arbiter_verdict or {}).get("model", "subagent")) if isinstance(arbiter_verdict, dict) else "subagent"
     if isinstance(arbiter_verdict, dict):
-        if "tool_calls" in arbiter_verdict and "tool_calls" not in arbiter:
+        if "tool_calls" in arbiter_verdict:
             arbiter["tool_calls"] = arbiter_verdict["tool_calls"]
-        if "tool_calls_verified" in arbiter_verdict and "tool_calls_verified" not in arbiter:
+        if "tool_calls_verified" in arbiter_verdict:
             arbiter["tool_calls_verified"] = bool(arbiter_verdict["tool_calls_verified"])
-        arbiter["prompt_truncated"] = bool(arbiter_verdict.get("prompt_truncated")) or bool(arbiter.get("prompt_truncated"))
+        if "prompt_truncated" in arbiter_verdict:
+            arbiter["prompt_truncated"] = bool(arbiter_verdict.get("prompt_truncated"))
     else:
+        for _untrusted_ak in ("tool_calls", "tool_calls_verified"):
+            arbiter.pop(_untrusted_ak, None)
         arbiter["prompt_truncated"] = bool(arbiter.get("prompt_truncated"))
 
     applied, ceiling_reason, cap = _enforce_accuracy_ceiling(
@@ -4512,7 +4591,10 @@ def adjudicate_verdicts(
                     result["round_phase"] = "ESCALATED_TO_HUMAN"
                     result["meta"]["escalation"] = "ESCALATED_TO_HUMAN"
                     result["meta"]["unclosed_blockers"] = curr_fps
-                    result["meta"]["ceo_override_reason"] = esc_reason
+                    prev_override = str(result["meta"].get("ceo_override_reason") or "").strip()
+                    result["meta"]["ceo_override_reason"] = (
+                        f"{prev_override}; {esc_reason}" if prev_override else esc_reason
+                    )
                 else:
                     result["round_phase"] = round_phase
                 result["meta"]["round_num"] = round_num

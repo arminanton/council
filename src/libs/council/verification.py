@@ -515,9 +515,21 @@ def _segment_ok(segment: str) -> tuple[bool, str]:
             for a in tokens[1:]
         ):
             return False, "git execution/config flags not allowed"
-        git_sub = next((t for t in tokens[1:] if not t.startswith("-")), "")
-        if git_sub == "grep":
-            sub_idx = tokens.index("grep", 1)
+        git_sub = ""
+        sub_idx = -1
+        _gk = 1
+        while _gk < len(tokens):
+            _gt = tokens[_gk]
+            if _gt in {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}:
+                _gk += 2
+                continue
+            if _gt.startswith("-"):
+                _gk += 1
+                continue
+            git_sub = _gt
+            sub_idx = _gk
+            break
+        if git_sub == "grep" and sub_idx >= 1:
             args_gg = tokens[sub_idx + 1 :]
             i_gg = 0
             while i_gg < len(args_gg):
@@ -675,8 +687,15 @@ def _segment_ok(segment: str) -> tuple[bool, str]:
             return False, f"{verb} subcommand not allowlisted: {sub}"
         if verb == "git" and sub == "grep":
             grep_args = tokens[k + 1 :]
-            if any(a == "-O" or (a.startswith("-O") and not a.startswith("--")) for a in grep_args):
-                return False, "git grep -O flag not allowed"
+            for a in grep_args:
+                if a == "--":
+                    break
+                if (
+                    a == "-O"
+                    or a.startswith("--open-files-in-pager")
+                    or (a.startswith("-") and not a.startswith("--") and "O" in a[1:])
+                ):
+                    return False, "git grep -O flag not allowed"
         if verb == "git" and sub == "branch":
             branch_args = tokens[k + 1 :]
             if any(
@@ -1651,7 +1670,17 @@ def _git_porcelain_snapshot(repo_wd: str | None) -> str | None:
             check=False,
         )
         if proc.returncode == 0:
-            return proc.stdout
+            ephemeral_dirs = (".pytest_cache/", "__pycache__/", ".mypy_cache/", ".ruff_cache/")
+            kept: list[str] = []
+            for ln in proc.stdout.splitlines():
+                path_part = ln[3:].strip().strip('"').replace("\\", "/")
+                if ln.startswith("?? ") and (
+                    path_part.rstrip("/") in {".pytest_cache", "__pycache__", ".mypy_cache", ".ruff_cache"}
+                    or any(f"/{ed}" in f"/{path_part}" for ed in ephemeral_dirs)
+                ):
+                    continue
+                kept.append(ln)
+            return "\n".join(kept)
     except Exception as exc:
         logger.debug("git status snapshot skipped for %s: %s", repo_wd, exc)
         return None
