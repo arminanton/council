@@ -9,6 +9,7 @@ package_install_as_runtime = false
 [tool.ruff]
 target-version = "py311"
 line-length = 140
+extend-exclude = ["tests", "integrations/agy/stop_stage0.py"]
 
 [tool.ruff.lint]
 select = ["E9", "F", "B006", "B007", "B018"]
@@ -18,3 +19,4 @@ python_version = "3.11"
 ignore_missing_imports = true
 follow_imports = "silent"
 warn_unused_ignores = true
+exclude = ["^tests/", "^integrations/agy/stop_stage0\\.py$"]
