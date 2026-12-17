@@ -310,11 +310,15 @@ def _agent_command(provider: str, model: str, prompt: str) -> list[str] | None:
             or (model if model and model.lower() not in {"default", "auto", "offline", "offline-same-model", "inherit"} else "")
             or resolve_budget_profile_models()["verifier"]
         )
+        from .client import _agy_isolation_settings_json
+
         cmd = [
             binary,
             "--disable-slash-commands",
             "--output-format",
             "stream-json",
+            "--settings",
+            _agy_isolation_settings_json(stateless=False),
             "--model",
             eff_model,
         ]
@@ -1357,7 +1361,7 @@ def run_deep_verifier_tmux(
         "and reuse Stage 0 receipts where already covered instead of blindly re-running the entire test suite.\n\n"
         f"Objective:\n<<OBJECTIVE {_nonce}>>\n{question[:1500]}\n<<END OBJECTIVE {_nonce}>>\n\n"
         f"Verification Requests:\n<<VERIFICATION_REQUESTS {_nonce}>>\n{_req_json}\n<<END VERIFICATION_REQUESTS {_nonce}>>\n\n"
-        f"Context:\n<<CONTEXT {_nonce}>>\n{context[:4000]}\n<<END CONTEXT {_nonce}>>\n\n"
+        f"Context:\n<<CONTEXT {_nonce}>>\n{context[:85000]}\n<<END CONTEXT {_nonce}>>\n\n"
         "Respond with ONLY one JSON object (copy each observed_excerpt verbatim as a contiguous substring from actual tool/command output; never elide with '...' or join separate outputs):\n"
         '{"manifest":[{"request_id":"...","status":"CONFIRMED_PASS|CONFIRMED_DEFECT|UNVERIFIABLE_WITH_REASON",'
         '"evidence_command":"...","artifact_paths":[],"observed_excerpt":"..."}],'

@@ -876,59 +876,10 @@ def audit_verifier_manifest(
             has_valid_header, extracted = _inspect_private_log(lp, provider=provider)
             searchable_log = _normalize_ws(extracted) if extracted else ""
             try:
+                from .client import _detect_agy_envelope_truncation
+
                 raw_log_txt = lp.read_text(encoding="utf-8", errors="replace")
-                trunc_hit = False
-                for _rln in raw_log_txt.splitlines():
-                    _s = _rln.strip()
-                    if not _s or _s.startswith("#"):
-                        continue
-                    if not _s.startswith("{"):
-                        _sl = _s.lower()
-                        if _BINARY_TRUNC_RE.search(_s) and (
-                            _sl.startswith(("error:", "fatal:", "warning:", "prompt:", "stdin:", "envelope:", "[stderr]"))
-                            or "prompt" in _sl
-                            or "envelope" in _sl
-                        ):
-                            trunc_hit = True
-                            break
-                        continue
-                    try:
-                        _robj = json.loads(_s)
-                    except (ValueError, TypeError):
-                        if _BINARY_TRUNC_RE.search(_s):
-                            trunc_hit = True
-                            break
-                        continue
-                    if isinstance(_robj, dict):
-                        _ev = str(_robj.get("event") or _robj.get("type") or "").strip()
-                        if _ev == "result":
-                            _rm: dict[str, Any] = dict(_robj)
-                            if isinstance(_rm.get("result"), dict):
-                                _rc = dict(_rm["result"])
-                                _rc.pop("response", None)
-                                _rm["result"] = _rc
-                            _rm.pop("response", None)
-                            if _BINARY_TRUNC_RE.search(json.dumps(_rm, ensure_ascii=False)):
-                                trunc_hit = True
-                                break
-                            continue
-                        if _ev == "step_update":
-                            _su = _robj.get("step_update")
-                            if isinstance(_su, dict) and str(_su.get("step_type") or "").strip().lower() in {
-                                "agent_response",
-                                "planner_response",
-                                "tool",
-                            }:
-                                continue
-                        elif "response" in _robj:
-                            _rm2 = {k: v for k, v in _robj.items() if k != "response"}
-                            if _BINARY_TRUNC_RE.search(json.dumps(_rm2, ensure_ascii=False)):
-                                trunc_hit = True
-                                break
-                            continue
-                        if _BINARY_TRUNC_RE.search(_s):
-                            trunc_hit = True
-                            break
+                trunc_hit = _detect_agy_envelope_truncation(raw_log_txt, "", stream_json=True)
                 if trunc_hit:
                     issues.append("Verifier log contains binary <truncated N bytes> marker")
             except OSError as exc:
@@ -1174,10 +1125,17 @@ def audit_critics_and_verifier(
 
         # Cross-check cited pytest counts against Stage 0 receipts
         if expected_passed:
-            text_blob = "\n".join([
+            raw_blob = "\n".join([
                 str(d.get("claim") or ""),
                 *(str(x) for x in (d.get("evidence") or [])),
             ])
+            # Strip backticked or quoted inline code/output examples if the critic also cites the true Stage 0 count
+            all_cited_counts = {int(m.group(1)) for m in _TEST_COUNT_RE.finditer(raw_blob)}
+            text_blob = (
+                re.sub(r"`[^`]*`|'[^']*'|\"[^\"]*\"", " ", raw_blob)
+                if (all_cited_counts & set(expected_passed))
+                else raw_blob
+            )
             for m in _TEST_COUNT_RE.finditer(text_blob):
                 cnt = int(m.group(1))
                 if cnt not in expected_passed:

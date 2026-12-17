@@ -1113,16 +1113,12 @@ def _create_stateless_empty_workspace() -> Path:
 
 
 _AGY_MODELS_LOCK = threading.Lock()
-_AGY_AVAILABLE_MODELS_CACHE: tuple[float, set[str]] | None = None
+_AGY_AVAILABLE_MODELS_CACHE: dict[str, tuple[float, set[str]]] = {}
 
 
 def _probe_available_agy_models(binary: str = "") -> set[str]:
     """Query `agy-bin models` once per process (5m TTL) when executing against a real agy installation."""
-    global _AGY_AVAILABLE_MODELS_CACHE
     now = time.monotonic()
-    with _AGY_MODELS_LOCK:
-        if _AGY_AVAILABLE_MODELS_CACHE is not None and (now - _AGY_AVAILABLE_MODELS_CACHE[0]) < 300.0:
-            return set(_AGY_AVAILABLE_MODELS_CACHE[1])
     probe_bin = ""
     if binary:
         resolved_b = shutil.which(binary) or (binary if os.path.isfile(binary) else "")
@@ -1137,6 +1133,11 @@ def _probe_available_agy_models(binary: str = "") -> set[str]:
         probe_bin = shutil.which("agy-bin") or (local_agy_bin if os.path.isfile(local_agy_bin) else "")
     if not probe_bin or os.path.basename(probe_bin) not in ("agy", "agy-bin"):
         return set()
+    cache_key = os.path.abspath(probe_bin)
+    with _AGY_MODELS_LOCK:
+        cached_entry = _AGY_AVAILABLE_MODELS_CACHE.get(cache_key)
+        if cached_entry is not None and (now - cached_entry[0]) < 300.0:
+            return set(cached_entry[1])
     models: set[str] = set()
     try:
         proc = subprocess.run(
@@ -1160,7 +1161,7 @@ def _probe_available_agy_models(binary: str = "") -> set[str]:
         logger.debug("agy models probe skipped: %s", exc)
     if models:
         with _AGY_MODELS_LOCK:
-            _AGY_AVAILABLE_MODELS_CACHE = (now, set(models))
+            _AGY_AVAILABLE_MODELS_CACHE[cache_key] = (now, set(models))
     return models
 
 
@@ -1213,25 +1214,70 @@ def _resolve_live_agy_command_model(command: list[str]) -> list[str]:
     return out
 
 
+def _strip_model_and_tool_payloads(obj: dict[str, Any]) -> dict[str, Any] | None:
+    """Return envelope metadata dict with model/tool response payloads removed, or None to skip line completely."""
+    ev = str(obj.get("event") or obj.get("type") or "").strip()
+    if ev == "step_update":
+        su = obj.get("step_update")
+        if isinstance(su, dict) and str(su.get("step_type") or "").strip().lower() in {
+            "agent_response",
+            "planner_response",
+            "tool",
+        }:
+            return None
+        return obj
+    if ev == "result" or "response" in obj:
+        rm = dict(obj)
+        if isinstance(rm.get("result"), dict):
+            rc = dict(rm["result"])
+            rc.pop("response", None)
+            rm["result"] = rc
+        rm.pop("response", None)
+        return rm
+    if ev in {"item.started", "item.updated", "item.completed"} and isinstance(obj.get("item"), dict):
+        rm_cx = dict(obj)
+        icopy = dict(obj["item"])
+        for payload_k in ("text", "aggregated_output", "output", "content", "result", "patch", "changes"):
+            icopy.pop(payload_k, None)
+        rm_cx["item"] = icopy
+        return rm_cx
+    if ev in {"assistant", "content_block_delta", "content_block_start", "user", "tool_result"}:
+        rm_cl = dict(obj)
+        for payload_k in ("message", "delta", "content", "content_block", "tool_use_result"):
+            rm_cl.pop(payload_k, None)
+        return rm_cl
+    return obj
+
+
 def _detect_agy_envelope_truncation(raw_text: str, raw_stderr: str, *, stream_json: bool) -> bool:
-    """Detect binary `<truncated N bytes>` markers strictly in transport/envelope/tool events, never in model response text."""
+    """Detect binary `<truncated N bytes>` markers across CLI transport/envelope metadata (AGY, Codex, Claude, Copilot)."""
     if _BINARY_TRUNC_RE.search(raw_stderr or ""):
         return True
     if not raw_text:
         return False
     if not stream_json:
-        if raw_text.lstrip().startswith("{"):
+        stripped = raw_text.lstrip()
+        if stripped.startswith("{"):
             try:
-                obj = json.loads(raw_text)
-                if isinstance(obj, dict) and "response" in obj:
-                    without_resp = {k: v for k, v in obj.items() if k != "response"}
-                    return bool(_BINARY_TRUNC_RE.search(json.dumps(without_resp, ensure_ascii=False)))
+                obj = json.loads(stripped)
+                if isinstance(obj, dict):
+                    if "response" in obj or isinstance(obj.get("result"), dict):
+                        meta = _strip_model_and_tool_payloads(obj)
+                        return bool(meta and _BINARY_TRUNC_RE.search(json.dumps(meta, ensure_ascii=False)))
+                    if any(k in obj for k in ("claim", "verdict", "findings", "what_evidence_supports")):
+                        return False
             except (ValueError, TypeError) as exc:
                 logger.debug("non-stream json truncation check fallback: %s", exc)
+        # For plain-text responses wrapping a JSON block, scan text outside the JSON block
+        first_brace = raw_text.find("{")
+        last_brace = raw_text.rfind("}")
+        if 0 <= first_brace < last_brace:
+            outside = raw_text[:first_brace] + "\n" + raw_text[last_brace + 1 :]
+            return bool(_BINARY_TRUNC_RE.search(outside))
         return bool(_BINARY_TRUNC_RE.search(raw_text))
     for ln in raw_text.splitlines():
         s = ln.strip()
-        if not s:
+        if not s or s.startswith("#"):
             continue
         if not s.startswith("{"):
             if _BINARY_TRUNC_RE.search(s):
@@ -1245,22 +1291,10 @@ def _detect_agy_envelope_truncation(raw_text: str, raw_stderr: str, *, stream_js
             continue
         if not isinstance(obj, dict):
             continue
-        ev = str(obj.get("event") or "").strip()
-        if ev == "result":
-            res_meta: dict[str, Any] = dict(obj)
-            if isinstance(res_meta.get("result"), dict):
-                rcopy = dict(res_meta["result"])
-                rcopy.pop("response", None)
-                res_meta["result"] = rcopy
-            res_meta.pop("response", None)
-            if _BINARY_TRUNC_RE.search(json.dumps(res_meta, ensure_ascii=False)):
-                return True
+        meta_obj = _strip_model_and_tool_payloads(obj)
+        if meta_obj is None:
             continue
-        if ev == "step_update":
-            su = obj.get("step_update")
-            if isinstance(su, dict) and str(su.get("step_type") or "").strip().lower() in {"agent_response", "planner_response", "tool"}:
-                continue
-        if _BINARY_TRUNC_RE.search(s):
+        if _BINARY_TRUNC_RE.search(json.dumps(meta_obj, ensure_ascii=False)):
             return True
     return False
 
@@ -1289,7 +1323,7 @@ def _parse_codex_jsonl_stream(raw_text: str) -> tuple[bool, str, int]:
             itype = str(item.get("type") or "").strip()
             iid = str(item.get("id") or "")
             if itype and itype not in {"agent_message", "reasoning", "message", "thought"}:
-                key = iid or f"{ev_type}:{itype}:{tool_calls}"
+                key = iid or f"anon:{itype}:{item.get('command') or item.get('name') or tool_calls}"
                 if key not in seen_tool_ids:
                     seen_tool_ids.add(key)
                     tool_calls += 1

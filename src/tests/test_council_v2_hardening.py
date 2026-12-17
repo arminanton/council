@@ -2175,7 +2175,7 @@ def test_wave2_live_audit_regressions(tmp_path: Path) -> None:
     tr.observe(raw_sample="Error: connection failed retry 1", log_size=100, cpu=1, now=1.0, stall_s=60.0)
     tr.observe(raw_sample="Error: connection failed retry 2", log_size=130, cpu=2, now=2.0, stall_s=60.0)
     _, _, reason_err = tr.observe(raw_sample="Error: connection failed retry 3", log_size=160, cpu=3, now=3.0, stall_s=60.0)
-    assert tr.repeat_count >= 3 or reason_err == "VERIFIER_LOOPING"
+    assert reason_err.startswith("VERIFIER_LOOPING")
 
     tr2 = watchdog._ProgressTracker(started=0.0, stall_s=60.0, max_wall_s=300.0, repeat_max=3)
     tr2.observe(raw_sample='{"step_index":10,"state":"DONE"}', log_size=100, cpu=1, now=1.0, stall_s=60.0)
@@ -2219,7 +2219,33 @@ def test_wave2_live_audit_regressions(tmp_path: Path) -> None:
     }]
     w2 = [{"persona": "sec", "verdict": "allow", "veto": False, "veto_reason": "", "findings": []}]
     merged = deliberation._merge_redeliberation_wave(
-        w1, w2, reevaluated_personas={"sec"}, shown_w1_ids_by_persona={"sec": {"F-SHOWN"}},
+        w1, w2, reevaluated_personas={"sec"}, shown_w1_indices_by_persona={"sec": {0}},
     )
     assert [f["id"] for f in merged[0]["findings"]] == ["F-OVERFLOW"]
     assert merged[0]["veto"] is True and merged[0]["verdict"] == "deny"
+
+    # 6. Watchdog k/N ("Step 1 of 10" -> "Step 2 of 10") advances cleanly without pinning on denominator N
+    tr_kn = watchdog._ProgressTracker(started=0.0, stall_s=60.0, max_wall_s=300.0, repeat_max=3)
+    for k in range(1, 7):
+        lp_k, st_k, _ = tr_kn.observe(raw_sample=f"Step {k} of 10", log_size=k * 40, cpu=k, now=float(k), stall_s=60.0)
+        assert lp_k is False and st_k is False
+
+    # 7. Codex JSONL item.completed quoting <truncated N bytes> does not trigger verifier log binary truncation
+    vlog_cx = audit_dir / "verifier-codex.log"
+    vlog_cx.write_text(
+        "# council verifier\n"
+        + json.dumps({
+            "type": "item.completed",
+            "item": {"id": "m1", "type": "agent_message", "text": "Checked <truncated 128 bytes> handling"},
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    vlog_cx.chmod(0o600)
+    res_cx = forensics.audit_verifier_manifest(
+        {"ran": True, "strategy": "deep_tmux", "manifest": []},
+        verifier_log_path=vlog_cx,
+        repo_root=str(repo_dir),
+        audit_root=audit_dir,
+    )
+    assert not any("truncated" in i for i in res_cx.get("issues", []))

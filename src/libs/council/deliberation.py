@@ -720,11 +720,11 @@ def _merge_sharded_deliberations(waves: list[list[dict[str, Any]]]) -> list[dict
     return merged
 
 
-def _format_compact_findings_json(findings: list[Any], max_chars: int = 8000) -> tuple[str, set[str]]:
-    """Serialize Wave 1 findings as valid JSON without mid-string slicing, returning `(json_str, shown_ids)`."""
+def _format_compact_findings_json(findings: list[Any], max_chars: int = 8000) -> tuple[str, set[int]]:
+    """Serialize Wave 1 findings as valid JSON without mid-string slicing, returning `(json_str, shown_indices)`."""
     compact: list[Any] = []
-    shown_ids: set[str] = set()
-    for item in findings:
+    shown_indices: set[int] = set()
+    for idx, item in enumerate(findings):
         if not isinstance(item, dict):
             continue
         fid = str(item.get("id") or "").strip()
@@ -740,9 +740,8 @@ def _format_compact_findings_json(findings: list[Any], max_chars: int = 8000) ->
         if len(trial) > max_chars and compact:
             break
         compact.append(entry)
-        if fid:
-            shown_ids.add(fid)
-    return json.dumps(compact, ensure_ascii=False), shown_ids
+        shown_indices.add(idx)
+    return json.dumps(compact, ensure_ascii=False), shown_indices
 
 
 def _merge_redeliberation_wave(
@@ -750,7 +749,7 @@ def _merge_redeliberation_wave(
     wave2: list[dict[str, Any]],
     *,
     reevaluated_personas: set[str],
-    shown_w1_ids_by_persona: dict[str, set[str]] | None = None,
+    shown_w1_indices_by_persona: dict[str, set[int]] | None = None,
 ) -> list[dict[str, Any]]:
     """Merge Stage 2 re-deliberation (Wave 2) over Wave 1, preserving any overflow Wave 1 findings omitted from the Wave 2 prompt."""
     w2_by_persona: dict[str, dict[str, Any]] = {}
@@ -767,22 +766,27 @@ def _merge_redeliberation_wave(
             out.append(w1)
             continue
         merged = dict(w2)
-        if shown_w1_ids_by_persona is not None and pid in shown_w1_ids_by_persona:
-            shown_ids = shown_w1_ids_by_persona[pid]
+        if shown_w1_indices_by_persona is not None and pid in shown_w1_indices_by_persona:
+            shown_idxs = shown_w1_indices_by_persona[pid]
             w2_findings = list(w2.get("findings") or [])
-            w2_fids = {str(f.get("id") or "").strip() for f in w2_findings if isinstance(f, dict) and f.get("id")}
-            for w1_f in (w1.get("findings") or []):
-                if not isinstance(w1_f, dict):
+            w2_sigs = {
+                json.dumps(f, sort_keys=True, ensure_ascii=False, default=str)
+                for f in w2_findings
+                if isinstance(f, dict)
+            }
+            for f_idx, w1_f in enumerate(w1.get("findings") or []):
+                if not isinstance(w1_f, dict) or f_idx in shown_idxs:
                     continue
-                fid1 = str(w1_f.get("id") or "").strip()
-                if fid1 and fid1 not in shown_ids and fid1 not in w2_fids:
+                f_sig = json.dumps(w1_f, sort_keys=True, ensure_ascii=False, default=str)
+                if f_sig not in w2_sigs:
                     w2_findings.append(w1_f)
-                    if str(w1_f.get("severity") or "").lower() == "blocker" and w1.get("veto"):
-                        merged["veto"] = True
-                        if merged.get("verdict") == "allow":
-                            merged["verdict"] = "deny"
-                        if not merged.get("veto_reason"):
-                            merged["veto_reason"] = str(w1.get("veto_reason") or w1_f.get("claim") or "")[:300]
+                    w2_sigs.add(f_sig)
+                if str(w1_f.get("severity") or "").lower() == "blocker" and w1.get("veto"):
+                    merged["veto"] = True
+                    if str(merged.get("verdict") or "").lower() != "deny":
+                        merged["verdict"] = "deny"
+                    if not merged.get("veto_reason"):
+                        merged["veto_reason"] = str(w1_f.get("claim") or w1.get("veto_reason") or "")[:300]
             merged["findings"] = w2_findings
         for union_key in ("grounded_citations", "sources", "checked_and_clear"):
             combined: list[Any] = []
@@ -3108,7 +3112,7 @@ def run_council_v2(
                             valid_receipt_ids.add(s_cid)
                 if verifier_result.get("ran") and verifier_result.get("findings"):
                     ctx_by_persona: dict[str, str] = {}
-                    shown_w1_ids_by_persona: dict[str, set[str]] = {}
+                    shown_w1_indices_by_persona: dict[str, set[int]] = {}
                     max_ctx_len = max(1_000, prompt_budget - len(objective_or_action) - 128)
                     for d in deliberations:
                         pid = str(d.get("persona") or d.get("role") or "")
@@ -3134,10 +3138,10 @@ def run_council_v2(
                             if pblock:
                                 w1_summary = ""
                                 if needs_sharding or (d.get("findings") or []):
-                                    w1_findings_json, shown_ids = _format_compact_findings_json(
+                                    w1_findings_json, shown_idxs = _format_compact_findings_json(
                                         list(d.get("findings") or []), max_chars=8000
                                     )
-                                    shown_w1_ids_by_persona[pid] = shown_ids
+                                    shown_w1_indices_by_persona[pid] = shown_idxs
                                     w1_summary = (
                                         "\n\n[Your Wave 1 Merged Summary Across Shards]\n"
                                         f"Wave 1 verdict={d.get('verdict')} veto={d.get('veto')} claim={str(d.get('claim') or '')[:800]}\n"
@@ -3147,13 +3151,11 @@ def run_council_v2(
                                     )
                                 hdr = f"{w1_summary}\n\n[Findings for your specific concerns]\n"
                                 if len(redelib_base_ctx) + len(hdr) + len(pblock) > max_ctx_len:
-                                    base_limit = max(
-                                        512,
-                                        max_ctx_len - len(hdr) - min(len(pblock), max(512, max_ctx_len // 2)),
-                                    )
-                                    base_part = redelib_base_ctx[:base_limit]
-                                    rem = max(256, max_ctx_len - len(base_part) - len(hdr))
-                                    ctx_by_persona[pid] = f"{base_part}{hdr}{pblock[:rem]}"
+                                    eff_hdr = hdr[: max(0, max_ctx_len // 2)]
+                                    avail_after_hdr = max(0, max_ctx_len - len(eff_hdr))
+                                    p_budget = min(len(pblock), max(avail_after_hdr // 2, min(512, avail_after_hdr)))
+                                    b_budget = max(0, avail_after_hdr - p_budget)
+                                    ctx_by_persona[pid] = f"{redelib_base_ctx[:b_budget]}{eff_hdr}{pblock[:p_budget]}"[:max_ctx_len]
                                 else:
                                     ctx_by_persona[pid] = f"{redelib_base_ctx}{hdr}{pblock}"
                     stage0_report["valid_receipt_ids"] = sorted(valid_receipt_ids)
@@ -3180,7 +3182,7 @@ def run_council_v2(
                             wave1_deliberations,
                             redelib,
                             reevaluated_personas=set(ctx_by_persona),
-                            shown_w1_ids_by_persona=shown_w1_ids_by_persona,
+                            shown_w1_indices_by_persona=shown_w1_indices_by_persona,
                         )
             else:
                 verifier_result = {

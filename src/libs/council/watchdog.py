@@ -149,13 +149,18 @@ class _ProgressTracker:
             " ",
             _ELAPSED_RE.sub(" ", _CLOCK_TS_RE.sub(" ", _ISO_TS_RE.sub(" ", raw_sample or ""))),
         )
-        _err_loop_re = re.compile(r"\b(?:retry|retrying|error|exception|failed|traceback|timeout)\b", re.IGNORECASE)
-        prog_nums: list[int] = []
+        _err_loop_re = re.compile(
+            r"(?:^\s*(?:error|fatal|traceback|exception)\b|\b(?:retrying|retry\s+\d+|attempt\s+\d+\s+failed|connection\s+failed)\b)",
+            re.IGNORECASE,
+        )
+        line_tuples: list[tuple[int, ...]] = []
         for _ln in (stripped_for_nums or "").splitlines():
             if _err_loop_re.search(_ln):
                 continue
-            prog_nums.extend(int(_m.group(0)) for _m in _STANDALONE_NUM_RE.finditer(_ln))
-        raw_nums = tuple(prog_nums[-4:]) if prog_nums else ()
+            _lnums = tuple(int(_m.group(0)) for _m in _STANDALONE_NUM_RE.finditer(_ln))
+            if _lnums:
+                line_tuples.append(_lnums)
+        raw_nums = line_tuples[-1] if line_tuples else ()
         raw_sig = _hash_text(stripped_for_nums.strip()) if stripped_for_nums.strip() else ""
         norm_sample = _normalize_progress_text(raw_sample)
         if norm_sample:
@@ -187,7 +192,11 @@ class _ProgressTracker:
                         and bool(raw_sig)
                         and raw_sig not in self.seen_raw_sigs
                         and bool(raw_nums)
-                        and (not self.last_raw_nums or max(raw_nums) > max(self.last_raw_nums))
+                        and (
+                            not self.last_raw_nums
+                            or (len(raw_nums) == len(self.last_raw_nums) and raw_nums > self.last_raw_nums)
+                            or (len(raw_nums) != len(self.last_raw_nums) and raw_nums[0] > self.last_raw_nums[0])
+                        )
                     )
                     if numeric_advancing:
                         self.last_progress = now
@@ -872,6 +881,7 @@ def _run_tmux_watchdog(
             if log_size > 0 and (
                 not any(ln.strip() for ln in raw_sample_lines)
                 or pane_sample == prev_pane
+                or (tracker.last_log_size >= 0 and log_size > tracker.last_log_size)
             ):
                 log_lines = _read_tail(log_path, 8192).splitlines()[-20:]
                 if any(ln.strip() for ln in log_lines):

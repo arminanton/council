@@ -55,7 +55,7 @@ def _is_mutating_shell_command(cmd: str) -> bool:
     stripped = (cmd or "").strip()
     if not stripped:
         return True
-    from council import verification
+    import council.verification as verification
 
     ok, _reason = verification.validate_command(stripped)
     if not ok:
@@ -606,7 +606,8 @@ def evaluate_stop(payload: dict[str, Any]) -> dict[str, str]:
 
     eff_sid = _extract_session_id(payload)
 
-    from council import ledger, slop_scan
+    import council.ledger as ledger
+    import council.slop_scan as slop_scan
     from council.git_state import inspect_repo_changes
 
     repos = discover_touched_repos(payload)
