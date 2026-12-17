@@ -662,8 +662,13 @@ def _cli_command(provider: str, model: str, prompt: str, *, stateless: bool = Tr
         ]
         cmd += ["--model", effective_model]
         effort = os.environ.get("COUNCIL_REASONING_EFFORT", "high").strip() or "high"
-        # agy-bin rejects --effort on gemini-pro-orchestrator-* models; pass it for effort-capable models.
-        if effort and not effective_model.startswith("gemini-pro-orchestrator"):
+        # agy-bin rejects --effort on gemini-pro-orchestrator-* and rejects conflicting --model <tier> --effort <other>.
+        _eff_suffixes = ("-none", "-low", "-medium", "-high", "-xhigh", "-max")
+        _m_low = effective_model.lower()
+        _has_effort_suffix = any(_m_low.endswith(sfx) for sfx in _eff_suffixes)
+        if effort and not _m_low.startswith("gemini-pro-orchestrator") and (
+            not _has_effort_suffix or _m_low.endswith(f"-{effort.lower()}")
+        ):
             cmd += ["--effort", effort]
         cmd += ["-p", prompt]
         return cmd

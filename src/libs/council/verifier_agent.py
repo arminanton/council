@@ -318,9 +318,12 @@ def _agent_command(provider: str, model: str, prompt: str) -> list[str] | None:
             "--model",
             eff_model,
         ]
-        if not eff_model.startswith("gemini-pro-orchestrator"):
+        _eff_suffixes = ("-none", "-low", "-medium", "-high", "-xhigh", "-max")
+        _m_low = eff_model.lower()
+        _has_effort_suffix = any(_m_low.endswith(sfx) for sfx in _eff_suffixes)
+        if not _m_low.startswith("gemini-pro-orchestrator"):
             effort = (os.environ.get("COUNCIL_VERIFIER_EFFORT") or "high").strip()
-            if effort:
+            if effort and (not _has_effort_suffix or _m_low.endswith(f"-{effort.lower()}")):
                 cmd += ["--effort", effort]
         cmd += ["-p", prompt]
         return cmd

@@ -910,6 +910,7 @@ def test_track1b_zero_tool_enforcement_persistence_and_cleanup(
         created_ws.append(p)
         return p
 
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(tmp_path / "ws_1b"))
     monkeypatch.setattr(client, "_create_stateless_agy_workspace", _spy_create)
     monkeypatch.setattr(client.shutil, "which", lambda cmd: "/bin/true" if cmd in ("agy", "agy-bin", "/bin/true") else None)
 
@@ -1729,6 +1730,7 @@ def test_live_audit_d259a27_13_blocker_regressions(
 
         return _P()
 
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(tmp_path / "ws_13"))
     monkeypatch.setattr(client.asyncio, "create_subprocess_exec", _fake_exec)
     monkeypatch.setattr(client.shutil, "which", lambda *_a: "/usr/bin/true")
     r_cop = asyncio.run(client.cli_call("sys", "hi", provider="copilot-cli", model="gpt-5", stateless=True))
@@ -1850,12 +1852,17 @@ def test_live_audit_d259a27_13_blocker_regressions(
         monkeypatch.setenv("COUNCIL_SUBPROCESS", "1")
         monkeypatch.setenv("COUNCIL_SUBPROCESS_TOKEN", tok)
         assert stop_mod._is_verified_council_subprocess() is True
+        fake_src_7 = tmp_path / "pkg_7" / "src"
+        fake_src_7.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv("COUNCIL_SRC", str(fake_src_7))
         monkeypatch.delenv("COUNCIL_WORKSPACE", raising=False)
         m_def = client._write_running_marker(client._audit_root(), "sub-7b", "agy", "m", client._audit_root() / "s2.log", ["agy"], os.getpid(), subprocess_token=tok)
         try:
             assert stop_mod._is_verified_council_subprocess() is True
         finally:
             m_def.unlink(missing_ok=True)
+            monkeypatch.delenv("COUNCIL_SRC", raising=False)
+            monkeypatch.setenv("COUNCIL_WORKSPACE", str(tmp_path / "ws_13"))
     finally:
         m_sub.unlink(missing_ok=True)
         monkeypatch.delenv("COUNCIL_SUBPROCESS", raising=False)

@@ -113,6 +113,12 @@ def test_agy_cli_command_and_isolation_settings(tmp_path: Path, monkeypatch: pyt
     assert cmd2[cmd2.index("--model") + 1] == "claude-sonnet-5-5"
     assert cmd2[cmd2.index("--effort") + 1] == "medium"
 
+    # Conflicting effort suffix (e.g. -xhigh with effort=high) must omit --effort so agy-bin does not reject it.
+    monkeypatch.setenv("COUNCIL_REASONING_EFFORT", "high")
+    cmd_xhigh = client._cli_command("agy", "gemini-4-hydrogen-xhigh", "hi")
+    assert cmd_xhigh[cmd_xhigh.index("--model") + 1] == "gemini-4-hydrogen-xhigh"
+    assert "--effort" not in cmd_xhigh
+
 
 def test_agy_call_cli_sets_council_subprocess_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from council import client

@@ -154,3 +154,15 @@ def test_agent_command_codex_readonly(monkeypatch):
     cmd = va._agent_command("codex", "gpt-5.3-codex", "check")
     assert cmd is not None
     assert "exec" in cmd and "read-only" in cmd
+
+
+def test_agent_command_agy_effort_suffix_conflict(monkeypatch):
+    monkeypatch.delenv("COUNCIL_VERIFIER_MODEL", raising=False)
+    monkeypatch.delenv("COUNCIL_VERIFIER_EFFORT", raising=False)
+    cmd_xhigh = va._agent_command("agy", "gemini-4-hydrogen-xhigh", "check")
+    assert cmd_xhigh is not None
+    assert cmd_xhigh[cmd_xhigh.index("--model") + 1] == "gemini-4-hydrogen-xhigh"
+    assert "--effort" not in cmd_xhigh
+    cmd_high = va._agent_command("agy", "gemini-4-hydrogen-high", "check")
+    assert cmd_high is not None
+    assert cmd_high[cmd_high.index("--effort") + 1] == "high"
