@@ -5,7 +5,6 @@ Ledger persistence.
 """
 from __future__ import annotations
 
-import os
 import sqlite3
 import subprocess
 import sys
@@ -18,10 +17,10 @@ LIBS = SRC / "libs"
 if str(LIBS) not in sys.path:
     sys.path.insert(0, str(LIBS))
 
-from council import deception, ledger, parsing, prompts, slop_scan, sycophancy, verifier_agent  # noqa: E402
-from council.client import ModelResponse  # noqa: E402
-from council import deliberation  # noqa: E402
-from council.personas import load_effective_panels, load_effective_roster  # noqa: E402
+from council import deception, ledger, parsing, prompts, slop_scan, verifier_agent
+from council.client import ModelResponse
+from council import deliberation
+from council.personas import load_effective_panels, load_effective_roster
 
 
 @pytest.fixture(autouse=True)

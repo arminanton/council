@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -279,11 +280,11 @@ def test_timeouts_diff_cap_cli_and_provenance(tmp_path: Path, monkeypatch: pytes
 
     # cli review-claim defaults evidence_search=True and honors --no-evidence-search
     captured: list[tuple[str, bool]] = []
-    monkeypatch.setattr(
-        cli,
-        "review_claim",
-        lambda claim, **kw: captured.append((claim, bool(kw.get("evidence_search")))) or {"verdict": "conditional"},
-    )
+    def _fake_review_claim(claim: str, **kw: Any) -> dict[str, Any]:
+        captured.append((claim, bool(kw.get("evidence_search"))))
+        return {"verdict": "conditional"}
+
+    monkeypatch.setattr(cli, "review_claim", _fake_review_claim)
     cli.main(["review-claim", "Claim A"])
     assert captured[-1] == ("Claim A", True)
     cli.main(["review-claim", "Claim B", "--no-evidence-search"])
@@ -298,7 +299,7 @@ def test_timeouts_diff_cap_cli_and_provenance(tmp_path: Path, monkeypatch: pytes
         + "\n",
         encoding="utf-8",
     )
-    found, role, excerpt, _rows = provenance._search_agy_transcript(tp, ["needle_ok"])
+    found, role, excerpt, _rows = provenance._search_agy_transcript(str(tp), ["needle_ok"])
     assert found is True
     assert role in {"assistant", "tool", "tool_result"}
     assert "needle_ok" in excerpt
@@ -823,9 +824,7 @@ def test_round2_critic_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
 def test_round3_critic_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify Round 3 critic fixes: shared env registry, Playwright 302 redirect SSRF block, _is_explicit_loopback_http, and slop_scan context/one-line fixes."""
-    import http.server
-    import threading
-    from council import config, evidence, slop_scan
+    from council import config
 
     # 1. ARCH-01 / CO-R3-01 / PM-01: shared env-key parity across daemon, daemon_client, and runstore
     assert set(config.PER_INVOCATION_OVERRIDE_ENV).issubset(set(daemon._EFFECTIVE_ENV_KEYS))
@@ -1166,7 +1165,7 @@ def test_round4_critic_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
 def test_round5_gate_and_polish_remediations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify Round 5 gate/forensics/parser/ADR fixes and the 5 Round 5 polish items."""
-    from council import config, daemon_client, ledger, parsing, probes, prompts, server, slop_scan, sycophancy, verification
+    from council import config, daemon_client, parsing, probes, prompts, server, slop_scan, sycophancy, verification
 
     # 1. parsing.validate_grounded_citations normalizes valid trailing snippet notes ONLY when file & lines exist
     repo = tmp_path / "repo_r5"

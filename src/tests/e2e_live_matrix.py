@@ -5,16 +5,14 @@ mode, named panels/presets, explicit personas, gate fail-safe, fault tolerance)
 and asserts the expected behavior. Prints a PASS/FAIL matrix.
 """
 
-import json
 import os
 import sys
 import time
 import traceback
 
-from council import deliberation as D
 from council.server import call_tool
 
-RESULTS = []
+RESULTS: list[tuple[str, str, float, str]] = []
 
 
 def check(name, fn):
@@ -193,7 +191,7 @@ if __name__ == "__main__":
         check(name, fn)
     npass = sum(1 for _, s, _, _ in RESULTS if s == "PASS")
     print(f"\n=== SUMMARY: {npass}/{len(RESULTS)} PASS ===", flush=True)
-    for name, status, secs, detail in RESULTS:
+    for name, status, _secs, detail in RESULTS:
         if status != "PASS":
             print(f"  {status}: {name} -> {detail}", flush=True)
     sys.exit(0 if npass == len(RESULTS) else 1)

@@ -1,6 +1,5 @@
 """Offline tests for the RL/DPO evaluator (F1)."""
 
-import os
 from pathlib import Path
 
 import pytest

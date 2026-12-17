@@ -322,9 +322,21 @@ def _check_segment_path_confinement(verb: str, tokens: list[str]) -> tuple[bool,
 def _validate_pytest_args(args: list[str]) -> tuple[bool, str]:
     for a in args:
         if (
-            a in {"--version", "-V", "-h", "--help", "--collect-only", "--co", "--override-ini", "-o", "--rootdir", "--basetemp"}
-            or a.startswith(("--override-ini=", "--rootdir=", "--basetemp="))
-            or (a.startswith("-o") and not a.startswith("--"))
+            a in {
+                "--version", "-V", "-h", "--help", "--collect-only", "--co",
+                "--override-ini", "-o", "--rootdir", "--basetemp",
+                "-c", "-p", "--config-file", "--confcutdir", "--pyargs",
+            }
+            or a.startswith((
+                "--override-ini=", "--rootdir=", "--basetemp=",
+                "--config-file=", "--confcutdir=", "--pyargs=",
+            ))
+            or (
+                a.startswith("-")
+                and not a.startswith("--")
+                and not a.startswith(("-r", "-k", "-m", "-W", "-n"))
+                and any(ch in a[1:] for ch in ("c", "p", "o"))
+            )
         ):
             return False, f"pytest flag not allowed: {a}"
     return True, ""
@@ -375,8 +387,13 @@ def _segment_ok(segment: str) -> tuple[bool, str]:
         ):
             return False, "pylint --init-hook/--rcfile/--load-plugins flag not allowed"
     if verb in {"rg", "grep", "egrep", "fgrep"}:
-        if any(a in {"--pre", "--pre-glob"} or a.startswith(("--pre=", "--pre-glob=")) for a in tokens[1:]):
-            return False, f"{verb} --pre/--pre-glob flag not allowed"
+        if any(
+            a in {"--pre", "--pre-glob", "--hostname-bin"}
+            or a.startswith(("--pre=", "--pre-glob=", "--hostname-bin="))
+            or (verb == "rg" and (a == "--no-index" or a.startswith("--no-index=")))
+            for a in tokens[1:]
+        ):
+            return False, f"{verb} --pre/--pre-glob/--hostname-bin/--no-index flag not allowed"
         args_g = tokens[1:]
         i_g = 0
         while i_g < len(args_g):
@@ -407,7 +424,11 @@ def _segment_ok(segment: str) -> tuple[bool, str]:
                 i_g += 1
             if pat_file is not None:
                 norm_pf = pat_file.replace("\\", "/")
-                if norm_pf.startswith(("/", "~")) or ".." in norm_pf.split("/"):
+                if (
+                    norm_pf.startswith(("/", "~"))
+                    or ".." in norm_pf.split("/")
+                    or (len(norm_pf) >= 2 and norm_pf[1] == ":")
+                ):
                     return False, f"{verb} -f/--file outside repo not allowed: {pat_file!r}"
     if verb == "sort":
         for a in tokens[1:]:
@@ -483,15 +504,56 @@ def _segment_ok(segment: str) -> tuple[bool, str]:
                 "-c", "--config-env", "--git-dir", "--work-tree", "--output",
                 "--exec-path", "--upload-pack", "--receive-pack",
                 "--open-files-in-pager", "--ext-diff", "--textconv",
+                "--no-index",
             }
             or a.startswith((
                 "-c", "--config-env=", "--git-dir=", "--work-tree=", "--output=",
                 "--exec-path=", "--upload-pack=", "--receive-pack=",
                 "--open-files-in-pager=", "--ext-diff=", "--textconv=",
+                "--no-index=",
             ))
             for a in tokens[1:]
         ):
             return False, "git execution/config flags not allowed"
+        git_sub = next((t for t in tokens[1:] if not t.startswith("-")), "")
+        if git_sub == "grep":
+            sub_idx = tokens.index("grep", 1)
+            args_gg = tokens[sub_idx + 1 :]
+            i_gg = 0
+            while i_gg < len(args_gg):
+                agg = args_gg[i_gg]
+                if agg == "--":
+                    break
+                pat_f_gg: str | None = None
+                if agg in {"-f", "--file"}:
+                    if i_gg + 1 >= len(args_gg):
+                        return False, f"git grep {agg} missing file argument"
+                    pat_f_gg = args_gg[i_gg + 1]
+                    i_gg += 2
+                elif agg.startswith("--file="):
+                    pat_f_gg = agg.split("=", 1)[1]
+                    i_gg += 1
+                elif agg.startswith("-") and not agg.startswith("--") and "f" in agg[1:]:
+                    f_idx = agg.index("f", 1)
+                    rest_f = agg[f_idx + 1 :]
+                    if rest_f:
+                        pat_f_gg = rest_f
+                        i_gg += 1
+                    else:
+                        if i_gg + 1 >= len(args_gg):
+                            return False, "git grep -f missing file argument"
+                        pat_f_gg = args_gg[i_gg + 1]
+                        i_gg += 2
+                else:
+                    i_gg += 1
+                if pat_f_gg is not None:
+                    norm_pf = pat_f_gg.replace("\\", "/")
+                    if (
+                        norm_pf.startswith(("/", "~"))
+                        or ".." in norm_pf.split("/")
+                        or (len(norm_pf) >= 2 and norm_pf[1] == ":")
+                    ):
+                        return False, f"git grep -f/--file outside repo not allowed: {pat_f_gg!r}"
     if verb == "find":
         if any(a in {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"} for a in tokens[1:]):
             return False, "find exec/delete/output flags not allowed"

@@ -264,6 +264,12 @@ def record_findings_from_adjudication(
         )
 
     # Also persist any standalone autonomous_decisions not in finding_dispositions
+    keep_open_keys_this_run: set[str] = set()
+    for fkey_open in fix_required_keys_this_run:
+        keep_open_keys_this_run.add(fkey_open)
+    for rec_item in recorded:
+        if rec_item.get("status") in ("OPEN", "FIX_REQUIRED") and rec_item.get("finding_key"):
+            keep_open_keys_this_run.add(str(rec_item["finding_key"]))
     for fid, auto in auto_by_id.items():
         if fid in handled_fids:
             continue
@@ -291,8 +297,8 @@ def record_findings_from_adjudication(
             title=title,
             explicit_id=fid,
         )
-        if auto_st == "FIX_REQUIRED":
-            fix_required_keys_this_run.add(fkey)
+        if auto_st in ("OPEN", "FIX_REQUIRED"):
+            keep_open_keys_this_run.add(fkey)
         recorded.append(
             upsert_finding_resolution(
                 db_path,
@@ -320,10 +326,10 @@ def record_findings_from_adjudication(
         placeholders = ", ".join("?" for _ in norm_touched)
         excl_clause = ""
         extra_params: list[Any] = []
-        if fix_required_keys_this_run:
-            excl_ph = ", ".join("?" for _ in fix_required_keys_this_run)
+        if keep_open_keys_this_run:
+            excl_ph = ", ".join("?" for _ in keep_open_keys_this_run)
             excl_clause = f" AND finding_key NOT IN ({excl_ph})"
-            extra_params = sorted(fix_required_keys_this_run)
+            extra_params = sorted(keep_open_keys_this_run)
         with sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None) as conn:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA busy_timeout=15000;")

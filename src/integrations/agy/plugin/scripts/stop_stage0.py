@@ -452,8 +452,13 @@ def _is_verified_council_subprocess() -> bool:
     tok = os.environ.get("COUNCIL_SUBPROCESS_TOKEN", "").strip()
     if not tok:
         return False
-    ws_base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.council/workspace")
-    run_dir = Path(ws_base) / "audit" / "_running"
+    try:
+        from council.paths import get_paths
+
+        run_dir = get_paths().audit_dir / "_running"
+    except Exception:
+        ws_base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.council/workspace")
+        run_dir = Path(ws_base) / "audit" / "_running"
     if not run_dir.is_dir():
         return False
     try:
@@ -483,6 +488,15 @@ def _is_verified_council_subprocess() -> bool:
     return False
 
 
+def _path_in_repo(raw: str, repo_p: Path) -> bool:
+    try:
+        cand = Path(raw).expanduser()
+        resolved = (repo_p / cand).resolve() if not cand.is_absolute() else cand.resolve()
+        return resolved.is_relative_to(repo_p)
+    except OSError:
+        return False
+
+
 def _transcript_has_repo_mutation(transcript_path: str, repo_root: str) -> bool:
     entries = _load_transcript_entries(transcript_path)
     if not entries:
@@ -498,11 +512,8 @@ def _transcript_has_repo_mutation(transcript_path: str, repo_root: str) -> bool:
             base = _normalize_tool_name(raw_name)
             if base in _FILE_TOOL_NAMES:
                 for p in _extract_from_tool_call(raw_name, args):
-                    try:
-                        if Path(p).expanduser().resolve().is_relative_to(repo_path):
-                            return True
-                    except OSError:
-                        continue
+                    if _path_in_repo(p, repo_path):
+                        return True
             elif base in _CMD_TOOL_NAMES:
                 cmd = str(args.get("CommandLine") or args.get("command") or "")
                 if _MUTATING_CMD_RE.search(cmd):
@@ -510,11 +521,8 @@ def _transcript_has_repo_mutation(transcript_path: str, repo_root: str) -> bool:
                     if not cmd_paths:
                         return True
                     for cp in cmd_paths:
-                        try:
-                            if Path(cp).expanduser().resolve().is_relative_to(repo_path):
-                                return True
-                        except OSError:
-                            continue
+                        if _path_in_repo(cp, repo_path):
+                            return True
     return False
 
 

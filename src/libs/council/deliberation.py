@@ -1240,6 +1240,13 @@ def run_stage0_ground_truth(
             )
         if preview_diff:
             real_diff = (real_diff + ("\n" if real_diff and not real_diff.endswith("\n") else "") + preview_diff) if real_diff else preview_diff
+        if not full_diff_path:
+            combined_full = "\n".join(p for p in (full_tracked_diff, full_untracked_diff or preview_diff) if p.strip())
+            if combined_full and (
+                len(real_diff) < len(combined_full)
+                or (diff_cap > 0 and len(combined_full) > diff_cap)
+            ):
+                full_diff_path = _write_full_diff_file(combined_full)
         if not synthetic_ok and (diff.strip() or files):
             engine_observed_diff = "\n".join(p for p in (full_tracked_diff, preview_diff) if p.strip())
             if engine_observed_diff.strip() or untracked_files or tracked_diff_files:
@@ -2886,8 +2893,22 @@ def run_council_v2(
                 )
             )
         deliberations = _merge_sharded_deliberations(waves)
-        redelib_stage0_budget = max(4_000, prompt_budget - len(objective_or_action) - 16_000)
-        redelib_stage0 = (stage0_base_text + ("\n\n" + prior_findings_txt if prior_findings_txt else ""))[:redelib_stage0_budget]
+        redelib_stage0_budget = max(
+            800,
+            min(
+                max(800, prompt_budget - len(objective_or_action) - 2_000),
+                max(800, prompt_budget // 2),
+            ),
+        )
+        redelib_scope_note = (
+            f"Scope note: Other changed files were audited in parallel shards 1..{len(shards)} and merged automatically; "
+            f"re-deliberating with Stage 2 verifier receipts.\n"
+        )
+        redelib_stage0 = (
+            redelib_scope_note
+            + stage0_base_text
+            + ("\n\n" + prior_findings_txt if prior_findings_txt else "")
+        )[:redelib_stage0_budget]
         redelib_base_ctx = prompts.build_blind_envelope(
             objective_or_spec=objective_or_action,
             real_diff="",
@@ -2896,7 +2917,7 @@ def run_council_v2(
             blind=blind,
             full_diff_path=full_diff_path,
             diff_files=diff_files_list,
-        )[: max(4_000, prompt_budget - 16_000)]
+        )[: max(1_000, prompt_budget - len(objective_or_action) - 256)]
     else:
         single_ctx = deliberator_context
         if full_diff_path and full_diff_text.strip() and len(full_diff_text) > len(str(stage0_report.get("real_diff") or "")):
@@ -2977,6 +2998,7 @@ def run_council_v2(
                             valid_receipt_ids.add(s_cid)
                 if verifier_result.get("ran") and verifier_result.get("findings"):
                     ctx_by_persona: dict[str, str] = {}
+                    max_ctx_len = max(1_000, prompt_budget - len(objective_or_action) - 128)
                     for d in deliberations:
                         pid = str(d.get("persona") or d.get("role") or "")
                         if not pid:
@@ -2999,11 +3021,22 @@ def run_council_v2(
                                     valid_receipt_ids.add(mc)
                             pblock, _pq, _ps = _format_receipts(mine_receipts)
                             if pblock:
-                                ctx_by_persona[pid] = f"{redelib_base_ctx}\n\n[Findings for your specific concerns]\n{pblock}"
+                                hdr = "\n\n[Findings for your specific concerns]\n"
+                                if len(redelib_base_ctx) + len(hdr) + len(pblock) > max_ctx_len:
+                                    base_limit = max(
+                                        512,
+                                        max_ctx_len - len(hdr) - min(len(pblock), max(512, max_ctx_len // 2)),
+                                    )
+                                    base_part = redelib_base_ctx[:base_limit]
+                                    rem = max(256, max_ctx_len - len(base_part) - len(hdr))
+                                    ctx_by_persona[pid] = f"{base_part}{hdr}{pblock[:rem]}"
+                                else:
+                                    ctx_by_persona[pid] = f"{redelib_base_ctx}{hdr}{pblock}"
                     stage0_report["valid_receipt_ids"] = sorted(valid_receipt_ids)
                     if ctx_by_persona:
                         _phase(f"re-deliberating:{provider}/{delib_model}")
-                        deliberations = _run_deliberators(
+                        wave1_deliberations = deliberations
+                        redelib = _run_deliberators(
                             personas_list,
                             roster,
                             objective_or_action,
@@ -3018,6 +3051,10 @@ def run_council_v2(
                             diff_files=diff_files_list,
                             repo_root=env["repo_path"],
                         )
+                        if needs_sharding:
+                            deliberations = _merge_sharded_deliberations([wave1_deliberations, redelib])
+                        else:
+                            deliberations = redelib
             else:
                 verifier_result = {
                     "ran": False,
@@ -3848,7 +3885,7 @@ def adjudicate_verdicts(
     repo_path: str = "",
     git_state_hash: str = "",
     stage0_report: dict[str, Any] | None = None,
-    critic_verdicts: list[dict[str, Any]] | None = None,
+    critic_verdicts: list[Any] | dict[str, dict[str, Any]] | None = None,
     arbiter_verdict: dict[str, Any] | None = None,
     critic_session_audits: list[dict[str, Any]] | None = None,
     *,
@@ -4010,20 +4047,26 @@ def adjudicate_verdicts(
             lens = str(parsed.get("lens") or "")
             model = str(parsed.get("model") or "subagent")
         parse_ok = parsing.has_required(parsed or None, arbiter=False, require_veto_keys=True)
-        deliberations.append(
-            parsing.coerce_deliberator(
-                parsed or None,
-                persona=persona,
-                role=role,
-                lens=lens,
-                model=model,
-                raw_text=raw_text,
-                parse_ok=parse_ok,
-                valid_receipt_ids=valid_receipt_ids,
-                diff_files=set(diff_files) if diff_files else None,
-                repo_root=eff_repo,
-            )
+        coerced_d = parsing.coerce_deliberator(
+            parsed or None,
+            persona=persona,
+            role=role,
+            lens=lens,
+            model=model,
+            raw_text=raw_text,
+            parse_ok=parse_ok,
+            valid_receipt_ids=valid_receipt_ids,
+            diff_files=set(diff_files) if diff_files else None,
+            repo_root=eff_repo,
         )
+        if isinstance(item, dict):
+            if "tool_calls" in item and "tool_calls" not in coerced_d:
+                coerced_d["tool_calls"] = item["tool_calls"]
+            if "tool_calls_verified" in item and "tool_calls_verified" not in coerced_d:
+                coerced_d["tool_calls_verified"] = bool(item["tool_calls_verified"])
+            if "prompt_truncated" in item and "prompt_truncated" not in coerced_d:
+                coerced_d["prompt_truncated"] = bool(item["prompt_truncated"])
+        deliberations.append(coerced_d)
 
     if isinstance(arbiter_verdict, dict):
         arb_raw = json.dumps(arbiter_verdict, ensure_ascii=False, default=str)
@@ -4034,7 +4077,14 @@ def adjudicate_verdicts(
     arb_ok = parsing.has_required(arb_parsed, arbiter=True)
     arbiter = parsing.coerce_arbiter(arb_parsed, raw_text=arb_raw, parse_ok=arb_ok)
     arbiter["model"] = str((arbiter_verdict or {}).get("model", "subagent")) if isinstance(arbiter_verdict, dict) else "subagent"
-    arbiter["prompt_truncated"] = bool((arbiter_verdict or {}).get("prompt_truncated")) if isinstance(arbiter_verdict, dict) else False
+    if isinstance(arbiter_verdict, dict):
+        if "tool_calls" in arbiter_verdict and "tool_calls" not in arbiter:
+            arbiter["tool_calls"] = arbiter_verdict["tool_calls"]
+        if "tool_calls_verified" in arbiter_verdict and "tool_calls_verified" not in arbiter:
+            arbiter["tool_calls_verified"] = bool(arbiter_verdict["tool_calls_verified"])
+        arbiter["prompt_truncated"] = bool(arbiter_verdict.get("prompt_truncated")) or bool(arbiter.get("prompt_truncated"))
+    else:
+        arbiter["prompt_truncated"] = bool(arbiter.get("prompt_truncated"))
 
     applied, ceiling_reason, cap = _enforce_accuracy_ceiling(
         deliberations,
@@ -4320,8 +4370,31 @@ def adjudicate_verdicts(
                     forensic_error = f"Stage 2 verifier forensic audit failed: {issues or 'unverified manifest'}"
     if not forensic_error:
         arb_tc = arbiter.get("tool_calls")
-        if (arb_tc is not None and int(arb_tc or 0) > 0) or arbiter.get("tool_calls_verified") is False:
-            forensic_error = f"Stateless arbiter executed {int(arb_tc or 0)} tool call(s) (verified={arbiter.get('tool_calls_verified')}); zero tools allowed"
+        if (
+            (arb_tc is not None and int(arb_tc or 0) > 0)
+            or arbiter.get("tool_calls_verified") is False
+            or ("tool_calls" in arbiter and arb_tc is None)
+        ):
+            forensic_error = (
+                f"Stateless arbiter executed {arb_tc!r} tool call(s) "
+                f"(verified={arbiter.get('tool_calls_verified')}); zero tools allowed"
+            )
+    if not forensic_error:
+        bad_critics = [
+            str(d.get("persona") or d.get("role") or "critic")
+            for d in deliberations
+            if isinstance(d, dict)
+            and (
+                (d.get("tool_calls") is not None and int(d.get("tool_calls") or 0) > 0)
+                or d.get("tool_calls_verified") is False
+                or ("tool_calls" in d and d.get("tool_calls") is None)
+            )
+        ]
+        if bad_critics:
+            forensic_error = (
+                f"Stateless critic tool-call violation/unverified execution for: "
+                f"{', '.join(bad_critics)}; zero tools allowed"
+            )
     if not forensic_error and (
         any(bool(d.get("prompt_truncated")) for d in deliberations if isinstance(d, dict))
         or bool(arbiter.get("prompt_truncated"))

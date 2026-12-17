@@ -351,8 +351,9 @@ def _extract_expected_request_ids(deliberations: list[dict[str, Any]]) -> list[s
 
 
 def _default_audit_root() -> Path:
-    base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.council/workspace")
-    return Path(base).expanduser().resolve() / "audit"
+    from .paths import get_paths
+
+    return get_paths().audit_dir.resolve()
 
 
 def _is_confined_path(
@@ -1040,11 +1041,20 @@ def audit_critics_and_verifier(
             flaws.append("binary_prompt_truncation_detected: agy <truncated N bytes> marker triggered")
 
         raw_tc = d.get("tool_calls")
+        tc_verified = d.get("tool_calls_verified")
         if raw_tc is not None and int(raw_tc or 0) > 0:
             status = "TOOL_ERROR"
             reliability = "low"
             session_ok = False
             flaws.append(f"stateless_tool_call_violation: critic executed {int(raw_tc)} tool call(s)")
+        elif tc_verified is False or ("tool_calls" in d and raw_tc is None):
+            status = "TOOL_ERROR"
+            reliability = "low"
+            session_ok = False
+            flaws.append(
+                f"stateless_tool_call_unverified: tool_calls={raw_tc!r}, "
+                f"tool_calls_verified={tc_verified!r}"
+            )
 
         # Validate grounded_citations against files on disk
         raw_cits = [str(c) for c in (d.get("grounded_citations") or []) if str(c).strip()]

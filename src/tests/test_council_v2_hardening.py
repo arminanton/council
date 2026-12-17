@@ -6,7 +6,6 @@ import asyncio
 import importlib.util
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import time
@@ -598,13 +597,16 @@ def test_workstream_d_watchdog_loop_detection_timeouts_and_process_kill(
         calls["n"] += 1
         raise TimeoutError("timed out")
 
-    with pytest.raises(client.CouncilBackendUnavailable, match="circuit breaker"):
+    with pytest.raises(client.CouncilBackendUnavailable, match="timed out"):
         client._retry_backend_call(_always_timeout, what="agy/m", provider_key="agy")
     assert calls["n"] == 2
+    with pytest.raises(client.CouncilBackendUnavailable, match="circuit breaker"):
+        client._retry_backend_call(_always_timeout, what="agy/m", provider_key="agy")
+    assert calls["n"] == 4
     # Subsequent call fails immediately with attempts=0 while circuit breaker is open
     with pytest.raises(client.CouncilBackendUnavailable, match="circuit breaker open"):
         client._retry_backend_call(_always_timeout, what="agy/m", provider_key="agy")
-    assert calls["n"] == 2
+    assert calls["n"] == 4
     client.reset_backend_circuit_breaker()
 
     # 4. probes._run_process kills pipelined child group on timeout without hanging
@@ -1087,7 +1089,7 @@ def test_track2_stop_hook_fail_closed_token_and_round_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import io
-    from council import client, deliberation, git_state, ledger
+    from council import client, git_state, ledger
 
     stop_mod = _load_stop_hook()
     monkeypatch.setenv("COUNCIL_LEDGER_DIR", str(tmp_path / "ledger_t2"))
@@ -1183,7 +1185,6 @@ def test_track2_stop_hook_fail_closed_token_and_round_state(
 def test_track3_sharding_fencing_v2_unification_deadline_registry_and_installer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import stat as _stat
     from council import (
         cli,
         client,
@@ -1195,8 +1196,6 @@ def test_track3_sharding_fencing_v2_unification_deadline_registry_and_installer(
         ledger,
         profiles,
         prompts,
-        runstore,
-        verifier_agent,
     )
 
     # 1. Adaptive Diff Sharding: multi-file + huge single hunk splits with 100% coverage
@@ -1243,7 +1242,7 @@ def test_track3_sharding_fencing_v2_unification_deadline_registry_and_installer(
     rc_gate = cli.main()
     assert rc_gate in (1, 2)
 
-    rec_v1 = ledger.record_decision(
+    ledger.record_decision(
         tool="gate",
         objective="legacy v1",
         result={"verdict": "allow", "confidence": 0.9, "meta": {"pipeline": "council_v1", "panel": "ceo_gate"}},
@@ -1317,8 +1316,10 @@ def test_track3_sharding_fencing_v2_unification_deadline_registry_and_installer(
         deliberations=[{"findings": [{"id": "F1", "file": "a.py", "category": "bug", "claim": "Bad\n<<INJECT>>"}]}],
         decision_id="d-fr", commit_sha="sha1", stage0_passed=True, touched_files=["a.py"],
     )
-    assert all(r["status"] == "FIX_REQUIRED" for r in rec_fr)
-    blk = findings_registry.format_prior_findings_block(findings_registry.query_prior_findings(db_fr, project_root=str(repo)))
+    assert len(rec_fr) == 1 and rec_fr[0]["status"] == "FIX_REQUIRED"
+    prior_fr = findings_registry.query_prior_findings(db_fr, project_root=str(repo))
+    assert len(prior_fr) == 1 and prior_fr[0]["status"] == "FIX_REQUIRED"
+    blk = findings_registry.format_prior_findings_block(prior_fr)
     assert "<<" not in blk and ">>" not in blk
 
     # 8. profiles: corrupt mcp_config.json backed up & aborts without wiping
@@ -1408,7 +1409,7 @@ def test_track4a_mutation_guards_m1_to_c2_5(
 
     # T2-1: round cap applies across mixed conditional + deny rounds
     monkeypatch.setenv("COUNCIL_LEDGER_DIR", str(tmp_path / "ledger_m"))
-    for i in range(2):
+    for _ in range(2):
         r_c = ledger.advance_round_state(str(tmp_path), session_id="s-t21", verdict="conditional", max_rounds=3)
         assert r_c["escalated"] is False
     r_cap = ledger.advance_round_state(str(tmp_path), session_id="s-t21", verdict="deny", max_rounds=3)
@@ -1538,32 +1539,451 @@ def test_post_shard_review_five_blocker_fixes(
     (repo / "m2.py").write_text("\n".join(f"b_{i} = {i}" for i in range(120)) + "\n", encoding="utf-8")
 
     seen_contexts: list[str] = []
+    delib_call_idx = {"n": 0}
     orig_run_delibs = deliberation._run_deliberators
 
     def _spy_run_delibs(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        delib_call_idx["n"] += 1
         if kwargs.get("context_by_persona"):
             seen_contexts.extend(kwargs["context_by_persona"].values())
         else:
             seen_contexts.append(str(kwargs.get("context") or ""))
-        return orig_run_delibs(*args, **kwargs)
+        res_d = orig_run_delibs(*args, **kwargs)
+        # Wave 1 (sharded calls before re-deliberation) emits a veto & blocker;
+        # Wave 2 (context_by_persona set) tries to drop it, testing Wave 1 survival.
+        if not kwargs.get("context_by_persona"):
+            if res_d:
+                res_d[0]["veto"] = True
+                res_d[0]["veto_reason"] = "wave1 critical veto"
+                res_d[0]["grounded_citations"] = ["m1.py:1"]
+                res_d[0]["findings"] = [{"id": "F-W1", "file": "m1.py", "category": "bug", "claim": "wave1-blocker-1", "severity": "blocker"}]
+        else:
+            for item_d in res_d:
+                item_d["veto"] = False
+                item_d["veto_reason"] = ""
+                item_d["findings"] = []
+        return res_d
 
     monkeypatch.setattr(deliberation, "_run_deliberators", _spy_run_delibs)
     monkeypatch.setattr(verifier_agent, "verification_enabled", lambda *_a, **_kw: True)
     monkeypatch.setattr(verifier_agent, "build_brief", lambda *_a, **_kw: ["check m1"])
+    large_findings = [
+        {
+            "label": f"VR-{idx}",
+            "status": "fail" if idx == 1 else "pass",
+            "detail": f"Detail {idx} " + ("X" * 350),
+            "command": f"pytest -k test_{idx}",
+        }
+        for idx in range(1, 26)
+    ]
     monkeypatch.setattr(
         verifier_agent,
         "run_verification",
         lambda *_a, **_kw: {
             "ran": True, "provider": "agy", "strategy": "local_readonly",
-            "findings": [{"label": "VR-1", "status": "pass", "detail": "ok", "command": "pytest"}],
-            "receipts": [{"criterion_id": "VR-1", "command": "pytest", "status": "pass", "exit_code": 0, "stdout_tail": "1 passed"}],
+            "findings": large_findings,
+            "receipts": [
+                {
+                    "criterion_id": f["label"],
+                    "command": f["command"],
+                    "status": f["status"],
+                    "exit_code": 1 if f["status"] == "fail" else 0,
+                    "stdout_tail": f["detail"],
+                }
+                for f in large_findings
+            ],
         },
     )
     monkeypatch.setattr(verifier_agent, "findings_for_persona", lambda vr, _pid: vr["findings"])
-    deliberation.run_council_v2("Shard redelib test", repo_path=str(repo), panel="fast", session_id="s-sh-rd")
+    res_sh_rd = deliberation.run_council_v2("Shard redelib test", repo_path=str(repo), panel="fast", session_id="s-sh-rd")
     assert any("Scope note: Other changed files are audited in parallel shards" in c for c in seen_contexts)
     redelib_ctxs = [c for c in seen_contexts if "[Findings for your specific concerns]" in c]
     assert redelib_ctxs and all(len(c) < 6000 for c in redelib_ctxs)
+    assert any(d.get("veto") is True and "wave1 critical veto" in str(d.get("veto_reason") or "") for d in res_sh_rd["deliberations"])
+    assert any("wave1-blocker-1" in str(f.get("claim") or "") for d in res_sh_rd["deliberations"] for f in (d.get("findings") or []))
+
+
+def test_live_audit_d259a27_13_blocker_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import sqlite3
+    from council import (
+        autocheck,
+        client,
+        deliberation,
+        findings_registry,
+        forensics,
+        ledger,
+        parsing,
+        verification,
+        watchdog,
+    )
+
+    # #1 & #2: coerce_deliberator / coerce_arbiter / adjudicate_verdicts preserve & enforce tool_calls, tool_calls_verified, prompt_truncated
+    repo = tmp_path / "repo_13"
+    repo.mkdir()
+    _init_git(repo)
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    cd = parsing.coerce_deliberator(
+        {"persona": "skeptic", "claim": "ok", "confidence": 0.8, "tool_calls": 0, "tool_calls_verified": False, "prompt_truncated": True},
+        persona="skeptic", role="Skeptic", lens="l", model="m", raw_text="{}", parse_ok=True,
+    )
+    assert cd["tool_calls"] == 0 and cd["tool_calls_verified"] is False and cd["prompt_truncated"] is True
+
+    ca = parsing.coerce_arbiter(
+        {"verdict": "allow", "what_user_seems_to_want": "w", "what_evidence_supports": "s", "safest_reversible_path": "p", "most_likely_wrong_point": "m", "fastest_uncertainty_reducing_check": "c", "accuracy_ceiling_applied": False, "accuracy_ceiling_reason": "r", "required_checks": [], "safe_alternative": "a", "tool_calls": None, "tool_calls_verified": False, "prompt_truncated": True},
+        raw_text="{}", parse_ok=True,
+    )
+    assert ca["tool_calls"] is None and ca["tool_calls_verified"] is False and ca["prompt_truncated"] is True
+
+    env = deliberation.prepare_blind_envelope(repo_path=str(repo), spec="Audit 13", panel="fast", session_id="s-13")
+    base_critics = [
+        {
+            "persona": p, "role": p.title(), "lens": "l", "claim": "ok", "confidence": 0.8,
+            "evidence": ["app.py:1"], "assumptions": ["a"], "falsifier": "f",
+            "user_agreement_risk": "low", "best_counterargument": "b", "key_points": ["app.py:1"],
+            "sources": ["app.py:1"], "grounded_citations": ["app.py:1"], "veto": False, "veto_reason": "",
+            "tool_calls": 0, "tool_calls_verified": True, "prompt_truncated": False,
+        }
+        for p in env["personas"]
+    ]
+    good_arb = {
+        "verdict": "allow", "what_user_seems_to_want": "w", "what_evidence_supports": "s",
+        "safest_reversible_path": "p", "most_likely_wrong_point": "m",
+        "fastest_uncertainty_reducing_check": "c", "accuracy_ceiling_applied": False,
+        "accuracy_ceiling_reason": "r", "required_checks": [], "safe_alternative": "a",
+        "tool_calls": 0, "tool_calls_verified": True, "prompt_truncated": False,
+    }
+    good_audits = [{"persona": p, "reliability": "high", "status": "CLEAN", "session_ok": True, "flaws": []} for p in env["personas"]]
+
+    bad_critic_tc = [dict(c) for c in base_critics]
+    bad_critic_tc[0]["tool_calls"] = None
+    res_c_none = deliberation.adjudicate_verdicts(
+        repo_path=str(repo), git_state_hash=env["git_state_hash"], stage0_report=env["stage0_report"],
+        critic_verdicts=bad_critic_tc, arbiter_verdict=good_arb, critic_session_audits=good_audits,
+        spec="Audit 13", panel="fast", session_id="s-13-cn", record_ledger=False,
+    )
+    assert res_c_none["verdict"] == "deny" and "tool-call" in res_c_none["meta"]["forensic_error"].lower()
+
+    bad_critic_uv = [dict(c) for c in base_critics]
+    bad_critic_uv[0]["tool_calls_verified"] = False
+    res_c_uv = deliberation.adjudicate_verdicts(
+        repo_path=str(repo), git_state_hash=env["git_state_hash"], stage0_report=env["stage0_report"],
+        critic_verdicts=bad_critic_uv, arbiter_verdict=good_arb, critic_session_audits=good_audits,
+        spec="Audit 13", panel="fast", session_id="s-13-cu", record_ledger=False,
+    )
+    assert res_c_uv["verdict"] == "deny" and "unverified" in res_c_uv["meta"]["forensic_error"].lower()
+
+    bad_arb_uv = dict(good_arb, tool_calls_verified=False)
+    res_a_uv = deliberation.adjudicate_verdicts(
+        repo_path=str(repo), git_state_hash=env["git_state_hash"], stage0_report=env["stage0_report"],
+        critic_verdicts=base_critics, arbiter_verdict=bad_arb_uv, critic_session_audits=good_audits,
+        spec="Audit 13", panel="fast", session_id="s-13-au", record_ledger=False,
+    )
+    assert res_a_uv["verdict"] == "deny" and "arbiter" in res_a_uv["meta"]["forensic_error"].lower()
+
+    # #3: Stateless providers & forensics
+    monkeypatch.setenv("COUNCIL_COPILOT_TOOLS", "read_file,grep")
+    cop_cmd = client._cli_command("copilot-cli", "gpt-5", "hi", stateless=True)
+    idx_at = cop_cmd.index("--available-tools")
+    assert cop_cmd[idx_at + 1] == ""
+
+    class _Stream:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+            self._read = False
+
+        async def read(self, _n: int = -1) -> bytes:
+            if self._read:
+                return b""
+            self._read = True
+            return self._data
+
+    class _Stdin:
+        def write(self, _data: bytes) -> None:
+            return None
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    async def _fake_exec(*_a: Any, **_kw: Any):
+        class _P:
+            pid = 999999
+            returncode = 0
+            stdin = _Stdin()
+            stdout = _Stream(b"ok")
+            stderr = _Stream(b"")
+
+            async def wait(self) -> int:
+                return 0
+
+            def kill(self) -> None:
+                return None
+
+        return _P()
+
+    monkeypatch.setattr(client.asyncio, "create_subprocess_exec", _fake_exec)
+    monkeypatch.setattr(client.shutil, "which", lambda *_a: "/usr/bin/true")
+    r_cop = asyncio.run(client.cli_call("sys", "hi", provider="copilot-cli", model="gpt-5", stateless=True))
+    assert r_cop.tool_calls == 0 and r_cop.tool_calls_verified is True
+    r_codex = asyncio.run(client.cli_call("sys", "hi", provider="codex", model="gpt-5.3-codex", stateless=True))
+    assert r_codex.tool_calls is None and r_codex.tool_calls_verified is False
+    r_gem = asyncio.run(client.cli_call("sys", "hi", provider="gemini-cli", model="gemini-4", stateless=True))
+    assert r_gem.tool_calls is None and r_gem.tool_calls_verified is False
+
+    fa = forensics.audit_critics_and_verifier(
+        deliberations=[{"persona": "skeptic", "parse_ok": True, "tool_calls": 0, "tool_calls_verified": False, "grounded_citations": ["app.py:1"]}],
+        repo_root=repo,
+    )
+    assert fa["all_clean"] is False and fa["critic_session_audits"][0]["status"] == "TOOL_ERROR"
+    fa_none = forensics.audit_critics_and_verifier(
+        deliberations=[{"persona": "skeptic", "parse_ok": True, "tool_calls": None, "tool_calls_verified": True, "grounded_citations": ["app.py:1"]}],
+        repo_root=repo,
+    )
+    assert fa_none["all_clean"] is False and fa_none["critic_session_audits"][0]["status"] == "TOOL_ERROR"
+
+    # #5: Validator flags
+    for bad_cmd in (
+        "pytest -c /tmp/evil.ini",
+        "pytest --config-file=/tmp/evil.ini",
+        "pytest --confcutdir=/tmp",
+        "pytest -p arbitrary_plugin",
+        "rg --hostname-bin /tmp/evil foo",
+        "pytest -o foo=bar",
+        "pytest --pyargs evil",
+        "git grep -f /tmp/pats foo",
+        "git grep --file=/tmp/pats foo",
+        "git grep --no-index foo",
+    ):
+        assert verification.validate_command(bad_cmd)[0] is False, f"Expected reject: {bad_cmd}"
+    assert verification.validate_command("pytest -rs -q")[0] is True
+    assert verification.validate_command("pytest -rp")[0] is True
+
+    # #6: Autocheck hardening (repo-escaping venv symlink, pyright/tsc exit-0 + stderr, unmodified caller, clippy fail/timeout/exception)
+    proj = tmp_path / "ac_proj"
+    (proj / ".venv" / "bin").mkdir(parents=True)
+    (proj / "node_modules" / ".bin").mkdir(parents=True)
+    outside_ruff = tmp_path / "outside_ruff"
+    outside_ruff.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    outside_ruff.chmod(0o755)
+    (proj / ".venv" / "bin" / "ruff").symlink_to(outside_ruff)
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+
+    (proj / "pyproject.toml").write_text("", encoding="utf-8")
+    (proj / "pyrightconfig.json").write_text("{}", encoding="utf-8")
+    (proj / "tsconfig.json").write_text("{}", encoding="utf-8")
+    (proj / "Cargo.toml").write_text("[package]\nname='x'\nversion='0.1.0'\n", encoding="utf-8")
+    (proj / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (proj / "view.tsx").write_text("export const a = 1;\n", encoding="utf-8")
+    (proj / "caller.ts").write_text("import { a } from './view';\n", encoding="utf-8")
+    (proj / "lib.rs").write_text("pub fn f() {}\n", encoding="utf-8")
+
+    # pyright & tsc exit 0 + stderr -> error & untrusted
+    pyright_shim = proj / ".venv" / "bin" / "pyright"
+    pyright_shim.write_text("#!/bin/sh\necho '{\"generalDiagnostics\": []}'\necho 'fatal stderr' >&2\nexit 0\n", encoding="utf-8")
+    pyright_shim.chmod(0o755)
+    tsc_shim = proj / "node_modules" / ".bin" / "tsc"
+    tsc_shim.write_text("#!/bin/sh\necho 'tsc fatal stderr' >&2\nexit 0\n", encoding="utf-8")
+    tsc_shim.chmod(0o755)
+    cargo_shim = proj / ".venv" / "bin" / "cargo"
+    cargo_shim.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    cargo_shim.chmod(0o755)
+    monkeypatch.setattr(
+        autocheck._verification,
+        "_run_one",
+        lambda cid, cmd, **_kw: verification.Receipt(
+            criterion_id=cid,
+            command=cmd,
+            status="timeout",
+            exit_code=124,
+            stdout_tail="",
+            stderr_tail="timed out",
+            duration_s=1.0,
+            ran_at="2026-12-16T00:00:00Z",
+        ),
+    )
+    diff_ac = (
+        "diff --git a/app.py b/app.py\n@@ -1,1 +1,1 @@\n+x = 2\n"
+        "diff --git a/view.tsx b/view.tsx\n@@ -1,1 +1,1 @@\n+export const a = 2;\n"
+        "diff --git a/lib.rs b/lib.rs\n@@ -1,1 +1,1 @@\n+pub fn f() -> i32 { 1 }\n"
+    )
+    ac_res = autocheck.run_diff_scoped_static_checks(str(proj), diff_ac, ["app.py", "view.tsx", "lib.rs"])
+    assert "ruff" not in ac_res["ran"]
+    assert any(s.get("tool") == "ruff" and s.get("status") == "skipped" for s in ac_res["skipped_checks"])
+    by_cid = {r["criterion_id"]: r for r in ac_res["receipts"]}
+    assert by_cid["stage0_pyright_diff"]["status"] == "error" and by_cid["stage0_pyright_diff"]["trusted"] is False
+    assert by_cid["stage0_tsc_diff"]["status"] == "error" and by_cid["stage0_tsc_diff"]["trusted"] is False
+    assert by_cid["stage0_clippy"]["status"] == "timeout" and by_cid["stage0_clippy"]["trusted"] is False
+    assert any("clippy:" in e for e in ac_res["diff_errors"])
+
+    # tsc error in unmodified caller.ts surfaces in diff_errors while out-of-hunk view.tsx:50 stays pre-existing
+    pyright_shim.write_text("#!/bin/sh\necho '{\"generalDiagnostics\": []}'\nexit 0\n", encoding="utf-8")
+    tsc_shim.write_text(
+        "#!/bin/sh\necho 'caller.ts(1,1): error TS2322: caller break'\necho 'view.tsx(50,1): error TS2322: old error'\nexit 1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(autocheck._verification, "_run_one", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("clippy boom")))
+    ac_res2 = autocheck.run_diff_scoped_static_checks(str(proj), diff_ac, ["app.py", "view.tsx", "lib.rs"])
+    assert any("caller.ts:1" in e for e in ac_res2["diff_errors"])
+    assert not any("view.tsx:50" in e for e in ac_res2["diff_errors"])
+    assert any("clippy: exception" in e for e in ac_res2["diff_errors"])
+    by_cid2 = {r["criterion_id"]: r for r in ac_res2["receipts"]}
+    assert by_cid2["stage0_clippy"]["status"] == "error" and by_cid2["stage0_clippy"]["trusted"] is False
+
+    # #7: Audit root & subprocess unification
+    custom_ws = tmp_path / "custom_ws_7"
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(custom_ws))
+    from council import paths as council_paths
+    assert client._audit_root() == council_paths.get_paths().audit_dir == forensics._default_audit_root()
+    assert client._scrubbed_cli_env("agy")["COUNCIL_WORKSPACE"] == str(custom_ws)
+    stop_mod = _load_stop_hook()
+    tok = "tok-live-7"
+    m_sub = client._write_running_marker(client._audit_root(), "sub-7", "agy", "m", client._audit_root() / "s.log", ["agy"], os.getpid(), subprocess_token=tok)
+    try:
+        monkeypatch.setenv("COUNCIL_SUBPROCESS", "1")
+        monkeypatch.setenv("COUNCIL_SUBPROCESS_TOKEN", tok)
+        assert stop_mod._is_verified_council_subprocess() is True
+        monkeypatch.delenv("COUNCIL_WORKSPACE", raising=False)
+        m_def = client._write_running_marker(client._audit_root(), "sub-7b", "agy", "m", client._audit_root() / "s2.log", ["agy"], os.getpid(), subprocess_token=tok)
+        try:
+            assert stop_mod._is_verified_council_subprocess() is True
+        finally:
+            m_def.unlink(missing_ok=True)
+    finally:
+        m_sub.unlink(missing_ok=True)
+        monkeypatch.delenv("COUNCIL_SUBPROCESS", raising=False)
+        monkeypatch.delenv("COUNCIL_SUBPROCESS_TOKEN", raising=False)
+
+    # #8: Circuit breaker single-call counting
+    client.reset_backend_circuit_breaker()
+    monkeypatch.setenv("COUNCIL_BACKEND_RETRIES", "3")
+    monkeypatch.setenv("COUNCIL_BACKEND_BACKOFF", "0.01")
+    monkeypatch.setenv("COUNCIL_RETRY_BUDGET_S", "1.0")
+    calls = {"n": 0}
+    def _always_timeout() -> None:
+        calls["n"] += 1
+        raise TimeoutError("timed out")
+    # 1st logical call (1 + 1 timeout retry = 2 attempts) -> streak is 1 (does not trip breaker)
+    with pytest.raises(client.CouncilBackendUnavailable, match="after 2 attempt"):
+        client._retry_backend_call(_always_timeout, what="agy/cb-m", provider_key="agy")
+    assert calls["n"] == 2
+    # 2nd consecutive timed-out call -> trips breaker
+    with pytest.raises(client.CouncilBackendUnavailable, match="circuit breaker tripped"):
+        client._retry_backend_call(_always_timeout, what="agy/cb-m", provider_key="agy")
+    assert calls["n"] == 4
+    # 3rd call -> circuit breaker open with 0 attempts
+    with pytest.raises(client.CouncilBackendUnavailable, match="circuit breaker open"):
+        client._retry_backend_call(_always_timeout, what="agy/cb-m", provider_key="agy")
+    assert calls["n"] == 4
+
+    # #9: Findings registry SQLite persistence (same-run OPEN/FIX_REQUIRED kept, prior-run OPEN on touched file -> FIXED)
+    db_9 = tmp_path / "fr_9.db"
+    findings_registry.upsert_finding_resolution(
+        db_9, project_root=str(repo), finding_key="old-open-key", title="old open", status="OPEN", file_path="app.py",
+    )
+    findings_registry.record_findings_from_adjudication(
+        db_9, project_root=str(repo),
+        arbiter_verdict={
+            "verdict": "allow",
+            "finding_dispositions": [
+                {"id": "F_OPEN", "disposition": "DEFERRED_NON_BLOCKING", "evidence": "e1"},
+                {"id": "F_FIX", "disposition": "CONFIRMED_WARNING", "evidence": "e2"},
+            ],
+            "autonomous_decisions": [
+                {"finding_id": "F_OPEN", "status": "OPEN", "detailed_rationale": "keep open"},
+                {"finding_id": "F_FIX", "status": "FIX_REQUIRED", "detailed_rationale": "fix req"},
+            ],
+        },
+        deliberations=[{"findings": [
+            {"id": "F_OPEN", "file": "app.py", "category": "style", "claim": "keep open"},
+            {"id": "F_FIX", "file": "app.py", "category": "bug", "claim": "fix req"},
+        ]}],
+        decision_id="d-9", commit_sha="sha9", stage0_passed=True, touched_files=["app.py"],
+    )
+    with sqlite3.connect(str(db_9)) as conn9:
+        st_map9 = {r[0]: r[1] for r in conn9.execute("SELECT title, status FROM findings_registry WHERE project_root=?", (str(repo),)).fetchall()}
+    assert st_map9["old open"] == "FIXED"
+    assert st_map9["keep open"] == "OPEN"
+    assert st_map9["fix req"] == "FIX_REQUIRED"
+
+    # #10: Ledger escalation reset on new git_state_hash
+    monkeypatch.setenv("COUNCIL_LEDGER_DIR", str(tmp_path / "ledger_10"))
+    monkeypatch.setenv("COUNCIL_MAX_ROUNDS", "5")
+    for _ in range(5):
+        r10 = ledger.advance_round_state(str(repo), session_id="s-10", verdict="deny", git_state_hash="aaa", max_rounds=5)
+    assert r10["escalated"] is True and r10["phase"] == "ESCALATED_TO_HUMAN"
+    r10_same = ledger.advance_round_state(str(repo), session_id="s-10", verdict="deny", git_state_hash="aaa", max_rounds=5)
+    assert r10_same["escalated"] is True and r10_same["phase"] == "ESCALATED_TO_HUMAN"
+    assert ledger.is_session_escalated(str(repo), session_id="s-10", git_state_hash="bbb") is False
+    r10_new = ledger.advance_round_state(str(repo), session_id="s-10", verdict="deny", git_state_hash="bbb", max_rounds=5)
+    assert r10_new["round_num"] == 1 and r10_new["escalated"] is False and r10_new["phase"] == "FULL"
+
+    # #11: Stop hook relative path when os.getcwd() != repo_root & single-commit get_recent_commit_diff
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    tx_rel = tmp_path / "tx_rel.jsonl"
+    tx_rel.write_text(json.dumps({"toolName": "edit_file", "arguments": {"Path": "app.py"}}) + "\n", encoding="utf-8")
+    assert stop_mod._transcript_has_repo_mutation(str(tx_rel), str(repo)) is True
+
+    repo_1c = tmp_path / "repo_1c"
+    repo_1c.mkdir()
+    _init_git(repo_1c)
+    (repo_1c / "only.py").write_text("val = 42\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_1c, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "first"], cwd=repo_1c, check=True)
+    from council import git_state
+    diff_1c, files_1c = git_state.get_recent_commit_diff(str(repo_1c), max_age_seconds=600)
+    assert "val = 42" in diff_1c and "only.py" in files_1c
+
+    # #12: Watchdog monotonic progress vs spinner/timer/period-2 oscillation
+    pt_mono = watchdog._ProgressTracker(started=0.0, stall_s=50.0, max_wall_s=200.0, repeat_max=15)
+    for i in range(1, 16):
+        lp, st, _ = pt_mono.observe(
+            now=float(i),
+            raw_sample=f"[{i}/50] {i * 6}% {i} passed",
+            log_size=i * 30,
+            cpu=1,
+            stall_s=50.0,
+        )
+        assert (lp, st) == (False, False)
+
+    pt_spin = watchdog._ProgressTracker(started=0.0, stall_s=50.0, max_wall_s=200.0, repeat_max=4)
+    spinners = ["|", "/", "-", "\\"]
+    for i in range(4):
+        lp_s, st_s, _ = pt_spin.observe(
+            now=float(i),
+            raw_sample=f"{spinners[i]} 12:00:0{i} ({i}s) 10{i} tokens",
+            log_size=(i + 1) * 20,
+            cpu=1,
+            stall_s=50.0,
+        )
+    assert lp_s is True and st_s is False
+
+    pt_osc = watchdog._ProgressTracker(started=0.0, stall_s=50.0, max_wall_s=200.0, repeat_max=4)
+    for i, msg in enumerate(["phase A", "phase B", "phase A", "phase B", "phase A", "phase B"]):
+        lp_o, st_o, rsn_o = pt_osc.observe(now=float(i), raw_sample=msg, log_size=(i + 1) * 20, cpu=1, stall_s=50.0)
+    assert lp_o is True and st_o is False and "period-2" in rsn_o
+
+    # #13: Untracked-only >15KB diff populates full_diff_path
+    repo_ut = tmp_path / "repo_ut13"
+    repo_ut.mkdir()
+    _init_git(repo_ut)
+    (repo_ut / "init.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_ut, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo_ut, check=True)
+    (repo_ut / "big_untracked.py").write_text("".join(f"line_{i} = '{'A' * 80}'\n" for i in range(250)), encoding="utf-8")
+    monkeypatch.setenv("COUNCIL_STAGE0_AUTOCHECK", "0")
+    env_ut = deliberation.prepare_blind_envelope(repo_path=str(repo_ut), spec="Untracked 15KB", panel="fast")
+    assert env_ut["stage0_report"].get("full_diff_path")
+    assert Path(env_ut["stage0_report"]["full_diff_path"]).exists()
 
 
 

@@ -353,7 +353,18 @@ def advance_round_state(
                     (proj, eff_sid),
                 )
             else:
-                round_num = prev_round + 1
+                hash_changed_after_esc = bool(
+                    prev_phase == "ESCALATED_TO_HUMAN"
+                    and eff_hash
+                    and prev_hash
+                    and prev_hash != eff_hash
+                )
+                if hash_changed_after_esc:
+                    round_num = 1
+                    prev_denies = 0
+                    prev_fps = []
+                else:
+                    round_num = prev_round + 1
                 consec_denies = prev_denies + 1
                 non_converging = bool(
                     consec_denies >= 3

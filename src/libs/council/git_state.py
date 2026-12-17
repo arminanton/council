@@ -403,7 +403,7 @@ def get_recent_commit_diff(
         base = get_recent_commit_base(root, max_age_seconds=max_age_seconds)
     if not base or base.startswith("-"):
         return "", []
-    diff_proc = _git(root, "diff", "--no-color", "--no-ext-diff", "--end-of-options", f"{base}..HEAD", timeout=5.0)
+    diff_proc = _git(root, "diff", "--no-color", "--no-ext-diff", "--end-of-options", base, "HEAD", timeout=5.0)
     if diff_proc is None or diff_proc.returncode != 0:
         return "", []
     diff_text = diff_proc.stdout.decode("utf-8", errors="replace")

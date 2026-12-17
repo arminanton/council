@@ -270,20 +270,6 @@ def _retry_backend_call(fn, *, what: str, cancel_check=None, provider_key: str |
             last_exc = exc
             is_to = _is_timeout_error(exc)
             if is_to:
-                with _CIRCUIT_LOCK:
-                    cur_streak, prev_ts = _CONSECUTIVE_TIMEOUTS.get(pkey, (0, 0.0))
-                    now_t = time.monotonic()
-                    if (now_t - prev_ts) > c_win:
-                        cur_streak = 0
-                    cur_streak += 1
-                    _CONSECUTIVE_TIMEOUTS[pkey] = (cur_streak, now_t)
-                    if cur_streak >= _CIRCUIT_BREAKER_THRESHOLD:
-                        raise CouncilBackendUnavailable(
-                            f"Council circuit breaker tripped for {pkey} after {cur_streak} consecutive timeouts: "
-                            f"{str(exc)[:240]}",
-                            attempts=attempts_used,
-                            last_error=str(exc),
-                        ) from exc
                 if timeout_retries >= 1:
                     break
                 timeout_retries += 1
@@ -302,6 +288,21 @@ def _retry_backend_call(fn, *, what: str, cancel_check=None, provider_key: str |
             if deadline is not None and (deadline.remaining() - sleep_s) <= 1.0:
                 break
             time.sleep(max(0.0, sleep_s))
+    if last_exc is not None and _is_timeout_error(last_exc):
+        with _CIRCUIT_LOCK:
+            cur_streak, prev_ts = _CONSECUTIVE_TIMEOUTS.get(pkey, (0, 0.0))
+            now_t = time.monotonic()
+            if (now_t - prev_ts) > c_win:
+                cur_streak = 0
+            cur_streak += 1
+            _CONSECUTIVE_TIMEOUTS[pkey] = (cur_streak, now_t)
+            if cur_streak >= _CIRCUIT_BREAKER_THRESHOLD:
+                raise CouncilBackendUnavailable(
+                    f"Council circuit breaker tripped for {pkey} after {cur_streak} consecutive timeouts: "
+                    f"{str(last_exc)[:240]}",
+                    attempts=attempts_used,
+                    last_error=str(last_exc),
+                ) from last_exc
     raise CouncilBackendUnavailable(
         f"Council backend unavailable for {what} after {attempts_used} attempt(s): "
         f"{str(last_exc)[:300]}",
@@ -680,8 +681,9 @@ def _agy_isolation_settings_json(*, stateless: bool = True) -> str:
 
 
 def _audit_root() -> Path:
-    base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.council/workspace")
-    p = Path(base) / "audit"
+    from .paths import get_paths
+
+    p = get_paths().audit_dir
     p.mkdir(parents=True, exist_ok=True)
     (p / "_running").mkdir(parents=True, exist_ok=True)
     return p
@@ -789,6 +791,8 @@ def _scrubbed_cli_env(provider: str | None = None) -> dict[str, str]:
             sub_env[k] = val
     sub_env["COUNCIL_SUBPROCESS"] = "1"
     sub_env["COUNCIL_SUBPROCESS_TOKEN"] = secrets.token_hex(16)
+    if "COUNCIL_WORKSPACE" in os.environ:
+        sub_env["COUNCIL_WORKSPACE"] = os.environ["COUNCIL_WORKSPACE"]
     return sub_env
 
 
@@ -1405,6 +1409,19 @@ async def cli_call(
         if is_agy and used_stream_output:
             tool_calls: int | None = _count_agy_stream_tool_calls(raw_text)
             tool_calls_verified = True
+        elif (
+            is_stateless
+            and provider.strip().lower() in {"copilot", "copilot-cli"}
+            and "--available-tools" in command
+        ):
+            at_idx = command.index("--available-tools")
+            next_arg = command[at_idx + 1] if (at_idx + 1) < len(command) else None
+            if next_arg == "":
+                tool_calls = 0
+                tool_calls_verified = True
+            else:
+                tool_calls = None
+                tool_calls_verified = False
         else:
             tool_calls = None
             tool_calls_verified = False

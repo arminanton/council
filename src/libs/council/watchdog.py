@@ -88,6 +88,10 @@ _TOKEN_COUNTER_RE = re.compile(
     r"|\b\d+\s*tokens?\b",
     re.IGNORECASE,
 )
+_PROGRESS_TOKEN_RE = re.compile(
+    r"\b\d+\s*/\s*\d+\b|\b\d+(?:\.\d+)?%|\b\d+\s*(?:passed|failed|skipped|completed|done|verified|tests|files|items|checks)\b",
+    re.IGNORECASE,
+)
 _STANDALONE_NUM_RE = re.compile(r"(?<![A-Za-z0-9_.-])\d+(?![A-Za-z0-9_.-])")
 
 
@@ -101,7 +105,17 @@ def _normalize_progress_text(text: str) -> str:
     s = _CLOCK_TS_RE.sub(" ", s)
     s = _ELAPSED_RE.sub(" ", s)
     s = _TOKEN_COUNTER_RE.sub(" ", s)
+    saved_tokens: list[str] = []
+
+    def _stash_progress_token(m: re.Match[str]) -> str:
+        idx = len(saved_tokens)
+        saved_tokens.append(m.group(0))
+        return f"__PROG_TOK_{idx}__"
+
+    s = _PROGRESS_TOKEN_RE.sub(_stash_progress_token, s)
     s = _STANDALONE_NUM_RE.sub("<N>", s)
+    for idx, tok in enumerate(saved_tokens):
+        s = s.replace(f"__PROG_TOK_{idx}__", tok)
     lines = [" ".join(ln.split()) for ln in s.splitlines()]
     return "\n".join(ln for ln in lines if ln)
 

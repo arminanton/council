@@ -6,8 +6,6 @@ identical canned schema fields. They run against the SHIPPED src defaults
 they need no network and double as a coherence check on the defaults.
 """
 
-import json
-import os
 from pathlib import Path
 
 import pytest
@@ -93,7 +91,6 @@ def test_peer_review_produces_valid_borda_ballots(env):
 
 def test_one_deliberator_failure_degrades_not_aborts(env, monkeypatch):
     import council.deliberation as deliberation
-    from council.client import ModelResponse
 
     calls = {"n": 0}
     real = deliberation.call_model

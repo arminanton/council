@@ -6,9 +6,7 @@ workspace. Runnable under pytest, or directly: ``python test_daemon_control.py``
 
 from __future__ import annotations
 
-import json
 import os
-import socket
 import subprocess
 import sys
 import tempfile
@@ -144,8 +142,8 @@ def test_daemon_cancel_inflight(monkeypatch=None):
         return {"verdict": "done"}
 
     # Patch the core the worker invokes.
-    server._call_tool_inprocess = slow_tool  # type: ignore[assignment]
-    sys.modules["council.server"]._call_tool_inprocess = slow_tool  # type: ignore
+    server._call_tool_inprocess = slow_tool
+    sys.modules["council.server"]._call_tool_inprocess = slow_tool
 
     d = dmod.CouncilDaemon()
     try:
@@ -184,7 +182,7 @@ def test_daemon_reaper_enforces_ceiling():
                 st.checkpoint()
         return {"verdict": "done"}
 
-    server._call_tool_inprocess = slow_tool  # type: ignore[assignment]
+    server._call_tool_inprocess = slow_tool
 
     d = dmod.CouncilDaemon()
     try:

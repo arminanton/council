@@ -573,12 +573,18 @@ def run_diff_scoped_static_checks(
 
     def _find_tool(name: str) -> str | None:
         exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        root_res = Path(root).resolve()
         for cand in (
             os.path.join(root, ".venv", "bin", name),
             os.path.join(root, "venv", "bin", name),
             os.path.join(exe_dir, name),
         ):
             if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                try:
+                    if not Path(cand).resolve().is_relative_to(root_res):
+                        continue
+                except OSError:
+                    continue
                 return cand
         return shutil.which(name)
 
@@ -696,6 +702,10 @@ def run_diff_scoped_static_checks(
                     "stderr_tail": str(exc)[:400],
                     "trusted": False,
                 })
+        else:
+            reason = "ruff binary not found"
+            preexisting_notes.append(f"ruff skipped: {reason}")
+            skipped_checks.append({"tool": "ruff", "status": "skipped", "reason": reason})
 
         mypy_bin = _find_tool("mypy")
         if mypy_bin:
@@ -761,6 +771,10 @@ def run_diff_scoped_static_checks(
                     "stderr_tail": str(exc)[:400],
                     "trusted": False,
                 })
+        else:
+            reason = "mypy binary not found"
+            preexisting_notes.append(f"mypy skipped: {reason}")
+            skipped_checks.append({"tool": "mypy", "status": "skipped", "reason": reason})
 
         pyright_bin = _find_tool("pyright")
         pyright_configured = os.path.isfile(os.path.join(root, "pyrightconfig.json")) or "[tool.pyright" in _read(root, "pyproject.toml")
@@ -811,7 +825,7 @@ def run_diff_scoped_static_checks(
                             in_diff_p.append(f"pyright:{rel_f}:{ln_s}: {msg}")
                         else:
                             pre_p += 1
-                    if proc.returncode != 0 and not parsed_err_diag:
+                    if (proc.returncode != 0 and not parsed_err_diag) or (proc.stderr or "").strip():
                         pyright_err_rc = proc.returncode or 1
                         pyright_err_tail = ((proc.stderr or "") + "\n" + raw_out).strip()[:800] or f"pyright exited {proc.returncode} without diagnostics"
                         break
@@ -885,11 +899,14 @@ def run_diff_scoped_static_checks(
                         rel_f = m.group(1).replace("\\", "/").lstrip("./")
                         ln_s = int(m.group(2))
                         msg = m.group(3)[:120]
-                        if rel_f in ts_files and _in_hunk(rel_f, ln_s):
-                            in_diff_t.append(f"tsc:{rel_f}:{ln_s}: {msg}")
+                        if rel_f in ts_files:
+                            if _in_hunk(rel_f, ln_s):
+                                in_diff_t.append(f"tsc:{rel_f}:{ln_s}: {msg}")
+                            else:
+                                pre_t += 1
                         else:
-                            pre_t += 1
-                    if proc.returncode != 0 and not parsed_any_t:
+                            in_diff_t.append(f"tsc:{rel_f}:{ln_s}: {msg}")
+                    if (proc.returncode != 0 and not parsed_any_t) or (proc.stderr or "").strip():
                         tsc_err_rc = proc.returncode or 1
                         tsc_err_tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[:800] or f"tsc exited {proc.returncode}"
                         diff_errors.append(f"tsc: tool error (exit {tsc_err_rc}): {tsc_err_tail[:120]}")
@@ -941,12 +958,23 @@ def run_diff_scoped_static_checks(
                     output_cap=4000,
                 )
                 rd = rec.to_dict()
-                rd["trusted"] = True
+                rd["trusted"] = rec.status in ("pass", "fail")
                 receipts.append(rd)
                 if rec.status == "fail":
                     diff_errors.append(f"clippy: exit {rec.exit_code}")
+                elif rec.status != "pass":
+                    diff_errors.append(f"clippy: {rec.status} ({rec.stderr_tail[:120]})")
             except Exception as exc:
-                preexisting_notes.append(f"clippy skipped: {exc}")
+                diff_errors.append(f"clippy: exception ({exc})")
+                receipts.append({
+                    "criterion_id": "stage0_clippy",
+                    "command": "cargo clippy --offline --all-targets -- -D warnings",
+                    "status": "error",
+                    "exit_code": 1,
+                    "stdout_tail": "",
+                    "stderr_tail": str(exc)[:400],
+                    "trusted": False,
+                })
 
     return {
         "ran": ran,

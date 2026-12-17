@@ -399,6 +399,12 @@ def coerce_deliberator(
         record["coerced_fields"] = coerced_fields
     if fabricated_citations:
         record["confidence"] = min(record["confidence"], 0.40)
+    if "tool_calls" in p:
+        record["tool_calls"] = p["tool_calls"]
+    if "tool_calls_verified" in p:
+        record["tool_calls_verified"] = bool(p["tool_calls_verified"])
+    if "prompt_truncated" in p:
+        record["prompt_truncated"] = bool(p["prompt_truncated"])
     if not record["parse_ok"]:
         # Honest degradation: keep the raw text visible, do not pretend confidence.
         record["confidence"] = min(record["confidence"], 0.35)
@@ -575,6 +581,12 @@ def coerce_arbiter(
     fix_plan = p.get("fix_plan") if p.get("fix_plan") is not None else p.get("re_plan")
     if fix_plan is not None:
         record["fix_plan"] = fix_plan if isinstance(fix_plan, list) else as_text(fix_plan, default="")
+    if "tool_calls" in p:
+        record["tool_calls"] = p["tool_calls"]
+    if "tool_calls_verified" in p:
+        record["tool_calls_verified"] = bool(p["tool_calls_verified"])
+    if "prompt_truncated" in p:
+        record["prompt_truncated"] = bool(p["prompt_truncated"])
     if not record["parse_ok"]:
         record["raw"] = raw_text[:1500]
     return record

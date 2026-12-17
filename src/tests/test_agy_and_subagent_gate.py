@@ -291,6 +291,7 @@ def test_ledger_migration_and_gate_git_state_hash(tmp_path: Path):
     repo.mkdir()
     _init_git_repo(repo)
     (repo / "lib.py").write_text("def greet():\n    return 'hi'\n")
+    (repo / "test_lib.py").write_text("from lib import greet\n\ndef test_greet():\n    assert greet() == 'hi'\n")
     subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
 
@@ -757,14 +758,6 @@ def test_classify_receipt_category_does_not_misclassify_build_as_browser() -> No
     assert deliberation._classify_receipt_category(
         {"criterion_id": "check", "command": "pytest -k test_types"}
     ) == "test"
-
-
-def _init_git_repo(repo: Path) -> None:
-    import subprocess
-
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=repo, check=True)
-    subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, check=True)
 
 
 def test_adjudicate_verdicts_cache_miss_recomputes_stage0_and_blocks_forged_report(
@@ -1738,9 +1731,10 @@ def test_commit_then_touch_does_not_shadow_recent_commit_slop_or_subproject(
 
     insp = git_state.inspect_repo_changes(repo)
     assert insp["has_substantive_edits"] is True
+    assert isinstance(insp["files"], list)
     assert "core.py" in insp["files"]
     assert "utils.py" in insp["files"]
-    assert stub_expr in insp["diff_text"]
+    assert stub_expr in str(insp["diff_text"])
 
     env = deliberation.prepare_blind_envelope(
         repo_path=str(repo),
@@ -2210,7 +2204,6 @@ def test_adjudicate_verdicts_enforces_ceo_gate_quorum_uniqueness_parse_health_an
 def test_daemon_runstore_job_key_and_prepare_blind_envelope_bypass_stale_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import json
     import subprocess
     from council import daemon_client, runstore, server
 
@@ -2261,7 +2254,6 @@ def test_daemon_runstore_job_key_and_prepare_blind_envelope_bypass_stale_cache(
 def test_gate_low_risk_catches_recent_commit_slop_and_blocks_untrusted_evidence_receipts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import json
     import subprocess
     from council import deliberation, server
 
@@ -2475,7 +2467,7 @@ def test_batch_1n_hardening_routing_and_branding(tmp_path: Path, monkeypatch: py
     subprocess.run(["git", "add", "app.py"], cwd=unborn, check=True)
     chg = git_state.inspect_repo_changes(unborn)
     assert chg["has_substantive_edits"] is True
-    assert "app.py" in chg["files"]
+    assert isinstance(chg["files"], list) and "app.py" in chg["files"]
     gv = deliberation.gate("Ship", workdir=str(unborn), verdict_only=True, stage0=True, record_ledger=False)
     assert gv["verdict"] == "deny"
     assert set(gv) <= {"verdict", "confidence", "required_checks", "safe_alternative", "most_likely_wrong_point", "fastest_uncertainty_reducing_check", "accuracy_ceiling_applied", "verdict_only", "gate", "risk_level_normalized", "stage0", "meta"}
@@ -2514,7 +2506,7 @@ def test_batch_1n_hardening_routing_and_branding(tmp_path: Path, monkeypatch: py
 
     # 7. ledger.has_fresh_verdict rejects stage0_all_passed=False and conditional+grounded_citations, and writes The Council branding
     g_ui = git_state.compute_git_state_hash(ui_repo)
-    rec = ledger.record_decision(
+    rec_ui = ledger.record_decision(
         tool="gate",
         objective="UI gate",
         result={"verdict": "conditional", "confidence": 0.7, "panel": "ceo_gate", "arbiter_profile": "true_ceo", "deliberations": [{"persona": "skeptic", "grounded_citations": ["app.tsx"], "veto": True}], "meta": {"personas": ["skeptic"], "routing_reasons": ["UI diff"]}},
@@ -2522,7 +2514,7 @@ def test_batch_1n_hardening_routing_and_branding(tmp_path: Path, monkeypatch: py
         git_state_hash=g_ui,
         stage0_payload={"stage0_all_passed": False, "stage0_blockers": []},
     )
-    assert Path(rec["adr_path"]).read_text().startswith("# The Council")
+    assert Path(rec_ui["adr_path"]).read_text().startswith("# The Council")
     assert ledger.has_fresh_verdict(g_ui, project_root=str(ui_repo), require_stage0_pass=True) is None
     rec_allow = ledger.record_decision(
         tool="gate",
@@ -2533,8 +2525,8 @@ def test_batch_1n_hardening_routing_and_branding(tmp_path: Path, monkeypatch: py
         stage0_payload={"stage0_all_passed": True, "stage0_blockers": []},
     )
     assert rec_allow["decision_id"]
-    assert ledger.has_fresh_verdict(g_ui, project_root=str(ui_repo), allowed_panels={"ceo_gate"}, require_stage0_pass=True) is None
-    assert ledger.has_fresh_verdict(g_ui, project_root=str(ui_repo), allowed_panels={"ship_gate_audited"}, require_stage0_pass=True) is not None
+    assert ledger.has_fresh_verdict(g_ui, project_root=str(ui_repo), allowed_panels=("ceo_gate",), require_stage0_pass=True) is None
+    assert ledger.has_fresh_verdict(g_ui, project_root=str(ui_repo), allowed_panels=("ship_gate_audited",), require_stage0_pass=True) is not None
 
 
 def test_cross_session_isolation_provenance_cache_runstore_and_ledger(tmp_path, monkeypatch) -> None:
@@ -2814,8 +2806,6 @@ def test_provenance_probes_personas_and_parsing_fixes(tmp_path, monkeypatch):
 
 def test_batch_1p_ssrf_redirects_stage0_cache_auto_quorum_and_daemon_workdir(tmp_path, monkeypatch):
     import http.server
-    import json
-    import sqlite3
     import subprocess
     import threading
     from council import browser_backends as BB
@@ -3345,7 +3335,7 @@ def test_batch_1r_forensic_arbiter_stop_hook_subagent_and_veto_fixes(tmp_path, m
     import importlib.util
     import sqlite3
     from types import SimpleNamespace
-    from council import deliberation, ledger, probes, profiles, prompts, schemas, server
+    from council import deliberation, probes, profiles, prompts, schemas, server
 
     monkeypatch.setenv("COUNCIL_ALLOW_SYNTHETIC_DIFF", "1")
     monkeypatch.setenv("COUNCIL_STAGE0_AUTOCHECK", "0")
@@ -3597,6 +3587,7 @@ def test_batch_1s_remediation_hardening(tmp_path: Path, monkeypatch: pytest.Monk
     repo.mkdir()
     _init_git_repo(repo)
     (repo / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "test_mod.py").write_text("from mod import x\n\ndef test_x():\n    assert x == 1\n", encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
 
@@ -3772,7 +3763,11 @@ def test_batch_1s_remediation_hardening(tmp_path: Path, monkeypatch: pytest.Monk
     daemon_calls: list[str] = []
     monkeypatch.delenv("COUNCIL_IN_DAEMON", raising=False)
     monkeypatch.delenv("COUNCIL_DAEMON", raising=False)
-    monkeypatch.setattr(daemon_client, "call_via_daemon", lambda n, a: daemon_calls.append(n) or {"verdict": "allow"})
+    def _fake_daemon_override(n: str, a: dict[str, Any]) -> dict[str, Any]:
+        daemon_calls.append(n)
+        return {"verdict": "allow"}
+
+    monkeypatch.setattr(daemon_client, "call_via_daemon", _fake_daemon_override)
     monkeypatch.setattr(_srv, "_call_tool_inprocess", lambda n, a: {"verdict": "allow", "mode": "inprocess"})
     res_override = _srv.call_tool("review_claim", {"claim": "hello"})
     assert res_override.get("mode") == "inprocess"
@@ -3781,7 +3776,7 @@ def test_batch_1s_remediation_hardening(tmp_path: Path, monkeypatch: pytest.Monk
 
 def test_batch_1t_security_and_sycophancy_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     """Verify Batch 1T security, sycophancy, SSRF, allowlist, ledger, and daemon-isolation fixes."""
-    from council import cli, daemon_client, deliberation, evidence, ledger, parsing, probes, prompts, server, sycophancy, verification
+    from council import cli, daemon_client, evidence, ledger, parsing, probes, prompts, server, sycophancy, verification
     from council.git_state import compute_git_state_hash
 
     stop_mod = _load_stop_stage0()
@@ -3967,7 +3962,11 @@ def test_batch_1t_security_and_sycophancy_hardening(tmp_path: Path, monkeypatch:
         monkeypatch.delenv(k, raising=False)
     monkeypatch.delenv("COUNCIL_IN_DAEMON", raising=False)
     monkeypatch.delenv("COUNCIL_DAEMON", raising=False)
-    monkeypatch.setattr(daemon_client, "call_via_daemon", lambda n, a: daemon_calls.append(n) or {"verdict": "allow", "via": "daemon"})
+    def _fake_daemon_via(n: str, a: dict[str, Any]) -> dict[str, Any]:
+        daemon_calls.append(n)
+        return {"verdict": "allow", "via": "daemon"}
+
+    monkeypatch.setattr(daemon_client, "call_via_daemon", _fake_daemon_via)
     res_d = server.call_tool("query", {"question": "hi"})
     assert res_d.get("via") == "daemon" and daemon_calls == ["query"]
 
@@ -3986,7 +3985,7 @@ def test_batch_1t_security_and_sycophancy_hardening(tmp_path: Path, monkeypatch:
 def test_batch_1u_hardening_and_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Verify Batch 1U fixes across verification, stop_stage0, slop_scan, sycophancy, api, evidence, daemon, probes, and deliberation."""
     import hmac
-    from council import api, daemon_client, deliberation, evidence, parsing, probes, slop_scan, sycophancy, verification
+    from council import api, daemon_client, deliberation, evidence, probes, slop_scan, sycophancy, verification
 
     stop_mod = _load_stop_stage0()
 
@@ -4249,7 +4248,7 @@ def test_batch_1v_council_remediation(tmp_path: Path, monkeypatch: pytest.Monkey
         def __init__(self, name):
             self.settings = types.SimpleNamespace(host="127.0.0.1", port=8848)
 
-    fake_fastmcp_mod.FastMCP = _FakeFastMCP
+    setattr(fake_fastmcp_mod, "FastMCP", _FakeFastMCP)
     monkeypatch.setitem(sys.modules, "mcp", fake_mcp_pkg)
     monkeypatch.setitem(sys.modules, "mcp.server", fake_mcp_srv)
     monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", fake_fastmcp_mod)
@@ -4465,7 +4464,7 @@ def test_batch_1x_security_and_pinning(tmp_path: Path, monkeypatch: pytest.Monke
     import socket as _sock
     import threading as _th
     import urllib.request as _ur
-    from council import deliberation, evidence, probes, verification
+    from council import evidence, probes, verification
 
     stop_mod = _load_stop_stage0()
 
@@ -4504,13 +4503,9 @@ def test_batch_1x_security_and_pinning(tmp_path: Path, monkeypatch: pytest.Monke
         assert seen_host_hdrs == [f"public.invalid:{port}"]
 
         # Verify HTTPS handler class inside _build_pinned_opener binds _create_connection on instance
-        https_handlers = [h for h in opener.handlers if isinstance(h, _ur.HTTPSHandler)]
+        https_handlers = [h for h in getattr(opener, "handlers", []) if isinstance(h, _ur.HTTPSHandler)]
         assert len(https_handlers) == 1
-        conn = https_handlers[0]._context and None
         # Instantiate the custom _PinnedHTTPSConnection directly via handler's do_open inspection or _conn_class
-        req = _ur.Request(f"https://public.invalid:{port}/ok")
-        # Call https_open's bound connection class via _PinnedHTTPSConnection check in do_open closure:
-        import inspect as _insp
         https_conn_cls = None
         for cell in (https_handlers[0].https_open.__closure__ or ()):
             val = cell.cell_contents
@@ -4519,7 +4514,7 @@ def test_batch_1x_security_and_pinning(tmp_path: Path, monkeypatch: pytest.Monke
                 break
         assert https_conn_cls is not None
         hc_inst = https_conn_cls("public.invalid", port=port)
-        assert hc_inst._create_connection != _sock.create_connection
+        assert getattr(hc_inst, "_create_connection", None) != _sock.create_connection
 
         # 2. probes._validate_probe_url_redirects exercises pinned opener & _resolve_validated_ips
         monkeypatch.setattr(
@@ -4665,7 +4660,7 @@ def test_batch_1y_remediation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     import types
     import urllib.request as _ur
 
-    from council import api, autocheck, config, deliberation, evidence, ledger, parsing, probes, runstore, server, sycophancy, verification
+    from council import api, autocheck, deliberation, evidence, ledger, parsing, probes, runstore, server, sycophancy, verification
 
     stop_mod = _load_stop_stage0()
 
@@ -4861,8 +4856,8 @@ def test_batch_1y_remediation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
             )
             def __enter__(self) -> "_OkResp":
                 return self
-            def __exit__(self, *a: Any) -> bool:
-                return False
+            def __exit__(self, *a: Any) -> None:
+                return None
             def read(self, n: int = -1) -> bytes:
                 return b"<html><title>FallbackOK</title><body>ok</body></html>"
             def geturl(self) -> str:
@@ -5075,7 +5070,6 @@ def test_batch_1y_remediation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
 
 def test_batch_1z_remediation(tmp_path: Path, monkeypatch) -> None:
     """Verify Batch 1Z fixes across ledger, deliberation, slop_scan, parsing, sycophancy, client, and daemon."""
-    import sqlite3 as _sq
     from council import client, daemon, daemon_client, deliberation, ledger, parsing, runstore, slop_scan, sycophancy
 
     # 1. ledger.has_fresh_verdict rejects conditional with unresolved required_checks, ceo_override_reason, or grounded vetoes
@@ -5274,7 +5268,7 @@ def test_batch_1aa_remediation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
     import sqlite3 as _sq
     from types import SimpleNamespace
     from council import cli, daemon, daemon_client, deliberation, git_state, ledger, probes, server, verifier_agent
-    from council.personas import load_effective_panels, load_effective_roster, select_panel
+    from council.personas import load_effective_panels, select_panel
 
     monkeypatch.setenv("COUNCIL_DAEMON", "0")
     monkeypatch.setenv("COUNCIL_ALLOW_SYNTHETIC_DIFF", "0")
@@ -5534,9 +5528,8 @@ def test_batch_1aa_remediation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
 def test_batch_1ab_remediation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify Batch 1AB fixes across deliberation, ledger, runstore, server, daemon, daemon_client, client, verification, and api."""
     import asyncio
-    import json
     from starlette.testclient import TestClient
-    from council import api, client, daemon, daemon_client, deliberation, ledger, personas, runstore, server, verification
+    from council import api, client, daemon_client, deliberation, ledger, personas, runstore, server, verification
 
     monkeypatch.setenv("COUNCIL_DAEMON", "0")
     monkeypatch.setenv("COUNCIL_ALLOW_SYNTHETIC_DIFF", "0")
@@ -5676,8 +5669,12 @@ def test_batch_1ab_remediation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert "preflight" in server._WORKDIR_SCOPED_TOOLS
 
     delegated_calls: list[tuple[str, dict]] = []
+    def _fake_delegated(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        delegated_calls.append((name, args))
+        return {"verdict": "allow"}
+
     with monkeypatch.context() as m:
-        m.setattr(daemon_client, "call_via_daemon", lambda name, args: (delegated_calls.append((name, args)) or {"verdict": "allow"}))
+        m.setattr(daemon_client, "call_via_daemon", _fake_delegated)
         m.setenv("COUNCIL_DAEMON", "1")
         for _k in daemon_client._PER_INVOCATION_OVERRIDE_ENV:
             m.delenv(_k, raising=False)
@@ -5772,7 +5769,6 @@ def test_batch_1ab_remediation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
 def test_batch_1ac_remediation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify Batch 1AC fixes across parsing, deliberation, server, ledger, runstore, client, daemon_client, and api."""
-    import asyncio
     import inspect
     import subprocess
     import time
@@ -6168,23 +6164,20 @@ def test_batch_1af_remediation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert verifier_agent._brief_command_confined("git status --short", wd) is True
 
     ran_cmds: list[str] = []
-    monkeypatch.setattr(
-        verification,
-        "_run_one",
-        lambda cid, cmd, **_kw: (
-            ran_cmds.append(cmd)
-            or verification.Receipt(
-                criterion_id=cid,
-                command=cmd,
-                status="pass",
-                exit_code=0,
-                stdout_tail="ok",
-                stderr_tail="",
-                duration_s=0.01,
-                ran_at="2026-12-13T00:00:00Z",
-            )
-        ),
-    )
+    def _fake_run_one_1ad(cid: str, cmd: str, **_kw: Any) -> verification.Receipt:
+        ran_cmds.append(cmd)
+        return verification.Receipt(
+            criterion_id=cid,
+            command=cmd,
+            status="pass",
+            exit_code=0,
+            stdout_tail="ok",
+            stderr_tail="",
+            duration_s=0.01,
+            ran_at="2026-12-13T00:00:00Z",
+        )
+
+    monkeypatch.setattr(verification, "_run_one", _fake_run_one_1ad)
     verifier_agent._run_local_readonly_verification(
         "q",
         ["`cat /etc/passwd`", "`head ~/.ssh/id_rsa`", "`pytest /etc/passwd`", "`git status --short`"],
@@ -6415,9 +6408,9 @@ def test_batch_1ah_remediation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setenv("COUNCIL_STAGE0_AUTOCHECK", "1")
     monkeypatch.setattr(autocheck, "detect_scoped_project_checks", lambda *a, **kw: [(str(repo), "test", "pytest -q")])
     monkeypatch.setattr(deliberation.shutil, "which", lambda *a, **kw: "/usr/bin/pytest")
-    monkeypatch.setattr(verification, "_run_one", lambda *a, **kw: (
+    def _fake_run_one_venv(*_a: Any, **kw: Any) -> verification.Receipt:
         captured_include_venv.append(bool(kw.get("include_workdir_venv")))
-        or verification.Receipt(
+        return verification.Receipt(
             criterion_id="stage0_test",
             command="pytest -q",
             status="fail",
@@ -6427,7 +6420,8 @@ def test_batch_1ah_remediation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
             duration_s=0.01,
             ran_at="2026-12-13T00:00:00Z",
         )
-    ))
+
+    monkeypatch.setattr(verification, "_run_one", _fake_run_one_venv)
     monkeypatch.setattr(deliberation.slop_scan, "is_ui_diff", lambda *a, **kw: False)
     deliberation.run_stage0_ground_truth(
         objective_or_spec="check",
@@ -6820,8 +6814,8 @@ def test_batch_1aj_remediation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         def __enter__(self) -> "_FakeUrlResp":
             return self
 
-        def __exit__(self, *a: Any) -> bool:
-            return False
+        def __exit__(self, *a: Any) -> None:
+            return None
 
         def read(self) -> bytes:
             return self._payload

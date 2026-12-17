@@ -16,7 +16,6 @@ ground truth the Council judges on. The browser face is skipped when node/playwr
 absent; the provenance face runs everywhere (pure SQLite).
 """
 
-import os
 import sqlite3
 
 import pytest

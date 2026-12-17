@@ -3,7 +3,6 @@ import hashlib
 import json
 import os
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -41,8 +40,8 @@ def write(path: Path, content: str) -> Path:
     return path
 
 
-def sha_tree(root: Path):
-    digest = {}
+def sha_tree(root: Path) -> dict[str, str]:
+    digest: dict[str, str] = {}
     if not root.exists():
         return digest
     for path in sorted(p for p in root.rglob("*") if p.is_file()):

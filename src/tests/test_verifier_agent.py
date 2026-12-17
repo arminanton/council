@@ -6,11 +6,8 @@ seeing findings for ITS OWN concerns (no cross-persona contamination). All offli
 no-network: the tool-using agent path is exercised via the strategy selector + brief
 logic, not a live CLI.
 """
-import os
 import sys
 from pathlib import Path
-
-import pytest
 
 _LIBS = Path(__file__).resolve().parents[1] / "libs"
 if str(_LIBS) not in sys.path:

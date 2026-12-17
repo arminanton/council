@@ -1,7 +1,6 @@
 """Offline tests for tool naming (F0), verdict_only (F6), REST API (F5),
 benchmark harness (F7), and audit/stats (F9)."""
 
-import json
 from pathlib import Path
 
 import pytest
