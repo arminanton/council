@@ -492,22 +492,29 @@ def _transcript_has_repo_mutation(transcript_path: str, repo_root: str) -> bool:
         if _is_user_turn_boundary(entry):
             last_user_idx = idx
     recent = entries[last_user_idx + 1 :] if last_user_idx >= 0 else entries[-200:]
-    repo_res = str(Path(repo_root).expanduser().resolve())
+    repo_path = Path(repo_root).expanduser().resolve()
     for entry in recent:
         for raw_name, args in _extract_tool_calls_from_entry(entry):
             base = _normalize_tool_name(raw_name)
             if base in _FILE_TOOL_NAMES:
                 for p in _extract_from_tool_call(raw_name, args):
                     try:
-                        if str(Path(p).expanduser().resolve()).startswith(repo_res):
+                        if Path(p).expanduser().resolve().is_relative_to(repo_path):
                             return True
                     except OSError:
                         continue
             elif base in _CMD_TOOL_NAMES:
                 cmd = str(args.get("CommandLine") or args.get("command") or "")
                 if _MUTATING_CMD_RE.search(cmd):
-                    if repo_res in cmd or Path(repo_res).name in cmd or not _extract_cmd_paths(cmd):
+                    cmd_paths = _extract_cmd_paths(cmd)
+                    if not cmd_paths:
                         return True
+                    for cp in cmd_paths:
+                        try:
+                            if Path(cp).expanduser().resolve().is_relative_to(repo_path):
+                                return True
+                        except OSError:
+                            continue
     return False
 
 

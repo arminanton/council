@@ -1445,4 +1445,126 @@ def test_track4a_mutation_guards_m1_to_c2_5(
     assert st_c25 == "fabricated"
 
 
+def test_post_shard_review_five_blocker_fixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from council import client, deliberation, ledger, verifier_agent
+
+    # 1. _arbiter_output preserves prompt_truncated=True & adjudicate_verdicts denies BEFORE ledger/round_state
+    monkeypatch.setenv("COUNCIL_LEDGER_DIR", str(tmp_path / "ledger_ps"))
+    repo = tmp_path / "repo_ps"
+    repo.mkdir()
+    _init_git(repo)
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    monkeypatch.setattr(
+        deliberation,
+        "call_model",
+        lambda *_a, **_kw: client.ModelResponse(
+            text=json.dumps({
+                "what_user_seems_to_want": "ship", "what_evidence_supports": "ok",
+                "safest_reversible_path": "merge", "most_likely_wrong_point": "none",
+                "fastest_uncertainty_reducing_check": "none",
+                "accuracy_ceiling_applied": False, "accuracy_ceiling_reason": "ok",
+                "verdict": "allow", "required_checks": [], "safe_alternative": "revert",
+            }),
+            tokens=10,
+            tool_calls=0,
+            tool_calls_verified=True,
+            prompt_truncated=True,
+        ),
+    )
+    arb_rec = deliberation._arbiter_output(
+        "Ship", [{"persona": "skeptic", "confidence": 0.9, "parse_ok": True, "grounded_citations": ["app.py:1"]}],
+        provider="agy", model="gemini-4-neon-high", evidence_search=False, max_tokens=200,
+    )
+    assert arb_rec["prompt_truncated"] is True
+
+    env = deliberation.prepare_blind_envelope(repo_path=str(repo), spec="Trunc test", panel="fast", session_id="s-trunc")
+    critics = [
+        {
+            "persona": p, "role": p.title(), "lens": "l", "claim": "ok", "confidence": 0.9,
+            "evidence": ["app.py:1"], "assumptions": ["a"], "falsifier": "f",
+            "user_agreement_risk": "low", "best_counterargument": "b", "key_points": ["app.py:1"],
+            "sources": ["app.py:1"], "grounded_citations": ["app.py:1"], "veto": False, "veto_reason": "",
+        }
+        for p in env["personas"]
+    ]
+    audits = [{"persona": p, "reliability": "high", "status": "CLEAN", "session_ok": True, "flaws": []} for p in env["personas"]]
+    res_trunc = deliberation.adjudicate_verdicts(
+        repo_path=str(repo), git_state_hash=env["git_state_hash"], stage0_report=env["stage0_report"],
+        critic_verdicts=critics, arbiter_verdict=arb_rec, critic_session_audits=audits,
+        spec="Trunc test", panel="fast", session_id="s-trunc", record_ledger=True,
+    )
+    assert res_trunc["verdict"] == "deny"
+    assert res_trunc["meta"]["forensic_error"] == "binary_prompt_truncation_detected"
+    rows = ledger.query_ledger(project_root=str(repo), session_id="s-trunc", limit=5)
+    assert rows and rows[0]["verdict"] == "deny"
+    rs = ledger.get_round_state(str(repo), session_id="s-trunc")
+    assert rs is not None and rs["phase"] != "DONE"
+
+    # 2. prepare_blind_envelope(diff=fake_diff) enforces DIFF_MISMATCH when allow_synthetic_diff is None
+    (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+    env_fake = deliberation.prepare_blind_envelope(
+        repo_path=str(repo), spec="Fake diff", panel="fast", diff="diff --git a/bogus.py b/bogus.py\n+++ b/bogus.py\n+z = 1\n",
+    )
+    assert any("DIFF_MISMATCH" in b for b in env_fake["stage0_report"]["stage0_blockers"])
+
+    # 3. stop_stage0._transcript_has_repo_mutation rejects sibling prefix /work/repo-other for /work/repo
+    stop_mod = _load_stop_hook()
+    work_dir = tmp_path / "work"
+    repo_main = work_dir / "repo"
+    repo_other = work_dir / "repo-other"
+    repo_main.mkdir(parents=True)
+    repo_other.mkdir(parents=True)
+    tx_sib = tmp_path / "tx_sib.jsonl"
+    tx_sib.write_text(
+        json.dumps({"toolName": "edit_file", "arguments": {"Path": str(repo_other / "x.py")}}) + "\n"
+        + json.dumps({"toolName": "run_command", "arguments": {"CommandLine": f"cd {repo_other} && git commit -m x"}}) + "\n",
+        encoding="utf-8",
+    )
+    assert stop_mod._transcript_has_repo_mutation(str(tx_sib), str(repo_main)) is False
+
+    # 4. Sharded run_council_v2 passes cross-shard scope note and bounded redelib_base_ctx to Stage 2 re-deliberation
+    monkeypatch.undo()
+    monkeypatch.setenv("COUNCIL_LEDGER_DIR", str(tmp_path / "ledger_ps2"))
+    monkeypatch.setenv("COUNCIL_PROVIDER", "offline")
+    monkeypatch.setenv("COUNCIL_MODEL", "offline-same-model")
+    monkeypatch.setenv("COUNCIL_STAGE0_AUTOCHECK", "0")
+    monkeypatch.setenv("COUNCIL_PROMPT_MAX_CHARS", "6000")
+    (repo / "m1.py").write_text("\n".join(f"a_{i} = {i}" for i in range(120)) + "\n", encoding="utf-8")
+    (repo / "m2.py").write_text("\n".join(f"b_{i} = {i}" for i in range(120)) + "\n", encoding="utf-8")
+
+    seen_contexts: list[str] = []
+    orig_run_delibs = deliberation._run_deliberators
+
+    def _spy_run_delibs(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        if kwargs.get("context_by_persona"):
+            seen_contexts.extend(kwargs["context_by_persona"].values())
+        else:
+            seen_contexts.append(str(kwargs.get("context") or ""))
+        return orig_run_delibs(*args, **kwargs)
+
+    monkeypatch.setattr(deliberation, "_run_deliberators", _spy_run_delibs)
+    monkeypatch.setattr(verifier_agent, "verification_enabled", lambda *_a, **_kw: True)
+    monkeypatch.setattr(verifier_agent, "build_brief", lambda *_a, **_kw: ["check m1"])
+    monkeypatch.setattr(
+        verifier_agent,
+        "run_verification",
+        lambda *_a, **_kw: {
+            "ran": True, "provider": "agy", "strategy": "local_readonly",
+            "findings": [{"label": "VR-1", "status": "pass", "detail": "ok", "command": "pytest"}],
+            "receipts": [{"criterion_id": "VR-1", "command": "pytest", "status": "pass", "exit_code": 0, "stdout_tail": "1 passed"}],
+        },
+    )
+    monkeypatch.setattr(verifier_agent, "findings_for_persona", lambda vr, _pid: vr["findings"])
+    deliberation.run_council_v2("Shard redelib test", repo_path=str(repo), panel="fast", session_id="s-sh-rd")
+    assert any("Scope note: Other changed files are audited in parallel shards" in c for c in seen_contexts)
+    redelib_ctxs = [c for c in seen_contexts if "[Findings for your specific concerns]" in c]
+    assert redelib_ctxs and all(len(c) < 6000 for c in redelib_ctxs)
+
+
+
 

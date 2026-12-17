@@ -629,6 +629,7 @@ def _arbiter_output(
     record["backend_tokens"] = response.tokens if response else 0
     record["tool_calls"] = response.tool_calls if response else None
     record["tool_calls_verified"] = bool(getattr(response, "tool_calls_verified", False)) if response else False
+    record["prompt_truncated"] = bool(getattr(response, "prompt_truncated", False)) if response else False
     if error and not response:
         record["error"] = error
         if not record.get("what_evidence_supports"):
@@ -2845,7 +2846,11 @@ def run_council_v2(
             s_tot = shard["total"]
             s_diff = str(shard["diff"])
             s_files = list(shard.get("files") or diff_files_list)
-            s_header = f"[ADAPTIVE DIFF SHARD {s_idx}/{s_tot} — files: {', '.join(s_files)}]\n"
+            s_header = (
+                f"[ADAPTIVE DIFF SHARD {s_idx}/{s_tot} — files: {', '.join(s_files)}]\n"
+                f"Scope note: Other changed files are audited in parallel shards 1..{s_tot} and merged automatically; "
+                "review ONLY the files in this shard and do not flag files in other shards as missing.\n"
+            )
             s_dossier = dossier.build_ground_truth_dossier(
                 repo_root=env["repo_path"],
                 diff_text=s_diff,
@@ -2881,6 +2886,17 @@ def run_council_v2(
                 )
             )
         deliberations = _merge_sharded_deliberations(waves)
+        redelib_stage0_budget = max(4_000, prompt_budget - len(objective_or_action) - 16_000)
+        redelib_stage0 = (stage0_base_text + ("\n\n" + prior_findings_txt if prior_findings_txt else ""))[:redelib_stage0_budget]
+        redelib_base_ctx = prompts.build_blind_envelope(
+            objective_or_spec=objective_or_action,
+            real_diff="",
+            stage0_block=redelib_stage0,
+            builder_claim=context,
+            blind=blind,
+            full_diff_path=full_diff_path,
+            diff_files=diff_files_list,
+        )[: max(4_000, prompt_budget - 16_000)]
     else:
         single_ctx = deliberator_context
         if full_diff_path and full_diff_text.strip() and len(full_diff_text) > len(str(stage0_report.get("real_diff") or "")):
@@ -2902,6 +2918,7 @@ def run_council_v2(
             )
             deliberator_context = single_ctx
         prompt_chars_list.append(len(single_ctx) + len(objective_or_action))
+        redelib_base_ctx = deliberator_context
         deliberations = _run_deliberators(
             personas_list,
             roster,
@@ -2982,7 +2999,7 @@ def run_council_v2(
                                     valid_receipt_ids.add(mc)
                             pblock, _pq, _ps = _format_receipts(mine_receipts)
                             if pblock:
-                                ctx_by_persona[pid] = f"{deliberator_context}\n\n[Findings for your specific concerns]\n{pblock}"
+                                ctx_by_persona[pid] = f"{redelib_base_ctx}\n\n[Findings for your specific concerns]\n{pblock}"
                     stage0_report["valid_receipt_ids"] = sorted(valid_receipt_ids)
                     if ctx_by_persona:
                         _phase(f"re-deliberating:{provider}/{delib_model}")
@@ -2990,7 +3007,7 @@ def run_council_v2(
                             personas_list,
                             roster,
                             objective_or_action,
-                            context=deliberator_context,
+                            context=redelib_base_ctx,
                             provider=provider,
                             model=delib_model,
                             evidence_search=False,
@@ -3516,7 +3533,7 @@ def prepare_blind_envelope(
                 final_response=context,
                 diff=diff,
                 files=files,
-                allow_synthetic_diff=True if allow_synthetic_diff is None else bool(allow_synthetic_diff),
+                allow_synthetic_diff=(not bool(diff.strip())) if allow_synthetic_diff is None else bool(allow_synthetic_diff),
                 run_autocheck=True,
                 evidence_receipts=evidence_receipts,
                 include_recent_commits=True,
@@ -4017,6 +4034,7 @@ def adjudicate_verdicts(
     arb_ok = parsing.has_required(arb_parsed, arbiter=True)
     arbiter = parsing.coerce_arbiter(arb_parsed, raw_text=arb_raw, parse_ok=arb_ok)
     arbiter["model"] = str((arbiter_verdict or {}).get("model", "subagent")) if isinstance(arbiter_verdict, dict) else "subagent"
+    arbiter["prompt_truncated"] = bool((arbiter_verdict or {}).get("prompt_truncated")) if isinstance(arbiter_verdict, dict) else False
 
     applied, ceiling_reason, cap = _enforce_accuracy_ceiling(
         deliberations,
@@ -4304,6 +4322,11 @@ def adjudicate_verdicts(
         arb_tc = arbiter.get("tool_calls")
         if (arb_tc is not None and int(arb_tc or 0) > 0) or arbiter.get("tool_calls_verified") is False:
             forensic_error = f"Stateless arbiter executed {int(arb_tc or 0)} tool call(s) (verified={arbiter.get('tool_calls_verified')}); zero tools allowed"
+    if not forensic_error and (
+        any(bool(d.get("prompt_truncated")) for d in deliberations if isinstance(d, dict))
+        or bool(arbiter.get("prompt_truncated"))
+    ):
+        forensic_error = "binary_prompt_truncation_detected"
 
     ceo_verdict, ceo_override_reason = _enforce_ceo_verdict(
         arbiter,
