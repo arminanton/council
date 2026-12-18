@@ -37,6 +37,7 @@ from .personas import (
     _canonicalize_persona,
     _validate_personas,
     load_effective_panels,
+    Roster,
     load_effective_roster,
     recommend_panel,
     select_panel,
@@ -3115,26 +3116,47 @@ def run_council_v2(
             "gemini-cli": "gemini",
         }.get(p_low, p_low)
 
+    _SUPPORTED_FALLBACK_PROVIDERS = frozenset({
+        "agy",
+        "antigravity",
+        "codex",
+        "codex-cli",
+        "copilot",
+        "copilot-cli",
+        "claude",
+        "claude-cli",
+        "claude-code",
+    })
+
     def _resolve_provider_executable_realpath(p_name: str) -> str | None:
+        p_norm = (p_name or "").strip().lower()
+        if p_norm not in _SUPPORTED_FALLBACK_PROVIDERS:
+            return None
         try:
-            probe_cmd = _cli_command(p_name.strip().lower(), "default", "probe", stateless=True)
+            probe_cmd = _cli_command(p_norm, "default", "probe", stateless=True)
         except Exception:
-            probe_cmd = [p_name.strip()]
+            return None
         if not probe_cmd or not probe_cmd[0]:
             return None
         exe = probe_cmd[0]
         found = shutil.which(exe) or (exe if os.path.isfile(exe) and os.access(exe, os.X_OK) else None)
         return os.path.realpath(found) if found else None
 
+    expected_wave1_calls = (
+        len(built_shard_contexts) * len(personas_list)
+        if needs_sharding
+        else len(personas_list)
+    )
     raw_wave1_calls = [rec for w in waves for rec in w] if (needs_sharding and waves) else list(deliberations)
     failures = [d for d in deliberations if d.get("error")]
     fb_prov = os.environ.get("COUNCIL_FALLBACK_PROVIDER", "").strip()
     prim_exe_rp = _resolve_provider_executable_realpath(provider)
     fb_exe_rp = _resolve_provider_executable_realpath(fb_prov) if fb_prov else None
     if (
-        raw_wave1_calls
+        expected_wave1_calls > 0
+        and len(raw_wave1_calls) == expected_wave1_calls
         and all(rec.get("error_kind") == "quota_exhausted" for rec in raw_wave1_calls)
-        and fb_prov
+        and fb_prov.lower() in _SUPPORTED_FALLBACK_PROVIDERS
         and _canonical_provider_family(fb_prov) != _canonical_provider_family(provider)
         and fb_exe_rp is not None
         and fb_exe_rp != prim_exe_rp
@@ -3144,6 +3166,13 @@ def run_council_v2(
         delib_model = "default"
         verif_model = "default"
         arb_model = "default"
+        roster = Roster(
+            personas={
+                pname: {pk: pv for pk, pv in pcfg.items() if pk not in {"model", "provider"}}
+                for pname, pcfg in roster.personas.items()
+            },
+            policy_summary=roster.policy_summary,
+        )
         reset_backend_circuit_breaker()
         _phase(f"quota-failover:{provider}/{delib_model}")
         if needs_sharding:

@@ -52,7 +52,7 @@ _DELIBERATOR_CONTRACT = (
     "- confidence: number 0..1, based on EVIDENCE strength, not persuasiveness.\n"
     "- evidence: array of strings. Concrete support; [] if you have none.\n"
     "- findings: array of structured finding objects (may be [] if none), each with keys "
-    "{id, severity (blocker|warning|info), category, file, line, claim, evidence_quote, verified_by, fix_action}.\n"
+    "{id, severity (blocker|warning|info), category, file, line, claim, evidence_quote (EXACT verbatim code substring copied from file, or \"\" when summarizing runtime behavior — NEVER put prose paraphrases in evidence_quote), verified_by, fix_action}.\n"
     "- verification_requests: optional array of {id, target, check_type, instruction, falsifies} for live checks "
     "needed from Stage 2's deep Verifier (tests, caller traces, Playwright/Camoufox UI, desktop/TUI screenshots); [] if none.\n"
     "- checked_and_clear: optional array of strings naming invariants directly verified clean from the dossier/receipts.\n"

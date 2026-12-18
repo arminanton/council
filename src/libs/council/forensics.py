@@ -1032,24 +1032,6 @@ def audit_critics_and_verifier(
     valid_receipt_ids = {str(r) for r in (s0.get("valid_receipt_ids") or []) if str(r).strip()}
     diff_files = {str(f) for f in (s0.get("diff_files") or []) if str(f).strip()}
     expected_passed, expected_skipped = _extract_stage0_counts(s0)
-    verifier_norm_corpus = ""
-    if isinstance(verifier_result, dict) and (verifier_result.get("ran") or verifier_result.get("findings") or verifier_result.get("manifest")):
-        v_blobs: list[str] = []
-        _collect_json_strings(verifier_result, v_blobs)
-        v_lp = Path(verifier_log_path) if verifier_log_path else (
-            Path(str(verifier_result["log_path"])) if isinstance(verifier_result.get("log_path"), str) and verifier_result.get("log_path") else None
-        )
-        if v_lp is not None and v_lp.is_file():
-            try:
-                v_blobs.append(v_lp.read_text(encoding="utf-8", errors="replace")[:512_000])
-            except OSError as _cleanup_exc:
-                logger.debug("ignored non-fatal exception: %s", _cleanup_exc)
-        raw_v_corpus = "\n".join(v_blobs)
-        verifier_norm_corpus = " ".join(raw_v_corpus.split())
-        for vm in _TEST_COUNT_RE.finditer(raw_v_corpus):
-            expected_passed.add(int(vm.group(1)))
-        for sm in _SKIP_COUNT_RE.finditer(raw_v_corpus):
-            expected_skipped.add(int(sm.group(1)))
     audits: list[dict[str, Any]] = []
 
     for d in deliberations:
@@ -1129,15 +1111,6 @@ def audit_critics_and_verifier(
             fsev = str(f.get("severity") or "warning").strip().lower()
             if fpath:
                 q_stat, q_detail = _check_quote_against_file(repo, fpath, fline, fquote)
-                if (
-                    q_stat == "fabricated"
-                    and verifier_norm_corpus
-                    and len("".join(fquote.split())) >= 10
-                    and not q_detail.startswith(("path outside repo:", "invalid path:", "missing or unreadable file:"))
-                    and (" ".join(fquote.split()) in verifier_norm_corpus)
-                ):
-                    q_stat = "ok"
-                    q_detail = ""
                 if q_stat == "fabricated":
                     if fsev == "blocker" or status == "CLEAN":
                         status = "FABRICATED_CITATION"

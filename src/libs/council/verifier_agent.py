@@ -258,7 +258,7 @@ def _verifier_prompt(question: str, brief: list[str], context: str = "") -> str:
 def _verifier_argv_max_bytes() -> int:
     raw = os.environ.get("COUNCIL_VERIFIER_ARGV_MAX_BYTES", "16384").strip()
     try:
-        return max(64, int(raw))
+        return min(16384, max(64, int(raw)))
     except ValueError:
         return 16384
 
@@ -476,33 +476,39 @@ async def _run_agent_async(
                 logging.getLogger(__name__).debug("verifier timeout log write failed: %s", log_exc)
             return "", 124
     finally:
-        # Terminate and reap child process group BEFORE retiring tracking or run marker (cancellation-safe).
-        if proc is not None and proc.returncode is None:
+        # Unconditionally signal process group (even if session leader exited early) and close log_fh before retirement.
+        if proc is not None:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError, OSError):
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except OSError as _pk_exc:
+                        logger.debug("proc.kill skipped: %s", _pk_exc)
+            if proc.returncode is None:
                 try:
-                    proc.kill()
-                except OSError as _cleanup_exc:
-                    logger.debug("ignored non-fatal exception: %s", _cleanup_exc)
-            try:
-                await proc.wait()
-            except BaseException as wait_exc:
-                logging.getLogger(__name__).debug("verifier cancel proc.wait warning: %s", wait_exc)
+                    os.waitpid(proc.pid, 0)
+                except OSError:
+                    try:
+                        await proc.wait()
+                    except BaseException as _pw_exc:
+                        logger.debug("proc.wait skipped: %s", _pw_exc)
         try:
             if proc is not None and run_state is not None:
                 run_state.discard_child_pid(proc.pid)
         finally:
+            try:
+                if not log_fh.closed:
+                    if "out" in locals() and out:
+                        log_fh.write(out)
+                    if "err" in locals() and err:
+                        log_fh.write(b"\n# ---- stderr ----\n" + err)
+                    log_fh.close()
+            except OSError as _lfc_exc:
+                logger.debug("verifier log_fh close warning: %s", _lfc_exc)
             _unlink_running_marker(marker)
     text = (out or b"").decode("utf-8", "replace")
-    if log_fh:
-        try:
-            log_fh.write((out or b""))
-            if err:
-                log_fh.write(b"\n# ---- stderr ----\n" + err)
-            log_fh.close()
-        except OSError as exc:
-            logger.debug("verifier_agent: audit I/O error: %s", exc)
     if (provider or "").strip().lower() in {"agy", "antigravity"} and not _is_truthy_env("COUNCIL_KEEP_AGY_SESSIONS"):
         _, ephem_cid = _extract_agy_json_response(text)
         if ephem_cid:
@@ -1105,34 +1111,86 @@ def run_verification(
 
     timeout = _verifier_timeout()
     active_run = current_run()
-    try:
-        # Isolate the async subprocess call in its own loop (FastMCP may already
-        # be running one), mirroring client.call_model's thread pattern.
-        def _fn() -> tuple[str, int]:
-            return asyncio.run(
-                _run_agent_async(
-                    command,
-                    timeout=timeout,
-                    audit_dir=audit_dir,
-                    provider=provider,
-                    workdir=workdir,
-                    run_state=active_run,
-                )
+    prov_low_alt = (provider or "").strip().lower()
+    if prov_low_alt in {"codex", "codex-cli"} and _linux_bwrap_userns_restricted():
+        from .client import _scrubbed_cli_env, _unlink_running_marker, _write_running_marker
+        from .watchdog import _build_verifier_landlock_ro_preexec, run_with_watchdog
+
+        wd_alt = str(Path(workdir or os.getcwd()).expanduser().resolve())
+        exec_alt = list(command)
+        if _build_verifier_landlock_ro_preexec(wd_alt, exec_path=(exec_alt[0] if exec_alt else None)) is None:
+            result["error"] = "Linux userns restricted and kernel Landlock ABI>=3 read-only confinement is unavailable"
+            result["verification_incomplete"] = True
+            return result
+        if "--sandbox" in exec_alt:
+            s_i = exec_alt.index("--sandbox")
+            del exec_alt[s_i : min(len(exec_alt), s_i + 2)]
+        if "--dangerously-bypass-approvals-and-sandbox" not in exec_alt:
+            ins_i = 2 if len(exec_alt) >= 2 and exec_alt[1] == "exec" else 1
+            exec_alt.insert(ins_i, "--dangerously-bypass-approvals-and-sandbox")
+        stdin_alt: bytes | None = None
+        if exec_alt and len(exec_alt[-1].encode("utf-8")) > _verifier_argv_max_bytes():
+            stdin_alt = exec_alt[-1].encode("utf-8")
+            exec_alt = [*exec_alt[:-1], "-"]
+        alt_env = _scrubbed_cli_env(prov_low_alt)
+        alt_log = audit_dir / f"run-{time.strftime('%Y%m%dT%H%M%S')}-verifier-{uuid.uuid4().hex[:8]}.log"
+        alt_marker = _write_running_marker(
+            audit_dir,
+            alt_log.stem,
+            prov_low_alt,
+            model or "verifier",
+            alt_log,
+            [*exec_alt, "<stdin>"] if stdin_alt is not None else exec_alt,
+            os.getpid(),
+            subprocess_token=alt_env.get("COUNCIL_SUBPROCESS_TOKEN", ""),
+        )
+        try:
+            w_alt = run_with_watchdog(
+                exec_alt,
+                workdir=wd_alt,
+                log_path=alt_log,
+                max_wall_s=timeout,
+                env=alt_env,
+                runner="subprocess",
+                cancel_check=cancel_check,
+                stdin_data=stdin_alt,
+                landlock_ro_workdir=wd_alt,
+                landlock_provider=prov_low_alt,
             )
-        text, rc = _run_in_thread(_fn, cancel_check=cancel_check) if cancel_check is not None else _run_in_thread(_fn)
-    except CouncilCancelled:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        result["error"] = f"verifier run failed: {exc}"
-        result["verification_incomplete"] = True
-        result["receipts"] = [{
-            "criterion_id": "verifier_agent",
-            "command": " ".join(command[:3]),
-            "status": "error",
-            "exit_code": 1,
-            "stderr_tail": result["error"],
-        }]
-        return result
+        finally:
+            _unlink_running_marker(alt_marker)
+        if w_alt.status == "error":
+            result["error"] = f"verifier run failed: {w_alt.stall_reason}"
+            result["verification_incomplete"] = True
+            return result
+        text, rc = w_alt.stdout, int(w_alt.exit_code if w_alt.exit_code is not None else 1)
+    else:
+        try:
+            def _fn() -> tuple[str, int]:
+                return asyncio.run(
+                    _run_agent_async(
+                        command,
+                        timeout=timeout,
+                        audit_dir=audit_dir,
+                        provider=provider,
+                        workdir=workdir,
+                        run_state=active_run,
+                    )
+                )
+            text, rc = _run_in_thread(_fn, cancel_check=cancel_check) if cancel_check is not None else _run_in_thread(_fn)
+        except CouncilCancelled:
+            raise
+        except Exception as exc:
+            result["error"] = f"verifier run failed: {exc}"
+            result["verification_incomplete"] = True
+            result["receipts"] = [{
+                "criterion_id": "verifier_agent",
+                "command": " ".join(command[:3]),
+                "status": "error",
+                "exit_code": 1,
+                "stderr_tail": result["error"],
+            }]
+            return result
 
     if provider.strip().lower() in {"agy", "antigravity"}:
         from .client import (

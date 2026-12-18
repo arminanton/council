@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import signal
 import subprocess
 import sys
@@ -584,7 +585,7 @@ def hermes_native_call(system: str, prompt: str, *, model: str | None = None, ma
         _write_private_text(
             log_path,
             f"# council hermes run {run_id}\n# provider={provider or 'auto'} model={target_model or 'auto'} tokens={tokens}\n"
-            f"# ---- system+prompt (truncated 2000) ----\n{(system + chr(10) + prompt)[:2000]}\n"
+            f"# prompt_bytes: {len((system + chr(10) + prompt).encode('utf-8', errors='replace'))}\n"
             f"# ---- response (truncated 4000) ----\n{content[:4000]}\n",
         )
     except Exception:
@@ -704,15 +705,111 @@ def _audit_root() -> Path:
     return p
 
 
-def _write_private_text(path: Path, text: str) -> None:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(path), flags, 0o600)
+def _open_trusted_dir_nofollow(target_dir: Path, uid: int, *, repair_mode: bool = False) -> int | None:
+    """Walk target_dir from / with O_PATH|O_DIRECTORY|O_NOFOLLOW and return a pinned O_RDONLY leaf directory FD."""
+    raw_s = os.path.expanduser(str(target_dir))
+    if not os.path.isabs(raw_s):
+        raw_s = os.path.join(os.getcwd(), raw_s)
+    parts = [p for p in raw_s.split(os.sep) if p and p != "."]
+    if any(p == ".." for p in parts) or len(parts) < 2:
+        return None
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    walk_flags = getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        cur_fd = os.open(os.sep, walk_flags)
+    except OSError:
+        return None
+    total = len(parts)
+    st = None
+    for idx, part in enumerate(parts):
+        try:
+            nxt_fd = os.open(part, walk_flags, dir_fd=cur_fd)
+        except FileNotFoundError:
+            if not repair_mode or idx < total - 3:
+                os.close(cur_fd)
+                return None
+            try:
+                os.mkdir(part, 0o700, dir_fd=cur_fd)
+                nxt_fd = os.open(part, walk_flags, dir_fd=cur_fd)
+            except OSError:
+                os.close(cur_fd)
+                return None
+        except OSError:
+            os.close(cur_fd)
+            return None
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+        try:
+            st = os.fstat(cur_fd)
+        except OSError:
+            os.close(cur_fd)
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            os.close(cur_fd)
+            return None
+        if idx >= total - 3:
+            if st.st_uid not in (uid, 0):
+                os.close(cur_fd)
+                return None
+            if (st.st_mode & 0o022) != 0:
+                if repair_mode and st.st_uid == uid:
+                    fix_fd = -1
+                    try:
+                        fix_fd = os.open(".", dir_flags, dir_fd=cur_fd)
+                        os.fchmod(fix_fd, st.st_mode & ~0o022)
+                        st = os.fstat(fix_fd)
+                    except OSError:
+                        os.close(cur_fd)
+                        return None
+                    finally:
+                        if fix_fd >= 0:
+                            os.close(fix_fd)
+                if (st.st_mode & 0o022) != 0:
+                    os.close(cur_fd)
+                    return None
+    try:
+        leaf_fd = os.open(".", dir_flags, dir_fd=cur_fd)
+    except OSError:
+        os.close(cur_fd)
+        return None
+    os.close(cur_fd)
+    try:
+        leaf_st = os.fstat(leaf_fd)
+    except OSError:
+        os.close(leaf_fd)
+        return None
+    if st is None or not stat.S_ISDIR(leaf_st.st_mode) or (leaf_st.st_dev, leaf_st.st_ino) != (st.st_dev, st.st_ino):
+        os.close(leaf_fd)
+        return None
+    return leaf_fd
+
+def _write_private_text_at(dir_fd: int, filename: str, text: str) -> None:
+    """Atomically create a private 0600 singly-linked regular file inside pinned dir_fd without truncating existing leaves."""
+    tmp_name = f".{filename}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
     try:
         os.fchmod(fd, 0o600)
-    except OSError as _cleanup_exc:
-        logger.debug("ignored non-fatal exception: %s", _cleanup_exc)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(text)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError as _ulk_exc:
+            logger.debug("atomic tmp unlink skipped: %s", _ulk_exc)
+        raise
+
+
+def _write_private_text(path: Path, text: str) -> None:
+    """Atomically write a private 0600 file via O_EXCL sibling + os.replace (never truncating an existing FIFO/symlink/hardlink)."""
+    parent = path.parent
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dfd = os.open(str(parent), dir_flags)
+    try:
+        _write_private_text_at(dfd, path.name, text)
+    finally:
+        os.close(dfd)
 
 
 def _unlink_running_marker(marker: Path) -> None:
@@ -729,6 +826,10 @@ def _unlink_running_marker(marker: Path) -> None:
         logger.debug("canonical run marker mirror unlink skipped: %s", exc)
 
 
+def _sanitize_marker_val(val: object, limit: int = 512) -> str:
+    return str(val).replace("\r", " ").replace("\n", " ").strip()[:limit]
+
+
 def _write_running_marker(
     audit_dir: Path,
     run_id: str,
@@ -740,55 +841,54 @@ def _write_running_marker(
     *,
     subprocess_token: str = "",
 ) -> Path:
+    uid = os.geteuid()
     run_sub = audit_dir / "_running"
-    run_sub.mkdir(parents=True, exist_ok=True)
-    try:
-        if (run_sub.stat().st_mode & 0o022) != 0:
-            os.chmod(run_sub, 0o700)
-        if (audit_dir.stat().st_mode & 0o022) != 0:
-            os.chmod(audit_dir, 0o700)
-        if (
-            audit_dir.parent.is_dir()
-            and audit_dir.parent.stat().st_uid == os.geteuid()
-            and (audit_dir.parent.stat().st_mode & 0o022) != 0
-        ):
-            os.chmod(audit_dir.parent, audit_dir.parent.stat().st_mode & ~0o022)
-    except OSError as _cleanup_exc:
-        logger.debug("ignored non-fatal exception: %s", _cleanup_exc)
-    marker = run_sub / f"{run_id}.run"
-    cmd_head = " ".join(str(x) for x in cmd[:-1])[:512] if cmd else ""
+    reg_fd = _open_trusted_dir_nofollow(run_sub, uid, repair_mode=True)
+    if reg_fd is None:
+        raise PermissionError(f"Untrusted or symlinked marker registry path: {run_sub}")
+    clean_run_id = re.sub(r"[^A-Za-z0-9_.-]", "_", _sanitize_marker_val(run_id, 160)) or "run"
+    fname = f"{clean_run_id}.run"
+    marker = run_sub / fname
+    cmd_head = _sanitize_marker_val(" ".join(str(x) for x in cmd[:-1]), 512) if cmd else ""
     cmd_summary = f"{cmd_head} <PROMPT len={len(str(cmd[-1]))} chars>" if cmd else ""
-    # Place pid and token at the very top of the marker so bounded reads (<8 KB) always capture them.
     lines = [
-        f"run_id: {str(run_id)[:160]}",
-        f"pid: {pid}",
+        f"run_id: {clean_run_id}",
+        f"pid: {int(pid)}",
     ]
     if subprocess_token:
-        lines.append(f"token: {subprocess_token}")
+        clean_tok = _sanitize_marker_val(subprocess_token, 256)
+        lines.append(f"token: {clean_tok}")
     lines.extend([
-        f"provider: {str(provider)[:64]}",
-        f"model: {str(model)[:128]}",
+        "---",
+        f"provider: {_sanitize_marker_val(provider, 64)}",
+        f"model: {_sanitize_marker_val(model, 128)}",
         f"started_at: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
-        f"log: {str(log_path)[:512]}",
+        f"log: {_sanitize_marker_val(log_path, 512)}",
         f"command: {cmd_summary}",
         "",
     ])
     payload = "\n".join(lines)
-    _write_private_text(marker, payload)
+    try:
+        _write_private_text_at(reg_fd, fname, payload)
+    finally:
+        os.close(reg_fd)
     if subprocess_token:
+        mirror_fd: int | None = None
         try:
             canon_root = _audit_root()
-            if canon_root.resolve() != audit_dir.resolve():
-                canon_sub = canon_root / "_running"
-                canon_sub.mkdir(parents=True, exist_ok=True)
-                try:
-                    if (canon_sub.stat().st_mode & 0o022) != 0:
-                        os.chmod(canon_sub, 0o700)
-                except OSError as _cleanup_exc:
-                    logger.debug("ignored non-fatal exception: %s", _cleanup_exc)
-                _write_private_text(canon_sub / marker.name, payload)
+            canon_sub = canon_root / "_running"
+            if os.path.abspath(str(canon_sub)) != os.path.abspath(str(run_sub)):
+                mirror_fd = _open_trusted_dir_nofollow(canon_sub, uid, repair_mode=True)
+                if mirror_fd is not None:
+                    _write_private_text_at(mirror_fd, fname, payload)
         except Exception as exc:
             logger.debug("canonical marker mirror write skipped: %s", exc)
+        finally:
+            if mirror_fd is not None:
+                try:
+                    os.close(mirror_fd)
+                except OSError as _mclose_exc:
+                    logger.debug("mirror_fd close skipped: %s", _mclose_exc)
     return marker
 
 
@@ -963,11 +1063,11 @@ def _delete_ephemeral_agy_conversation(conversation_id: str, binary: str = "") -
 
 
 def _agy_argv_max_bytes() -> int:
-    raw = os.environ.get("COUNCIL_AGY_ARGV_MAX_BYTES", "96000").strip()
+    raw = os.environ.get("COUNCIL_AGY_ARGV_MAX_BYTES", "16384").strip()
     try:
-        return max(0, int(raw))
+        return min(16384, max(0, int(raw)))
     except ValueError:
-        return 96000
+        return 16384
 
 
 def _extract_agy_json_response(
@@ -1296,8 +1396,10 @@ _ENVELOPE_SIGNAL_KEYS = frozenset({
 
 
 def _is_pure_model_schema_dict(obj: dict[str, Any]) -> bool:
-    return bool(_MODEL_PAYLOAD_SCHEMA_KEYS.intersection(obj.keys())) and not bool(
-        _ENVELOPE_SIGNAL_KEYS.intersection(obj.keys())
+    return (
+        bool(_MODEL_PAYLOAD_SCHEMA_KEYS.intersection(obj.keys()))
+        and not bool(_ENVELOPE_SIGNAL_KEYS.intersection(obj.keys()))
+        and not _dict_has_error_signal(obj)
     )
 
 
@@ -1368,27 +1470,39 @@ def _strip_model_and_tool_payloads(obj: dict[str, Any]) -> dict[str, Any] | None
             for k_drop in ("claim", "findings", "what_evidence_supports"):
                 rm.pop(k_drop, None)
         return rm
-    if not _dict_has_error_signal(obj):
-        rm_gen = dict(obj)
-        for k_drop in ("text", "content", "delta", "claim", "findings", "what_evidence_supports"):
-            rm_gen.pop(k_drop, None)
-        return rm_gen
     return obj
+
+
+_COUNCIL_AUDIT_HEADER_RE = re.compile(
+    r"^# (?:council (?:VERIFIER |hermes )?run |provider[=:]|workdir:|timeout:|command:|started_at:|prompt_bytes:|exit_code=|---- )"
+)
+
+
+def _strip_omniglyph_banner(err_text: str) -> str:
+    return "\n".join(
+        ln for ln in (err_text or "").splitlines() if not ln.lstrip().startswith("[omniglyph]")
+    )
 
 
 def _detect_agy_envelope_truncation(raw_text: str, raw_stderr: str, *, stream_json: bool = False) -> bool:
     """Detect binary `<truncated N bytes>` markers across CLI transport/envelope metadata (live & forensic parity)."""
     del stream_json
-    if _BINARY_TRUNC_RE.search(raw_stderr or ""):
+    if _BINARY_TRUNC_RE.search(_strip_omniglyph_banner(raw_stderr)):
         return True
     if not raw_text:
         return False
     main_part = raw_text
     if "\n# ---- stderr ----\n" in raw_text:
         main_part, trailing_err = raw_text.split("\n# ---- stderr ----\n", 1)
-        if _BINARY_TRUNC_RE.search(trailing_err):
+        if _BINARY_TRUNC_RE.search(_strip_omniglyph_banner(trailing_err)):
             return True
-    active_lines = [ln for ln in main_part.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    active_lines = [
+        ln
+        for ln in main_part.splitlines()
+        if ln.strip()
+        and not ln.lstrip().startswith("[omniglyph]")
+        and not _COUNCIL_AUDIT_HEADER_RE.match(ln)
+    ]
     if not active_lines:
         return False
     joined = "\n".join(active_lines)
@@ -1613,8 +1727,7 @@ async def cli_call(
             f"# timeout: {timeout if timeout is not None else 'unbounded'}\n"
             f"# command: {cmd_desc}\n"
             f"# started_at: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n"
-            f"# ---- prompt (truncated 4000 chars) ----\n"
-            f"{full_prompt[:4000]}\n"
+            f"# prompt_bytes: {len(full_prompt.encode('utf-8', errors='replace'))} sha256: {hashlib.sha256(full_prompt.encode('utf-8', errors='replace')).hexdigest()}\n"
             f"# ---- stdout/stderr below ----\n"
         ).encode("utf-8", errors="replace")
         log_fh.write(header)
@@ -1776,7 +1889,38 @@ async def cli_call(
                         command[0] if command else "",
                     )
             err_dec = bytes(stderr_buf).decode(errors="replace")
-            # Classify error using ONLY static category strings so raw stderr never enters claims, reports, or SQLite.
+            out_dec = bytes(stdout_buf).decode(errors="replace")
+            # Classify error using ONLY structured JSON error envelopes or anchored CLI status headers.
+            json_quota_hit = False
+            for stream_txt in (out_dec, err_dec):
+                for jln in stream_txt.splitlines():
+                    js = jln.strip()
+                    if not (js.startswith("{") and js.endswith("}")):
+                        continue
+                    try:
+                        jobj = json.loads(js)
+                    except (ValueError, TypeError):
+                        continue
+                    if not isinstance(jobj, dict):
+                        continue
+                    raw_err_obj = jobj.get("error")
+                    err_node: dict[str, Any] = raw_err_obj if isinstance(raw_err_obj, dict) else jobj
+                    ecode = err_node.get("code") or jobj.get("status_code") or jobj.get("code")
+                    estat = str(err_node.get("status") or jobj.get("status") or "").strip().upper()
+                    etype = str(err_node.get("type") or "").strip().lower()
+                    emsg = str(err_node.get("message") or "")
+                    if (
+                        ecode == 429
+                        or str(ecode) == "429"
+                        or estat in {"RESOURCE_EXHAUSTED", "QUOTA_EXHAUSTED"}
+                        or etype in {"insufficient_quota", "rate_limit_error", "quota_exhausted", "resource_exhausted"}
+                        or (
+                            _dict_has_error_signal(jobj)
+                            and bool(re.search(r"\b(?:RESOURCE_EXHAUSTED|Individual quota reached|QUOTA_EXHAUSTED|HTTP\s+429|status\s+429)\b", emsg))
+                        )
+                    ):
+                        json_quota_hit = True
+                        break
             unquoted_lines: list[str] = []
             for raw_ln in err_dec.splitlines():
                 s_ln = raw_ln.strip()
@@ -1788,14 +1932,22 @@ async def cli_call(
             has_perm_cli = any(m in clean_low for m in _NON_TRANSIENT_CLI_MARKERS) or any(
                 k in clean_low for k in ("x509", "certificate verify failed", "unknown_ca", "unable to get local issuer")
             )
-            is_genuine_quota = (not has_perm_cli) and bool(
-                re.search(
-                    r"\b(?:RESOURCE_EXHAUSTED|Individual quota reached|QUOTA_EXHAUSTED)\b"
-                    r"|(?:error code:\s*429|http\s*429|status[:=\s]+429|too many requests|rate[_\s-]limit(?:ed| exceeded)?)",
-                    clean_err,
-                    re.IGNORECASE,
+            anchored_cli_quota = any(
+                bool(
+                    re.match(
+                        r"^(?:AGY_ERROR:|Error:|Fatal:|HTTP[/\s]|status[:=\s]|RESOURCE_EXHAUSTED\b|QUOTA_EXHAUSTED\b|Individual quota reached\b)",
+                        ln,
+                        re.IGNORECASE,
+                    )
+                    and re.search(
+                        r"\b(?:RESOURCE_EXHAUSTED|Individual quota reached|QUOTA_EXHAUSTED)\b|(?:error code:\s*429|http[/\s]*[0-9.]*\s*429|\bstatus[:=\s]+429\b)",
+                        ln,
+                        re.IGNORECASE,
+                    )
                 )
+                for ln in unquoted_lines
             )
+            is_genuine_quota = (not has_perm_cli) and (json_quota_hit or anchored_cli_quota)
             if is_genuine_quota:
                 raise CouncilQuotaExhaustedError(
                     f"Council provider {provider} failed with code {rc} "

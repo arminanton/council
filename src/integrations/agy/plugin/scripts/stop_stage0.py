@@ -447,29 +447,62 @@ _SAFE_LEADING_CD_RE = re.compile(
 )
 
 
-def _is_trusted_marker_registry(run_dir: Path, uid: int) -> bool:
-    """Verify run_dir has no symlinked component and trusted ownership/permissions."""
+def _open_trusted_registry_fd(run_dir: Path, uid: int) -> int | None:
+    """Walk run_dir from / with O_PATH|O_DIRECTORY|O_NOFOLLOW and return a pinned O_RDONLY directory FD."""
+    raw_s = os.path.expanduser(str(run_dir))
+    if not os.path.isabs(raw_s):
+        raw_s = os.path.join(os.getcwd(), raw_s)
+    parts = [p for p in raw_s.split(os.sep) if p and p != "."]
+    if any(p == ".." for p in parts) or len(parts) < 3:
+        return None
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    walk_flags = getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        raw_p = Path(os.path.abspath(os.path.expanduser(str(run_dir))))
+        cur_fd = os.open(os.sep, walk_flags)
     except OSError:
+        return None
+    total = len(parts)
+    st = None
+    for idx, part in enumerate(parts):
+        try:
+            nxt_fd = os.open(part, walk_flags, dir_fd=cur_fd)
+        except OSError:
+            os.close(cur_fd)
+            return None
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+        try:
+            st = os.fstat(cur_fd)
+        except OSError:
+            os.close(cur_fd)
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            os.close(cur_fd)
+            return None
+        if idx >= total - 3 and (st.st_uid not in (uid, 0) or (st.st_mode & 0o022) != 0):
+            os.close(cur_fd)
+            return None
+    try:
+        leaf_fd = os.open(".", dir_flags, dir_fd=cur_fd)
+    except OSError:
+        os.close(cur_fd)
+        return None
+    os.close(cur_fd)
+    try:
+        leaf_st = os.fstat(leaf_fd)
+    except OSError:
+        os.close(leaf_fd)
+        return None
+    if st is None or not stat.S_ISDIR(leaf_st.st_mode) or (leaf_st.st_dev, leaf_st.st_ino) != (st.st_dev, st.st_ino):
+        os.close(leaf_fd)
+        return None
+    return leaf_fd
+
+def _is_trusted_marker_registry(run_dir: Path, uid: int) -> bool:
+    fd = _open_trusted_registry_fd(run_dir, uid)
+    if fd is None:
         return False
-    cur = Path(raw_p.anchor or "/")
-    for part in raw_p.parts[1:]:
-        cur = cur / part
-        try:
-            lst = os.lstat(str(cur))
-        except OSError:
-            return False
-        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
-            return False
-    # Check leaf (_running), parent (audit), and workspace dir ownership & non-group/world-writability
-    for check_p in (raw_p, raw_p.parent, raw_p.parent.parent):
-        try:
-            cst = os.lstat(str(check_p))
-        except OSError:
-            return False
-        if cst.st_uid not in (uid, 0) or (cst.st_mode & 0o022) != 0:
-            return False
+    os.close(fd)
     return True
 
 
@@ -478,33 +511,35 @@ def _pid_alive_same_uid(pid: int, uid: int) -> bool:
         return False
     try:
         os.kill(pid, 0)
-    except PermissionError:
-        return False
     except OSError:
         return False
-    proc_status = Path(f"/proc/{pid}/status")
-    if proc_status.is_file():
+    if sys.platform == "linux":
         try:
             st = os.stat(f"/proc/{pid}")
-            if st.st_uid != uid:
-                return False
+        except OSError:
+            return False
+        return st.st_uid == uid
+    proc_dir = Path(f"/proc/{pid}")
+    if proc_dir.exists():
+        try:
+            return os.stat(str(proc_dir)).st_uid == uid
         except OSError:
             return False
     return True
 
 
 def _is_verified_council_subprocess() -> bool:
-    """Verify COUNCIL_SUBPROCESS=1 against a private 0600 run marker token in trusted audit/_running."""
+    """Verify COUNCIL_SUBPROCESS=1 against a pinned-FD private 0600 run marker token in trusted audit/_running."""
     if os.environ.get("COUNCIL_SUBPROCESS") != "1":
         return False
     tok = os.environ.get("COUNCIL_SUBPROCESS_TOKEN", "").strip()
-    if not tok:
+    if not tok or "\n" in tok or "\r" in tok:
         return False
+    tok_bytes = tok.encode("utf-8", errors="surrogatepass")
     uid = os.geteuid()
     cand_dirs: list[Path] = []
     ws_env = os.environ.get("COUNCIL_WORKSPACE", "").strip()
     if ws_env:
-        # Never call .resolve() or get_paths() when COUNCIL_WORKSPACE is set, so symlinked ancestors fail closed.
         cand_dirs.append(Path(ws_env).expanduser() / "audit" / "_running")
     else:
         src_env = os.environ.get("COUNCIL_SRC", "").strip()
@@ -518,59 +553,81 @@ def _is_verified_council_subprocess() -> bool:
             cand_dirs.append(home_ws)
     open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     for run_dir in cand_dirs:
-        if not _is_trusted_marker_registry(run_dir, uid):
+        reg_fd = _open_trusted_registry_fd(run_dir, uid)
+        if reg_fd is None:
             continue
-        candidates: list[tuple[int, str]] = []
         try:
-            with os.scandir(str(run_dir)) as it:
-                for entry in it:
-                    if not entry.name.endswith(".run"):
-                        continue
-                    try:
-                        est = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if not stat.S_ISREG(est.st_mode) or est.st_uid != uid or (est.st_mode & 0o077) != 0:
-                        continue
-                    candidates.append((est.st_mtime_ns, entry.path))
-        except OSError:
-            continue
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        for _mtime, mpath in candidates[:4096]:
+            candidates: list[tuple[int, str]] = []
             try:
-                rfd = os.open(mpath, open_flags)
+                scan_fd = os.dup(reg_fd)
+                with os.scandir(scan_fd) as it:
+                    for entry in it:
+                        if not entry.name.endswith(".run") or entry.name.startswith("."):
+                            continue
+                        try:
+                            est = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if not stat.S_ISREG(est.st_mode) or est.st_uid != uid or (est.st_mode & 0o777) != 0o600:
+                            continue
+                        candidates.append((est.st_mtime_ns, entry.name))
             except OSError:
                 continue
-            try:
-                rst = os.fstat(rfd)
-                if (
-                    not stat.S_ISREG(rst.st_mode)
-                    or rst.st_uid != uid
-                    or rst.st_nlink != 1
-                    or (rst.st_mode & 0o077) != 0
-                ):
-                    continue
-                txt = os.read(rfd, 16384).decode("utf-8", errors="replace")
-            except OSError:
-                continue
-            finally:
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            for _mtime, mname in candidates[:4096]:
                 try:
-                    os.close(rfd)
-                except OSError as close_exc:
-                    if os.environ.get("COUNCIL_DEBUG_HOOK"):
-                        sys.stderr.write(f"stop_stage0 close warning: {close_exc}\n")
-            m_tok = ""
-            m_pid = 0
-            for line in txt.splitlines():
-                if line.startswith("token:"):
-                    m_tok = line.split(":", 1)[1].strip()
-                elif line.startswith("pid:"):
+                    rfd = os.open(mname, open_flags, dir_fd=reg_fd)
+                except OSError:
+                    continue
+                try:
+                    rst = os.fstat(rfd)
+                    if (
+                        not stat.S_ISREG(rst.st_mode)
+                        or rst.st_uid != uid
+                        or rst.st_nlink != 1
+                        or (rst.st_mode & 0o777) != 0o600
+                    ):
+                        continue
+                    txt = os.read(rfd, 16384).decode("utf-8", errors="replace")
+                except OSError:
+                    continue
+                finally:
                     try:
-                        m_pid = int(line.split(":", 1)[1].strip())
-                    except ValueError:
-                        m_pid = 0
-            if m_tok and hmac.compare_digest(m_tok, tok) and _pid_alive_same_uid(m_pid, uid):
-                return True
+                        os.close(rfd)
+                    except OSError as close_exc:
+                        if os.environ.get("COUNCIL_DEBUG_HOOK"):
+                            sys.stderr.write(f"stop_stage0 close warning: {close_exc}\n")
+                m_tok: str | None = None
+                m_pid: int | None = None
+                malformed = False
+                for line in txt.splitlines():
+                    if line.strip() == "---":
+                        break
+                    if line.startswith("token:"):
+                        if m_tok is not None:
+                            malformed = True
+                            break
+                        m_tok = line.split(":", 1)[1].strip()
+                    elif line.startswith("pid:"):
+                        if m_pid is not None:
+                            malformed = True
+                            break
+                        try:
+                            m_pid = int(line.split(":", 1)[1].strip())
+                        except ValueError:
+                            malformed = True
+                            break
+                if malformed or not m_tok or m_pid is None:
+                    continue
+                m_tok_bytes = m_tok.encode("utf-8", errors="surrogatepass")
+                if hmac.compare_digest(m_tok_bytes, tok_bytes) and _pid_alive_same_uid(m_pid, uid):
+                    return True
+        finally:
+            try:
+                os.close(reg_fd)
+            except OSError as close_reg_exc:
+                if os.environ.get("COUNCIL_DEBUG_HOOK"):
+                    sys.stderr.write(f"stop_stage0 reg_fd close warning: {close_reg_exc}\n")
     return False
 
 

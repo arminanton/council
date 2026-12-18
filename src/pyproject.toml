@@ -16,6 +16,9 @@ select = ["E9", "F", "B006", "B007", "B018"]
 [tool.mypy]
 python_version = "3.11"
 mypy_path = "libs"
-ignore_missing_imports = true
 follow_imports = "silent"
 warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = ["pysqlite3.*", "yaml.*", "agent.*", "tools.*"]
+ignore_missing_imports = true
