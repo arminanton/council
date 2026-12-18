@@ -1086,10 +1086,10 @@ def test_watchdog_payload_cleanup_on_shim_write_failure(
 
     orig_write = watchdog._write_private_file
 
-    def _fail_on_shim(path: Path, content: str, mode: int = 0o600) -> None:
+    def _fail_on_shim(path: Path, content: str, mode: int = 0o600) -> tuple[int, int]:
         if path.name.endswith(".run.py"):
             raise OSError("simulated shim write failure")
-        orig_write(path, content, mode)
+        return orig_write(path, content, mode)
 
     monkeypatch.setattr(watchdog, "_write_private_file", _fail_on_shim)
     log_p = tmp_path / "shim_fail.log"

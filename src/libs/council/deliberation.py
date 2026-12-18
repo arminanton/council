@@ -448,21 +448,32 @@ def _deliberator_output(
     except CouncilCancelled:
         raise  # cancellation must abort the whole run, not be recorded as a critic failure
     except Exception as exc:  # noqa: BLE001 — one critic failing must not abort the panel
+        is_q = isinstance(exc, CouncilQuotaExhaustedError) or isinstance(
+            getattr(exc, "__cause__", None), CouncilQuotaExhaustedError
+        )
+        err_raw_low = f"{type(exc).__name__}: {exc}".lower()
+        if is_q:
+            safe_err = f"provider={provider} model={model} failed [quota_exhausted]"
+        elif "circuit breaker" in err_raw_low:
+            safe_err = f"provider={provider} model={model} failed [circuit breaker open after consecutive timeouts]"
+        elif "timed out" in err_raw_low or "timeout" in err_raw_low:
+            safe_err = f"provider={provider} model={model} timed out"
+        elif "is not supported" in err_raw_low or "banned" in err_raw_low:
+            safe_err = f"provider={provider} model={model} configuration is not supported"
+        else:
+            safe_err = f"provider={provider} model={model} failed [{type(exc).__name__}]"
         record = parsing.coerce_deliberator(
             None, persona=persona, role=role, lens=lens, model=model,
-            raw_text=f"ERROR: {exc}", parse_ok=False,
+            raw_text=f"ERROR: {safe_err}", parse_ok=False,
             valid_receipt_ids=valid_receipt_ids,
             diff_files=set(diff_files) if diff_files is not None else None,
             repo_root=repo_root,
         )
+        record["provider"] = provider
         record["confidence"] = 0.0
-        record["claim"] = f"{role} pass failed: {str(exc)[:160]}"
-        record["error"] = str(exc)
-        record["error_kind"] = (
-            "quota_exhausted"
-            if (isinstance(exc, CouncilQuotaExhaustedError) or isinstance(getattr(exc, "__cause__", None), CouncilQuotaExhaustedError))
-            else "backend_error"
-        )
+        record["claim"] = f"{role} pass failed: {safe_err}"
+        record["error"] = safe_err
+        record["error_kind"] = "quota_exhausted" if is_q else "backend_error"
         record["backend_tokens"] = 0
         return record
     parsed = parsing.extract_json_object(response.text)
@@ -479,6 +490,7 @@ def _deliberator_output(
         diff_files=set(diff_files) if diff_files is not None else None,
         repo_root=repo_root,
     )
+    record["provider"] = provider
     record["backend_tokens"] = response.tokens
     record["tool_calls"] = response.tool_calls
     record["tool_calls_verified"] = bool(getattr(response, "tool_calls_verified", False))
@@ -3164,7 +3176,15 @@ def run_council_v2(
         }
     failures = [d for d in deliberations if d.get("error")]
     fb_prov = os.environ.get("COUNCIL_FALLBACK_PROVIDER", "").strip()
-    prim_exe_rp = _resolve_provider_executable_realpath(provider)
+    slot_providers = {
+        str(rec.get("provider") or provider).strip()
+        for rec in raw_wave1_calls
+        if isinstance(rec, dict) and str(rec.get("provider") or provider).strip()
+    } or {provider}
+    slot_families = {_canonical_provider_family(sp) for sp in slot_providers}
+    slot_exes = {
+        rp for rp in (_resolve_provider_executable_realpath(sp) for sp in slot_providers) if rp is not None
+    }
     fb_exe_rp = _resolve_provider_executable_realpath(fb_prov) if fb_prov else None
     if (
         expected_wave1_calls > 0
@@ -3172,9 +3192,9 @@ def run_council_v2(
         and len(distinct_wave1_slots) == expected_wave1_calls
         and all(rec.get("error_kind") == "quota_exhausted" for rec in raw_wave1_calls)
         and fb_prov.lower() in _SUPPORTED_FALLBACK_PROVIDERS
-        and _canonical_provider_family(fb_prov) != _canonical_provider_family(provider)
+        and _canonical_provider_family(fb_prov) not in slot_families
         and fb_exe_rp is not None
-        and fb_exe_rp != prim_exe_rp
+        and fb_exe_rp not in slot_exes
     ):
         logger.warning("Council v2.0 provider %s hit quota exhaustion; failing over to opt-in %s", provider, fb_prov)
         provider = fb_prov

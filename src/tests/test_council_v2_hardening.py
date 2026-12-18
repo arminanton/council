@@ -2352,7 +2352,9 @@ def test_wave4_verifier_isolation_and_redelib_invariants(tmp_path: Path, monkeyp
         "resp = json.dumps({'manifest': [{'request_id': 'VR-W6', 'status': 'CONFIRMED_PASS', "
         "'evidence_command': 'check', 'artifact_paths': [], 'observed_excerpt': mode_tag + ':' + str(len(p_txt.encode('utf-8')))}], "
         "'independent_findings': []})\n"
+        "obs_tok = mode_tag + ':' + str(len(p_txt.encode('utf-8')))\n"
         "print(json.dumps({'event': 'init', 'conversation_id': 'ephem-w6'}))\n"
+        "print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'state': 'DONE', 'tool_name': 'run_command', 'tool_info': {'command': 'check', 'exit_code': 0, 'output': 'VERIFIED_LEN=' + obs_tok}}}))\n"
         "print(json.dumps({'event': 'result', 'result': {'response': resp, 'conversation_id': 'ephem-w6'}}))\n",
         encoding="utf-8",
     )
@@ -2384,12 +2386,41 @@ def test_wave4_verifier_isolation_and_redelib_invariants(tmp_path: Path, monkeyp
     monkeypatch.setenv("COUNCIL_VERIFIER_ARGV_MAX_BYTES", "999999")
     assert client._agy_argv_max_bytes() == 16384
     assert verifier_agent._verifier_argv_max_bytes() == 16384
+    cop_launched = tmp_path / "copilot_launched.sentinel"
     fake_cop = tmp_path / "copilot"
-    fake_cop.write_text("#!" + sys.executable + "\nimport sys; sys.exit(0)\n", encoding="utf-8")
+    fake_cop.write_text(
+        "#!" + sys.executable + f"\nimport pathlib, sys; pathlib.Path({str(cop_launched)!r}).write_text('launched'); print('COPILOT_OK'); sys.exit(0)\n",
+        encoding="utf-8",
+    )
     fake_cop.chmod(0o755)
     monkeypatch.setenv("COPILOT_CLI", str(fake_cop))
+    small_cop = asyncio.run(client.cli_call("sys", "small prompt", provider="copilot", model="claude-opus-4.7"))
+    assert cop_launched.exists() and "COPILOT_OK" in small_cop.text
+    cop_launched.unlink()
     with pytest.raises(ValueError, match="does not support confined stdin transport"):
         asyncio.run(client.cli_call("sys", "Z" * 16500, provider="copilot", model="claude-opus-4.7"))
+    assert not cop_launched.exists()
+    with pytest.raises(ValueError, match="does not support confined stdin transport"):
+        asyncio.run(
+            verifier_agent._run_agent_async(
+                [str(fake_cop), "-p", "Z" * 16500],
+                timeout=5.0,
+                audit_dir=trusted_ws / "audit",
+                provider="copilot",
+                workdir=str(tmp_path),
+            )
+        )
+    assert not cop_launched.exists()
+    cop_deep_res = verifier_agent.run_deep_verifier_tmux(
+        "verify copilot boundary",
+        brief_items,
+        provider="copilot",
+        model="claude-opus-4.7",
+        context="Z" * 16500,
+        workdir=str(tmp_path),
+        audit_dir=trusted_ws / "audit",
+    )
+    assert cop_deep_res["strategy"] == "unsupported_provider" and not cop_launched.exists()
 
     # 3. Landlock ABI>=3 disjoint /tmp checkout RO enforcement + single-file executable rule + synthetic HOME private-key isolation
     assert sys.platform == "linux", "Linux Landlock hardening suite requires Linux kernel"
@@ -2444,6 +2475,7 @@ def test_wave4_verifier_isolation_and_redelib_invariants(tmp_path: Path, monkeyp
             "'evidence_command': 'probe', 'artifact_paths': [], 'observed_excerpt': json.dumps(res, sort_keys=True)}], "
             "'independent_findings': []})\n"
             "print(json.dumps({'type': 'thread.started', 'thread_id': 'cx-w6'}))\n"
+            "print(json.dumps({'type': 'item.completed', 'item': {'type': 'command_execution', 'command': 'probe', 'exit_code': 0, 'aggregated_output': json.dumps(res, sort_keys=True)}}))\n"
             "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': manifest}}))\n",
             encoding="utf-8",
         )
@@ -2455,6 +2487,9 @@ def test_wave4_verifier_isolation_and_redelib_invariants(tmp_path: Path, monkeyp
                 "verify codex landlock", brief_items, provider="codex", model="default", context="X" * 20000, workdir=str(tmp_checkout), audit_dir=trusted_ws / "audit"
             )
             assert v_cx["ran"] is True, f"codex Landlock {r_mode} failed: {v_cx}"
+            assert forensics.audit_verifier_manifest(
+                v_cx, repo_root=tmp_checkout, audit_root=trusted_ws / "audit"
+            )["ok"] is True
         assert watchdog._build_verifier_landlock_ro_preexec("/") is None
         assert watchdog._build_verifier_landlock_ro_preexec(synth_home) is None
         assert watchdog._build_verifier_landlock_ro_preexec(tmp_checkout, extra_rw_inside_workdir=[tmp_checkout / "sub"]) is None
@@ -2659,8 +2694,8 @@ def test_wave10_decisions_1_through_26_non_vacuous_sensitivity(
     vlog.write_text(
         "\n".join([
             json.dumps({"type": "thread.started", "thread_id": "t-w10"}),
-            json.dumps({"type": "item.completed", "item": {"type": "command_execution", "aggregated_output": f"{rec_a}\n{rec_b}", "exit_code": 0}}),
-            json.dumps({"type": "item.completed", "item": {"type": "command_execution", "aggregated_output": rec_c, "exit_code": 0}}),
+            json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "pytest", "aggregated_output": f"{rec_a}\n{rec_b}", "exit_code": 0}}),
+            json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "pytest", "aggregated_output": rec_c, "exit_code": 0}}),
         ]) + "\n",
         encoding="utf-8",
     )
@@ -2674,7 +2709,7 @@ def test_wave10_decisions_1_through_26_non_vacuous_sensitivity(
             "log_path": str(vlog),
             "expected_request_ids": ["R"],
             "manifest": [{"request_id": "R", "status": "CONFIRMED_PASS", "evidence_command": "pytest", "observed_excerpt": exc}],
-            "receipts": [{"criterion_id": rc_id, "stdout_tail": rc_tail}],
+            "receipts": [{"criterion_id": rc_id, "command": "pytest", "status": "pass", "exit_code": 0, "stdout_tail": rc_tail}],
         }
         crit = {
             "persona": "security_investigator",
@@ -2742,7 +2777,10 @@ def test_wave10_decisions_1_through_26_non_vacuous_sensitivity(
         assert (fresh_ws.stat().st_mode & 0o777) == 0o700
         assert (ar.stat().st_mode & 0o777) == 0o700
         assert ((ar / "_running").stat().st_mode & 0o777) == 0o700
+        assert (primary_aud.stat().st_mode & 0o777) == 0o700
+        assert ((primary_aud / "_running").stat().st_mode & 0o777) == 0o700
         assert (mk0.stat().st_mode & 0o777) == 0o600
+        assert ((ar / "_running" / mk0.name).stat().st_mode & 0o777) == 0o600
         assert stop_mod._is_verified_council_subprocess() is True
     finally:
         os.umask(old_um)
@@ -2810,12 +2848,14 @@ def test_wave10_decisions_1_through_26_non_vacuous_sensitivity(
             f"#!{sys.executable}",
             "import json, sys",
             "print(json.dumps({'error': {'code': 429, 'status': 'RESOURCE_EXHAUSTED', 'message': 'HTTP 429'}}))",
-            "sys.stderr.write('Error: HTTP 401 Unauthorized\n')",
+            "sys.stderr.write('Error: HTTP 401 Unauthorized\\n')",
             "sys.exit(1)",
         ]) + "\n",
         encoding="utf-8",
     )
     fake_mixed_q.chmod(0o700)
+    direct_mq = subprocess.run([sys.executable, str(fake_mixed_q)], capture_output=True, text=True, check=False)
+    assert direct_mq.returncode == 1 and "429" in direct_mq.stdout and "401" in direct_mq.stderr
     monkeypatch.setenv("CODEX_CLI", str(fake_mixed_q))
     with pytest.raises(RuntimeError) as exc_info:
         asyncio.run(client.cli_call("sys", "prompt", provider="codex", model="default"))
@@ -2855,3 +2895,192 @@ def test_wave10_decisions_1_through_26_non_vacuous_sensitivity(
         assert probe_res.exit_code == 0
         assert "DENIED,DENIED" in probe_res.stdout
         assert (ro_file.stat().st_mode & 0o777) == before_mode
+
+
+def test_wave11_comprehensive_closure_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Comprehensive non-vacuous regressions for all Wave 11 closures."""
+    import asyncio
+    import runpy
+    from unittest.mock import patch
+
+    from council import client, deliberation, forensics, parsing, paths, verifier_agent, watchdog
+
+    # 1. Stop launcher fail-closed when no trusted script exists & mandatory Linux starttime
+    repo_root = Path(__file__).resolve().parents[2]
+    hooks_cfg = json.loads((repo_root / "src/integrations/agy/plugin/hooks.json").read_text(encoding="utf-8"))
+    stop_cmd = hooks_cfg["stage0-stop-guard"]["Stop"][0]["command"]
+    assert "-I" in stop_cmd and "-S" in stop_cmd
+
+    stop_ns = runpy.run_path(str(repo_root / "src/integrations/agy/plugin/scripts/stop_stage0.py"))
+    pid_fn = stop_ns["_pid_alive_same_uid"]
+    ticks_fn = stop_ns["_proc_starttime_ticks"]
+    my_ticks = ticks_fn(os.getpid())
+    assert pid_fn(os.getpid(), os.geteuid(), my_ticks) is True
+    assert pid_fn(os.getpid(), os.geteuid(), (my_ticks or 0) + 1) is False
+    if sys.platform == "linux":
+        assert pid_fn(os.getpid(), os.geteuid(), None) is False
+
+    # 2. Symlink alias/../ws parent traversal & deep 0777 ancestor rejection
+    base_d = tmp_path / "base"
+    real_d = tmp_path / "other" / "sub"
+    real_d.mkdir(parents=True)
+    base_d.mkdir()
+    (base_d / "alias").symlink_to(real_d, target_is_directory=True)
+    for tail in ("alias/ws", "alias/../ws"):
+        monkeypatch.setenv("COUNCIL_WORKSPACE", str(base_d / tail))
+        sel_ws = paths.get_paths().workspace
+        fd_reg = client._open_trusted_dir_nofollow(sel_ws / "audit" / "_running", os.geteuid(), repair_mode=True)
+        assert fd_reg is None
+
+    deep_untrusted = tmp_path / "untrusted" / "one" / "two" / "three" / "ws"
+    deep_untrusted.parent.mkdir(parents=True)
+    deep_untrusted.parents[3].chmod(0o777)
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(deep_untrusted))
+    with patch.object(verifier_agent, "_linux_bwrap_userns_restricted", return_value=False):
+        verifier_agent.run_verification(
+            "check",
+            [{"persona": "skeptic", "verification_requests": [{"id": "R", "instruction": "Run pytest", "target": "t.py"}]}],
+            provider="copilot",
+            model="default",
+            workdir=str(real_d),
+        )
+    assert not deep_untrusted.exists()
+
+    ws_ok = tmp_path / "clean_ws"
+    (ws_ok / "audit").mkdir(parents=True, mode=0o700)
+    os.chmod(ws_ok, 0o700)
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(ws_ok))
+
+    # 3. Truncation scoping truth table, value-flag cmd redaction, and 4xx/5xx quota conflict disqualification
+    for env_obj, exp_tr in (
+        ({"claim": "ok", "transport": "<truncated 40 bytes>"}, True),
+        ({"type": "item.completed", "item": {"type": "command_execution", "status": "failed", "aggregated_output": "<truncated 40 bytes>"}}, False),
+        ({"response": "<truncated 40 bytes>"}, False),
+        ({"error": {"message": "<truncated 40 bytes>"}}, True),
+    ):
+        for ind in (None, 2):
+            assert client._detect_agy_envelope_truncation(json.dumps(env_obj, indent=ind), "") is exp_tr
+
+    red_s = client._redact_cmd_for_audit(["codex", "--model", "-p", "--setting", "PROMPT_CANARY"])
+    assert "PROMPT_CANARY" not in red_s
+
+    fake_q = tmp_path / "q_probe.py"
+    fake_q.chmod(0o700) if fake_q.exists() else None
+    monkeypatch.setenv("CODEX_CLI", str(fake_q))
+    for out_s, err_s, exp_quota in (
+        ("HTTP 429", "", True),
+        ("", "HTTP 401", False),
+        ("HTTP 429", "HTTP 401", False),
+        ("HTTP 429", "HTTP 500", False),
+        ("HTTP 500", "HTTP 429", False),
+        (json.dumps({"error": {"code": 429}}), "HTTP 503", False),
+    ):
+        fake_q.write_text(
+            f"#!{sys.executable}\nimport sys\nprint({out_s!r})\nprint({err_s!r}, file=sys.stderr)\nsys.exit(1)\n",
+            encoding="utf-8",
+        )
+        fake_q.chmod(0o700)
+        with pytest.raises(RuntimeError) as q_exc:
+            asyncio.run(client.cli_call("sys", "msg", provider="codex", model="default"))
+        assert isinstance(q_exc.value, client.CouncilQuotaExhaustedError) is exp_quota
+
+    # 4. Claude sibling tool_result isolation, Codex result shapes & command identity, stage-bound counts, and canonicalization
+    cl_log = ws_ok / "audit" / "claude_sib.log"
+    cl_log.write_text(
+        "\n".join([
+            json.dumps({"type": "system", "subtype": "init"}),
+            json.dumps({
+                "type": "user",
+                "message": {
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "t1", "content": "alpha ending"},
+                        {"type": "tool_result", "tool_use_id": "t2", "content": "beta beginning"},
+                    ]
+                },
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    cl_log.chmod(0o600)
+    for exc_q, exp_ok in (("alpha ending", True), ("beta beginning", True), ("alpha ending beta beginning", False)):
+        vr_cl = {
+            "ran": True,
+            "strategy": "deep_tmux",
+            "provider": "claude",
+            "expected_request_ids": ["R"],
+            "log_path": str(cl_log),
+            "manifest": [{"request_id": "R", "status": "CONFIRMED_DEFECT", "observed_excerpt": exc_q, "evidence_command": "pytest"}],
+            "receipts": [{"criterion_id": "R", "command": "pytest", "status": "fail", "exit_code": 0, "stderr_tail": exc_q}],
+        }
+        assert forensics.audit_verifier_manifest(vr_cl, repo_root=real_d, audit_root=ws_ok / "audit")["ok"] is exp_ok
+
+    assert forensics.audit_verifier_manifest(None, expected_request_ids=["R"])["ok"] is False
+    assert forensics.audit_verifier_manifest(
+        {"strategy": "agent", "ran": True, "receipts": [{"criterion_id": "R", "command": "true", "exit_code": 0, "status": "pass"}]},
+        expected_request_ids=["R"],
+    )["ok"] is False
+
+    for id_pair, exp_canon in (
+        (("A", ""), [("A", ["A"], "wrong")]),
+        (("", "A"), [("A", ["A"], "wrong")]),
+        (("A", "A"), [("A", ["A"], "wrong"), ("A#2", ["A#2"], "other")]),
+    ):
+        reqs_c = [
+            {"id": cid, "instruction": "check", "target": "x", "falsifies": ("other" if id_pair == ("A", "A") and j == 1 else "wrong")}
+            for j, cid in enumerate(id_pair)
+        ]
+        got_c = [(e["request_id"], e["request_ids"], e["falsifies"]) for e in parsing.canonicalize_verification_requests([{"verification_requests": reqs_c}])]
+        assert got_c == exp_canon
+
+    # 5. Concurrent backpressure, capture overflow, early stdin close, footer neutrality, blank stall, and zero memfd leak
+    for body_py, n_q, exp_trunc in (
+        ('sys.stdout.buffer.write(b"x"*(2**24+99))', 0, True),
+        ('sys.stderr.buffer.write(b"x"*(2**24)+b"overflow")', 0, True),
+        ("os.close(0)", 262144, True),
+        ('sys.stdout.buffer.write(b"x"*262144);sys.stdout.flush();sys.stdin.buffer.read()', 262144, False),
+    ):
+        c_meta: dict[str, Any] = {}
+        with patch.object(verifier_agent, "_linux_bwrap_userns_restricted", return_value=False):
+            r_out, _r_rc = asyncio.run(
+                verifier_agent._run_agent_async(
+                    [sys.executable, "-c", "import os, sys; " + body_py, "q" * n_q],
+                    timeout=3.0,
+                    audit_dir=ws_ok / "audit",
+                    provider="codex",
+                    workdir=str(real_d),
+                    capture_meta=c_meta,
+                )
+            )
+        assert client._detect_agy_envelope_truncation(r_out, c_meta.get("raw_stderr", "")) is exp_trunc
+
+    pt_b = watchdog._ProgressTracker(started=0.0, repeat_max=3, stall_s=2.0, max_wall_s=30.0)
+    b_stalled = False
+    for step_b in range(6):
+        _bl, b_st, _ = pt_b.observe(raw_sample="   ", log_size=step_b, cpu=0, now=float(step_b), stall_s=2.0)
+        if b_st:
+            b_stalled = True
+    assert b_stalled is True and pt_b.last_progress == 0.0
+
+    # Hermes static failure isolation & audit-write failure unverified flag
+    with (
+        patch.object(client, "_load_hermes_call_llm"),
+        patch.object(client, "_hermes_runtime_target", return_value=("fixture", "fixture")),
+        patch.object(client, "_bounded_call_llm", side_effect=RuntimeError("HERMES_SECRET_CANARY")),
+    ):
+        with pytest.raises(RuntimeError) as h_exc:
+            client.hermes_native_call("sys", "prompt")
+        assert "HERMES_SECRET_CANARY" not in str(h_exc.value)
+        rec_h = deliberation._deliberator_output(
+            "skeptic", {}, "test", provider="hermes", model="fixture", evidence_search=False, max_tokens=1
+        )
+        assert "HERMES_SECRET_CANARY" not in json.dumps(rec_h)
+
+    with (
+        patch.object(client, "_load_hermes_call_llm"),
+        patch.object(client, "_hermes_runtime_target", return_value=("fixture", "fixture")),
+        patch.object(client, "_bounded_call_llm", return_value="ok"),
+        patch.object(client, "_write_private_text", side_effect=OSError("disk full")),
+    ):
+        assert client.hermes_native_call("sys", "p").tool_calls_verified is False

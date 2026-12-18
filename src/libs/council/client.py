@@ -256,6 +256,8 @@ def _retry_backend_call(fn, *, what: str, cancel_check=None, provider_key: str |
             _CONSECUTIVE_TIMEOUTS.pop(pkey, None)
 
     last_exc: BaseException | None = None
+    first_non_quota_exc: BaseException | None = None
+    saw_quota_exc = False
     attempts_used = 0
     timeout_retries = 0
     for attempt in range(1, attempts + 1):
@@ -273,6 +275,10 @@ def _retry_backend_call(fn, *, what: str, cancel_check=None, provider_key: str |
             raise  # never retry a cancellation
         except BaseException as exc:  # noqa: BLE001 — classified below
             last_exc = exc
+            if isinstance(exc, CouncilQuotaExhaustedError):
+                saw_quota_exc = True
+            elif first_non_quota_exc is None:
+                first_non_quota_exc = exc
             is_to = _is_timeout_error(exc)
             if is_to:
                 if timeout_retries >= 1:
@@ -308,12 +314,13 @@ def _retry_backend_call(fn, *, what: str, cancel_check=None, provider_key: str |
                     attempts=attempts_used,
                     last_error=str(last_exc),
                 ) from last_exc
+    cause_exc = first_non_quota_exc if (first_non_quota_exc is not None and saw_quota_exc) else last_exc
     raise CouncilBackendUnavailable(
         f"Council backend unavailable for {what} after {attempts_used} attempt(s): "
-        f"{str(last_exc)[:300]}",
+        f"{str(cause_exc)[:300]}",
         attempts=attempts_used,
-        last_error=str(last_exc),
-    ) from last_exc
+        last_error=str(cause_exc),
+    ) from cause_exc
 
 
 
@@ -564,13 +571,14 @@ def hermes_native_call(system: str, prompt: str, *, model: str | None = None, ma
         try:
             _write_private_text(
                 log_path,
-                f"# council hermes run {run_id}\n# provider={provider} model={target_model}\n# ERROR: {exc}\n",
+                f"# council hermes run {run_id}\n# provider={provider} model={target_model}\n# ERROR: {type(exc).__name__}: {exc}\n",
             )
-        except Exception:
-            pass
+        except Exception as _hexc:
+            logger.debug("hermes error audit write skipped: %s", _hexc)
+        err_tag = "timed out" if _is_timeout_error(exc) else f"backend_error:{type(exc).__name__}"
         raise RuntimeError(
-            f"Council provider 'hermes' call failed (provider={provider or 'auto'} model={target_model or 'auto'}): {exc}"
-        ) from exc
+            f"Council provider 'hermes' call failed (provider={provider or 'auto'} model={target_model or 'auto'} status={err_tag} log={log_path})"
+        ) from None
     try:
         content = resp.choices[0].message.content or ""
     except Exception:
@@ -581,6 +589,7 @@ def hermes_native_call(system: str, prompt: str, *, model: str | None = None, ma
         tokens = 0
     if not tokens:
         tokens = max(1, len(content.split()))
+    audit_ok = False
     try:
         _write_private_text(
             log_path,
@@ -588,9 +597,15 @@ def hermes_native_call(system: str, prompt: str, *, model: str | None = None, ma
             f"# prompt_bytes: {len((system + chr(10) + prompt).encode('utf-8', errors='replace'))}\n"
             f"# ---- response (truncated 4000) ----\n{content[:4000]}\n",
         )
-    except Exception:
-        pass
-    return ModelResponse(text=content, tokens=tokens, tool_calls=0, tool_calls_verified=True)
+        audit_ok = True
+    except Exception as _wexc:
+        logger.debug("hermes response audit write failed: %s", _wexc)
+    return ModelResponse(
+        text=content,
+        tokens=tokens,
+        tool_calls=(0 if audit_ok else None),
+        tool_calls_verified=audit_ok,
+    )
 
 
 def _cli_command(provider: str, model: str, prompt: str, *, stateless: bool = True) -> list[str]:
@@ -755,8 +770,14 @@ def _open_trusted_dir_nofollow(target_dir: Path, uid: int, *, repair_mode: bool 
                 return None
             try:
                 os.mkdir(part, 0o700, dir_fd=cur_fd)
-                nxt_fd = os.open(part, walk_flags, dir_fd=cur_fd)
                 created_here = True
+            except FileExistsError:
+                created_here = False
+            except OSError:
+                os.close(cur_fd)
+                return None
+            try:
+                nxt_fd = os.open(part, walk_flags, dir_fd=cur_fd)
             except OSError:
                 os.close(cur_fd)
                 return None
@@ -785,10 +806,14 @@ def _open_trusted_dir_nofollow(target_dir: Path, uid: int, *, repair_mode: bool 
             finally:
                 if fix_c >= 0:
                     os.close(fix_c)
-        if idx >= ws_idx:
-            if st.st_uid not in (uid, 0):
+        if st.st_uid not in (uid, 0):
+            os.close(cur_fd)
+            return None
+        if idx < ws_idx:
+            if (st.st_mode & 0o022) != 0 and not ((st.st_mode & stat.S_ISVTX) != 0):
                 os.close(cur_fd)
                 return None
+        else:
             if (st.st_mode & 0o022) != 0:
                 if repair_mode and st.st_uid == uid and idx >= audit_idx:
                     fix_fd = -1
@@ -913,11 +938,12 @@ def _unlink_running_marker(marker: Path) -> None:
         if _PINNED_MARKER_INODES.get(key) is pinned:
             _PINNED_MARKER_INODES.pop(key, None)
         return
-    dfd = _open_trusted_dir_nofollow(marker.parent, os.geteuid(), repair_mode=False)
+    uid = os.geteuid()
+    dfd = _open_trusted_dir_nofollow(marker.parent, uid, repair_mode=False)
     if dfd is not None:
         try:
             st = os.stat(marker.name, dir_fd=dfd, follow_symlinks=False)
-            if stat.S_ISREG(st.st_mode):
+            if stat.S_ISREG(st.st_mode) and st.st_uid == uid and st.st_nlink == 1 and (st.st_mode & 0o777) == 0o600:
                 os.unlink(marker.name, dir_fd=dfd)
         except OSError as exc:
             logger.debug("fallback marker unlink warning (%s): %s", marker, exc)
@@ -929,6 +955,24 @@ def _sanitize_marker_val(val: object, limit: int = 512) -> str:
     return str(val).replace("\r", " ").replace("\n", " ").strip()[:limit]
 
 
+_AUDIT_VALUE_FLAGS = frozenset({
+    "--model",
+    "-m",
+    "--output-format",
+    "--input-format",
+    "--settings",
+    "--effort",
+    "--context",
+    "--sandbox",
+    "-s",
+    "-c",
+    "--config",
+    "--profile",
+    "-C",
+    "--cd",
+})
+
+
 def _redact_cmd_for_audit(cmd: list[str], *, stream_stdin_len: int | None = None) -> str:
     if not cmd:
         return ""
@@ -938,6 +982,11 @@ def _redact_cmd_for_audit(cmd: list[str], *, stream_stdin_len: int | None = None
     redacted_any = False
     while i < len(tokens):
         tok = tokens[i]
+        if tok in _AUDIT_VALUE_FLAGS and (i + 1) < len(tokens):
+            out.append(_sanitize_marker_val(tok, 64))
+            out.append(_sanitize_marker_val(tokens[i + 1], 256))
+            i += 2
+            continue
         if tok in {"-p", "--prompt"} and (i + 1) < len(tokens):
             out.append(_sanitize_marker_val(tok, 64))
             out.append(f"<PROMPT len={len(tokens[i + 1])} chars>")
@@ -995,7 +1044,7 @@ def _write_running_marker(
         f"provider: {_sanitize_marker_val(provider, 64)}",
         f"model: {_sanitize_marker_val(model, 128)}",
         f"started_at: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
-        f"log: {_sanitize_marker_val(log_path, 512)}",
+        f"log: {_sanitize_marker_val(log_path, 4096)}",
         f"command: {cmd_summary}",
         "",
     ])
@@ -1057,6 +1106,7 @@ _SAFE_CLI_ENV_KEYS = (
     "http_proxy",
     "https_proxy",
     "no_proxy",
+    "COUNCIL_SECCOMP_SUP_ADDR",
 )
 
 # Non-credential session markers required for `agy-bin` headless OAuth-file detection
@@ -1532,9 +1582,62 @@ _ENVELOPE_SIGNAL_KEYS = frozenset({
 })
 
 
+_KNOWN_PURE_SCHEMA_KEYS = frozenset({
+    "persona",
+    "role",
+    "lens",
+    "model",
+    "claim",
+    "verdict",
+    "confidence",
+    "evidence",
+    "assumptions",
+    "falsifier",
+    "user_agreement_risk",
+    "user_agreement",
+    "best_counterargument",
+    "counterargument",
+    "key_points",
+    "sources",
+    "findings",
+    "verification_requests",
+    "checked_and_clear",
+    "grounded_citations",
+    "fabricated_citations",
+    "has_fabricated_citations",
+    "veto",
+    "veto_reason",
+    "parse_ok",
+    "coerced_fields",
+    "what_user_seems_to_want",
+    "what_evidence_supports",
+    "safest_reversible_path",
+    "most_likely_wrong_point",
+    "fastest_uncertainty_reducing_check",
+    "fastest_check",
+    "accuracy_ceiling_applied",
+    "accuracy_ceiling_reason",
+    "required_checks",
+    "safe_alternative",
+    "forensic_audit",
+    "finding_dispositions",
+    "autonomous_decisions",
+    "dropped_bugs",
+    "false_positives",
+    "fix_plan",
+    "re_plan",
+    "verification_manifest",
+    "manifest",
+    "independent_findings",
+    "ranking",
+    "rationale",
+})
+
+
 def _is_pure_model_schema_dict(obj: dict[str, Any]) -> bool:
     return (
         bool(_MODEL_PAYLOAD_SCHEMA_KEYS.intersection(obj.keys()))
+        and set(obj.keys()).issubset(_KNOWN_PURE_SCHEMA_KEYS)
         and not bool(_ENVELOPE_SIGNAL_KEYS.intersection(obj.keys()))
         and not _dict_has_error_signal(obj)
     )
@@ -1568,6 +1671,13 @@ def _strip_model_and_tool_payloads(obj: dict[str, Any]) -> dict[str, Any] | None
     """Return envelope metadata dict with model/tool response payloads removed, or None to skip line completely."""
     if _is_pure_model_schema_dict(obj):
         return None
+    if (
+        bool(_MODEL_PAYLOAD_SCHEMA_KEYS.intersection(obj.keys()))
+        and not bool(_ENVELOPE_SIGNAL_KEYS.intersection(obj.keys()))
+        and not _dict_has_error_signal(obj)
+    ):
+        rem_schema = {k: v for k, v in obj.items() if k not in _KNOWN_PURE_SCHEMA_KEYS}
+        return rem_schema or None
     ev = str(obj.get("event") or obj.get("type") or "").strip()
     ev_low = ev.lower()
     if ev_low == "step_update":
@@ -1588,11 +1698,20 @@ def _strip_model_and_tool_payloads(obj: dict[str, Any]) -> dict[str, Any] | None
         rm_cx = dict(obj)
         icopy = dict(obj["item"])
         item_t = str(icopy.get("type") or "").strip().lower()
+        is_tool_or_msg_item = item_t in {
+            "command_execution",
+            "mcp_tool_call",
+            "file_change",
+            "agent_message",
+            "reasoning",
+            "message",
+            "thought",
+        }
         item_is_err = (
-            item_t in {"error", "turn.failed"}
-            or str(icopy.get("status") or "").strip().lower() in {"error", "failed"}
+            item_t in {"error", "turn.failed", "item.failed"}
             or bool(icopy.get("error"))
             or bool(icopy.get("errors"))
+            or (not is_tool_or_msg_item and str(icopy.get("status") or "").strip().lower() in {"error", "failed"})
         )
         if not item_is_err:
             for payload_k in ("text", "aggregated_output", "output", "content", "result", "patch", "changes", "message", "command", "arguments", "input"):
@@ -2077,7 +2196,7 @@ async def cli_call(
                         or bool(re.search(r"\b(?:RESOURCE_EXHAUSTED|Individual quota reached|QUOTA_EXHAUSTED|HTTP\s+429|status\s+429)\b", emsg))
                     )
                     if ev_is_quota and not re.search(
-                        r"\b(?:401|403|400|404|unauthorized|forbidden|invalid_api_key|authentication_error|permission_denied)\b",
+                        r"\b(?:400|401|402|403|404|408|409|422|500|501|502|503|504|529|unauthorized|forbidden|invalid_api_key|authentication_error|permission_denied|internal_server_error|service_unavailable|bad_gateway)\b",
                         f"{estat} {etype} {emsg}",
                         re.IGNORECASE,
                     ):
@@ -2096,16 +2215,27 @@ async def cli_call(
             has_perm_cli = any(m in clean_low for m in _NON_TRANSIENT_CLI_MARKERS) or any(
                 k in clean_low for k in ("x509", "certificate verify failed", "unknown_ca", "unable to get local issuer")
             )
-            anchored_cli_non_quota = any(
-                bool(
+
+            def _line_has_non_429_status(ln_s: str) -> bool:
+                for m_code in re.finditer(
+                    r"(?:error code:\s*(\d{3})|\bhttp(?:/[0-9.]+)?\s+(\d{3})\b|\bstatus(?:_code)?[:=\s]+(\d{3})\b)",
+                    ln_s,
+                    re.IGNORECASE,
+                ):
+                    c_str = m_code.group(1) or m_code.group(2) or m_code.group(3) or ""
+                    if c_str.isdigit():
+                        c_num = int(c_str)
+                        if 400 <= c_num <= 599 and c_num != 429:
+                            return True
+                return bool(
                     re.search(
-                        r"(?:error code:\s*(?:400|401|403|404|422)|http[/\s]*[0-9.]*\s*(?:400|401|403|404|422)|\bstatus[:=\s]+(?:400|401|403|404|422)\b|\b(?:unauthorized|forbidden|invalid[ _-]api[ _-]key|authentication[ _-]error|permission[ _-]denied)\b)",
-                        ln,
+                        r"\b(?:unauthorized|forbidden|invalid[ _-]api[ _-]key|authentication[ _-]error|permission[ _-]denied|internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+timeout)\b",
+                        ln_s,
                         re.IGNORECASE,
                     )
                 )
-                for ln in unquoted_lines
-            )
+
+            anchored_cli_non_quota = any(_line_has_non_429_status(ln) for ln in unquoted_lines)
             anchored_cli_quota = any(
                 bool(
                     re.match(

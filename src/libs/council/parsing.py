@@ -226,8 +226,6 @@ def canonicalize_verification_requests(deliberations: list[dict[str, Any]]) -> l
             for cand in by_instr.get(norm_instr, ()):
                 if rid and cand["request_ids"] and rid not in cand["request_ids"]:
                     continue
-                if not rid and cand["request_ids"]:
-                    continue
                 cand_fals_l = re.sub(r"\s+", " ", str(cand.get("falsifies") or "")).strip().lower()
                 if cand_fals_l and req_fals_l and cand_fals_l != req_fals_l:
                     continue
@@ -288,7 +286,9 @@ def canonicalize_verification_requests(deliberations: list[dict[str, Any]]) -> l
             synth_counter += 1
         used_ids.add(cand_id)
         rec["request_id"] = cand_id
-        if cand_id not in rids:
+        if rids and cand_id != rids[0]:
+            rec["request_ids"] = [cand_id, *[r for r in rids if r != rids[0] and r != cand_id]]
+        elif cand_id not in rids:
             rec["request_ids"] = [cand_id, *rids]
         result.append(rec)
     return result

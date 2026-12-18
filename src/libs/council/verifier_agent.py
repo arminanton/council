@@ -50,6 +50,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import time
 import uuid
 from pathlib import Path
@@ -273,8 +274,12 @@ def _redact_sensitive_excerpt(text: str, limit: int = 500) -> str:
 
 def _ancestors_are_trusted(target: Path, uid: int) -> bool:
     """Walk from / without following symlinks; return True only when every existing ancestor is an owned non-writable dir."""
-    raw_s = os.path.abspath(os.path.expanduser(str(target)))
-    parts = [p for p in raw_s.split(os.sep) if p and p != "."]
+    raw_exp = os.path.expanduser(str(target))
+    if not os.path.isabs(raw_exp):
+        raw_exp = os.path.join(os.getcwd(), raw_exp)
+    parts = [p for p in raw_exp.split(os.sep) if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        return False
     cur = Path(os.sep)
     total = len(parts)
     for idx, part in enumerate(parts):
@@ -288,11 +293,10 @@ def _ancestors_are_trusted(target: Path, uid: int) -> bool:
             return False
         if os.path.islink(str(cur)) or not os.path.isdir(str(cur)):
             return False
-        if idx >= max(0, total - 3):
-            if st.st_uid not in (uid, 0):
-                return False
-            if (st.st_mode & 0o022) != 0 and not (idx == max(0, total - 3) and (st.st_mode & 0o1000) != 0):
-                return False
+        if st.st_uid not in (uid, 0):
+            return False
+        if (st.st_mode & 0o022) != 0 and not (idx < max(0, total - 1) and (st.st_mode & 0o1000) != 0):
+            return False
     return True
 
 
@@ -353,8 +357,12 @@ def _prepare_verifier_audit_dir(
             return Path("/nonexistent"), "unable to resolve verifier workdir"
 
     if audit_dir is not None:
-        raw_exp = os.path.abspath(os.path.expanduser(str(audit_dir)))
-        cand = Path(raw_exp)
+        raw_exp0 = os.path.expanduser(str(audit_dir))
+        if not os.path.isabs(raw_exp0):
+            raw_exp0 = os.path.join(os.getcwd(), raw_exp0)
+        if ".." in [p for p in raw_exp0.split(os.sep) if p]:
+            return Path(raw_exp0), "audit_dir contains parent traversal component"
+        cand = Path(os.path.abspath(raw_exp0))
         if wd_res is not None:
             try:
                 cand_res = _resolve_projected(cand)
@@ -365,7 +373,12 @@ def _prepare_verifier_audit_dir(
         return cand, ""
 
     base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.gemini/council")
-    ws_base = Path(os.path.abspath(os.path.expanduser(str(base))))
+    raw_ws0 = os.path.expanduser(str(base))
+    if not os.path.isabs(raw_ws0):
+        raw_ws0 = os.path.join(os.getcwd(), raw_ws0)
+    if ".." in [p for p in raw_ws0.split(os.sep) if p]:
+        return Path(raw_ws0) / "audit", "COUNCIL_WORKSPACE contains parent traversal component"
+    ws_base = Path(os.path.abspath(raw_ws0))
     def_cand = ws_base / "audit"
     if wd_res is not None:
         try:
@@ -401,16 +414,25 @@ def _linux_bwrap_userns_restricted() -> bool:
 
     if _sys.platform != "linux":
         return False
+    saw_readable = False
+    restricted = False
     for sysctl_path, blocked_val in (
         ("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "1"),
         ("/proc/sys/kernel/unprivileged_userns_clone", "0"),
     ):
         try:
-            if Path(sysctl_path).read_text(encoding="utf-8").strip() == blocked_val:
-                return True
-        except OSError:
+            val = Path(sysctl_path).read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
             continue
-    return False
+        except OSError as exc:
+            logger.debug("userns sysctl unreadable (%s): %s", sysctl_path, exc)
+            restricted = True
+            break
+        saw_readable = True
+        if val == blocked_val:
+            restricted = True
+            break
+    return restricted or (not saw_readable)
 
 
 def _agent_command(provider: str, model: str, prompt: str) -> list[str] | None:
@@ -514,45 +536,63 @@ async def _run_agent_async(
         _extract_agy_json_response,
         _is_truthy_env,
         _open_trusted_dir_nofollow,
+        _redact_cmd_for_audit,
         _resolve_live_agy_command_model,
         _scrubbed_cli_env,
         _unlink_running_marker,
         _write_running_marker,
     )
     from .watchdog import (
+        _abspath_child_argv0,
         _resolve_operator_home,
+        _write_zero_secret_codex_config,
     )
+
+    if not math.isfinite(float(timeout)) or float(timeout) <= 0:
+        raise ValueError("verifier timeout must be a positive finite number")
 
     prov_norm = (provider or "").strip().lower()
     exec_cmd = list(command)
     if prov_norm in {"agy", "antigravity"}:
         exec_cmd = _resolve_live_agy_command_model(exec_cmd)
 
-    from .watchdog import _resolve_child_executable, _stage_ephemeral_live_codex_vault, _wipe_ephemeral_codex_vault
-
-    if not math.isfinite(float(timeout)) or float(timeout) <= 0:
-        raise ValueError("verifier timeout must be a positive finite number")
+    # Pre-launch argv size check BEFORE scratch/marker setup so unsupported providers reject cleanly
+    stdin_payload: bytes | None = None
+    if exec_cmd and len(exec_cmd[-1].encode("utf-8")) > _verifier_argv_max_bytes():
+        raw_prompt = exec_cmd[-1]
+        if prov_norm in {"agy", "antigravity"} and len(exec_cmd) >= 2 and exec_cmd[-2] == "-p":
+            exec_cmd = [*exec_cmd[:-2], "--input-format", "stream-json"]
+            stdin_payload = (
+                json.dumps({"event": "user", "message": {"content": raw_prompt}}, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+        elif prov_norm in {"codex", "codex-cli"}:
+            exec_cmd = [*exec_cmd[:-1], "-"]
+            stdin_payload = raw_prompt.encode("utf-8")
+        else:
+            raise ValueError(
+                f"Verifier provider {provider!r} does not support confined stdin transport for prompts exceeding {_verifier_argv_max_bytes()} UTF-8 bytes"
+            )
 
     def _write_all_bytes(fh_obj: Any, payload_b: bytes) -> None:
         mv = memoryview(payload_b)
         off = 0
         while off < len(mv):
             nw = fh_obj.write(bytes(mv[off:]))
-            if nw is None:
-                break
-            if int(nw) <= 0:
-                raise OSError("short write to verifier audit log")
+            if nw is None or int(nw) <= 0:
+                raise OSError("short or non-progress write to verifier audit log")
             off += int(nw)
 
     ll_preexec = None
     scratch_dir: Path | None = None
-    cx_vault: Path | None = None
     marker: Path | None = None
     log_fd: int = -1
     log_fh = None
     proc = None
     out_buf = bytearray()
     err_buf = bytearray()
+    out_overflow = 0
+    err_overflow = 0
+    stdin_unsent = 0
     max_capture_bytes = 16 * 1024 * 1024
     sub_env = _scrubbed_cli_env(provider)
     eff_wd = str(Path(workdir or os.getcwd()).expanduser().resolve())
@@ -574,20 +614,20 @@ async def _run_agent_async(
                 raise RuntimeError("Landlock disjoint scratch allocation failed for codex verifier")
             pw_h = _resolve_operator_home()
             extra_bins = [str(b) for b in (pw_h / ".local" / "bin", pw_h / ".cargo" / "bin") if b.is_dir()]
-            cur_p_parts = [p for p in sub_env.get("PATH", "").split(os.pathsep) if p]
+            cur_p_parts = [p for p in sub_env.get("PATH", "").split(os.pathsep) if p and os.path.isabs(p)]
             for eb in extra_bins:
                 if eb not in cur_p_parts:
                     cur_p_parts.append(eb)
             sub_env["PATH"] = os.pathsep.join(cur_p_parts)
             if (pw_h / ".rustup").is_dir():
                 sub_env.setdefault("RUSTUP_HOME", str(pw_h / ".rustup"))
-            res_exe0 = _resolve_child_executable(
+            abs_exe0 = _abspath_child_argv0(
                 exec_cmd[0] if exec_cmd else None,
                 child_path_env=sub_env["PATH"],
                 child_cwd=eff_wd,
             )
-            if res_exe0 is not None and exec_cmd:
-                exec_cmd[0] = str(res_exe0)
+            if abs_exe0 is not None and exec_cmd:
+                exec_cmd[0] = abs_exe0
             ll_preexec = _wd_mod._build_verifier_landlock_ro_preexec(
                 eff_wd,
                 scratch_dir=scratch_dir,
@@ -597,28 +637,17 @@ async def _run_agent_async(
             )
             if ll_preexec is None:
                 raise RuntimeError("Linux Landlock ABI>=3 read-only confinement unavailable for codex verifier")
-            ephem_home = scratch_dir / "home"
+            if _wd_mod._SECCOMP_SUP_ADDR:
+                sub_env["COUNCIL_SECCOMP_SUP_ADDR"] = _wd_mod._SECCOMP_SUP_ADDR
+            ephem_home = scratch_dir / ".runtime_home"
+            ephem_home.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(ephem_home, 0o700)
             sub_env["HOME"] = str(ephem_home)
             sub_env["TMPDIR"] = str(scratch_dir)
             sub_env["TMUX_TMPDIR"] = str(scratch_dir)
-            cx_vault = _stage_ephemeral_live_codex_vault(scratch_dir, res_exe0)
-            sub_env["CODEX_HOME"] = str(cx_vault if cx_vault is not None else (ephem_home / ".codex"))
-
-        stdin_payload: bytes | None = None
-        if exec_cmd and len(exec_cmd[-1].encode("utf-8")) > _verifier_argv_max_bytes():
-            raw_prompt = exec_cmd[-1]
-            if prov_norm in {"agy", "antigravity"} and len(exec_cmd) >= 2 and exec_cmd[-2] == "-p":
-                exec_cmd = [*exec_cmd[:-2], "--input-format", "stream-json"]
-                stdin_payload = (
-                    json.dumps({"event": "user", "message": {"content": raw_prompt}}, ensure_ascii=False) + "\n"
-                ).encode("utf-8")
-            elif prov_norm in {"codex", "codex-cli"}:
-                exec_cmd = [*exec_cmd[:-1], "-"]
-                stdin_payload = raw_prompt.encode("utf-8")
-            else:
-                raise ValueError(
-                    f"Verifier provider {provider!r} does not support confined stdin transport for prompts exceeding {_verifier_argv_max_bytes()} UTF-8 bytes"
-                )
+            if not sub_env.get("OPENAI_API_KEY"):
+                _write_zero_secret_codex_config(ephem_home)
+            sub_env["CODEX_HOME"] = str(ephem_home / ".codex")
 
         run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-verifier-{uuid.uuid4().hex[:8]}"
         log_name = f"run-{run_id}.log"
@@ -655,8 +684,6 @@ async def _run_agent_async(
         log_fh = os.fdopen(log_fd, "wb", buffering=0)
         log_fd = -1
 
-        from .client import _redact_cmd_for_audit
-
         cmd_summary = _redact_cmd_for_audit(
             list(exec_cmd),
             stream_stdin_len=(len(stdin_payload) if stdin_payload is not None else None),
@@ -680,45 +707,75 @@ async def _run_agent_async(
         if run_state is not None:
             run_state.add_child_pid(proc.pid)
 
-        async def _read_bounded(stream: Any, buf: bytearray, wipe_on_start: bool = False) -> None:
-            nonlocal cx_vault
+        async def _read_bounded(stream: Any, buf: bytearray, is_stderr: bool = False) -> None:
+            nonlocal out_overflow, err_overflow
             if stream is None:
                 return
             while True:
-                chunk = await stream.read(16384)
+                chunk = await stream.read(65536)
                 if not chunk:
                     break
-                if wipe_on_start and cx_vault is not None and b"thread.started" in chunk:
-                    _wipe_ephemeral_codex_vault(cx_vault)
-                    cx_vault = None
                 rem = max_capture_bytes - len(buf)
                 if rem > 0:
-                    buf.extend(chunk[:rem])
+                    take = min(rem, len(chunk))
+                    buf.extend(chunk[:take])
+                    extra = len(chunk) - take
+                else:
+                    extra = len(chunk)
+                if extra > 0:
+                    if is_stderr:
+                        err_overflow += extra
+                    else:
+                        out_overflow += extra
+
+        async def _feed_stdin_concurrent() -> None:
+            nonlocal stdin_unsent
+            assert proc is not None
+            p_stdin = getattr(proc, "stdin", None)
+            if stdin_payload is None or p_stdin is None:
+                return
+            mv = memoryview(stdin_payload)
+            off = 0
+            step = 65536
+            try:
+                while off < len(mv):
+                    end_i = min(len(mv), off + step)
+                    p_stdin.write(mv[off:end_i])
+                    await p_stdin.drain()
+                    off = end_i
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                stdin_unsent = max(1, len(mv) - off)
+            finally:
+                try:
+                    p_stdin.close()
+                except OSError as _va_exc:
+                    logger.debug("verifier stdin close skipped: %s", _va_exc)
+                wait_closed = getattr(p_stdin, "wait_closed", None)
+                if callable(wait_closed):
+                    try:
+                        await wait_closed()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        if off < len(mv) and stdin_unsent == 0:
+                            stdin_unsent = len(mv) - off
 
         async def _feed_and_wait() -> None:
             assert proc is not None
+            nonlocal out_overflow, err_overflow
             if getattr(proc, "stdout", None) is None and hasattr(proc, "communicate"):
                 c_out, c_err = await proc.communicate(stdin_payload)
                 if c_out:
                     out_buf.extend(c_out[:max_capture_bytes])
+                    if len(c_out) > max_capture_bytes:
+                        out_overflow += len(c_out) - max_capture_bytes
                 if c_err:
                     err_buf.extend(c_err[:max_capture_bytes])
+                    if len(c_err) > max_capture_bytes:
+                        err_overflow += len(c_err) - max_capture_bytes
                 return
-            p_stdin = getattr(proc, "stdin", None)
-            if stdin_payload is not None and p_stdin is not None:
-                try:
-                    p_stdin.write(stdin_payload)
-                    await p_stdin.drain()
-                except (BrokenPipeError, ConnectionResetError, OSError) as _va_exc:
-                    logger.debug("verifier handled non-fatal exception: %s", _va_exc)
-                finally:
-                    try:
-                        p_stdin.close()
-                    except OSError as _va_exc:
-                        logger.debug("verifier handled non-fatal exception: %s", _va_exc)
             await asyncio.gather(
-                _read_bounded(proc.stdout, out_buf, wipe_on_start=True),
-                _read_bounded(proc.stderr, err_buf, wipe_on_start=False),
+                _feed_stdin_concurrent(),
+                _read_bounded(proc.stdout, out_buf, is_stderr=False),
+                _read_bounded(proc.stderr, err_buf, is_stderr=True),
             )
             await proc.wait()
 
@@ -740,22 +797,37 @@ async def _run_agent_async(
                 except Exception as wait_exc:
                     logger.debug("verifier proc.wait failed: %s", wait_exc)
 
+        overflow_notes: list[str] = []
+        if out_overflow > 0:
+            overflow_notes.append(f"# capture_overflow stdout: <truncated {out_overflow} bytes>")
+        if err_overflow > 0:
+            overflow_notes.append(f"# capture_overflow stderr: <truncated {err_overflow} bytes>")
+        if stdin_unsent > 0:
+            overflow_notes.append(f"# stdin_incomplete: <truncated {stdin_unsent} bytes>")
+
         if out_buf:
             _write_all_bytes(log_fh, bytes(out_buf))
         if err_buf:
             _write_all_bytes(log_fh, b"\n# ---- stderr ----\n" + bytes(err_buf))
+        if overflow_notes:
+            _write_all_bytes(log_fh, ("\n" + "\n".join(overflow_notes) + "\n").encode("utf-8"))
         if timed_out:
             _write_all_bytes(log_fh, f"\n# ---- TIMEOUT after {timeout}s ----\n".encode("utf-8"))
         log_fh.close()
         raw_out_s = bytes(out_buf).decode("utf-8", "replace")
         raw_err_s = bytes(err_buf).decode("utf-8", "replace")
+        if overflow_notes:
+            raw_err_s = (raw_err_s + "\n" + "\n".join(overflow_notes)).lstrip("\n")
         if capture_meta is not None:
             capture_meta["raw_stdout"] = raw_out_s
             capture_meta["raw_stderr"] = raw_err_s
+            capture_meta["stdout_overflow_bytes"] = out_overflow
+            capture_meta["stderr_overflow_bytes"] = err_overflow
+            capture_meta["stdin_incomplete_bytes"] = stdin_unsent
+            capture_meta["capture_incomplete"] = bool(out_overflow or err_overflow or stdin_unsent)
         if timed_out:
             return raw_out_s, 124
     finally:
-        _wipe_ephemeral_codex_vault(cx_vault)
         if proc is not None and proc.returncode is None:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -797,8 +869,10 @@ async def _run_agent_async(
         _, ephem_cid = _extract_agy_json_response(text)
         if ephem_cid:
             await asyncio.to_thread(_delete_ephemeral_agy_conversation, ephem_cid, command[0] if command else "")
-    return text, proc.returncode if proc.returncode is not None else 0
-
+    eff_rc = proc.returncode if proc.returncode is not None else 0
+    if eff_rc == 0 and stdin_unsent > 0:
+        eff_rc = 125
+    return text, eff_rc
 
 def _coerce_finding_list(data: Any) -> list[dict[str, Any]]:
     if not isinstance(data, list):
@@ -1411,15 +1485,27 @@ def run_verification(
         return out
 
     short_expected_ids: list[str] = []
+    entry_all_rids: dict[str, list[str]] = {}
     prompt_brief: list[str] = []
     for a_entry in attributed:
         raw_r = str(a_entry.get("request_id") or "").strip()
         r_list = [str(x).strip() for x in (a_entry.get("request_ids") or []) if str(x).strip()]
-        if raw_r or r_list or "verification_request" in (a_entry.get("kinds") or []):
-            eid = raw_r or (r_list[0] if r_list else "")
-            if eid and eid not in short_expected_ids:
-                short_expected_ids.append(eid)
-            prompt_brief.append(f"[{eid}] {a_entry['item']}" if eid else a_entry["item"])
+        all_ids_here: list[str] = []
+        if raw_r:
+            all_ids_here.append(raw_r)
+        for rx in r_list:
+            if rx not in all_ids_here:
+                all_ids_here.append(rx)
+        if all_ids_here or "verification_request" in (a_entry.get("kinds") or []):
+            primary_eid = all_ids_here[0] if all_ids_here else ""
+            for rx in all_ids_here:
+                if rx not in short_expected_ids:
+                    short_expected_ids.append(rx)
+            if primary_eid:
+                entry_all_rids[primary_eid] = all_ids_here
+                for rx in all_ids_here:
+                    entry_all_rids.setdefault(rx, all_ids_here)
+            prompt_brief.append(f"[{primary_eid}] {a_entry['item']}" if primary_eid else a_entry["item"])
         else:
             prompt_brief.append(a_entry["item"])
     if short_expected_ids:
@@ -1476,15 +1562,15 @@ def run_verification(
         text, rc = _run_in_thread(_fn, cancel_check=cancel_check) if cancel_check is not None else _run_in_thread(_fn)
     except CouncilCancelled:
         raise
-    except Exception as exc:
-        result["error"] = _redact_sensitive_excerpt(f"verifier run failed: {exc}", 500)
+    except Exception:
+        result["error"] = "verifier process launch or execution failed"
         result["verification_incomplete"] = True
         result["receipts"] = [{
             "criterion_id": "verifier_agent",
             "command": _redact_sensitive_excerpt(" ".join(command[:3]), 200),
             "status": "error",
             "exit_code": 1,
-            "stderr_tail": result["error"],
+            "stderr_tail": "verifier process launch or execution failed",
         }]
         return result
 
@@ -1495,7 +1581,7 @@ def run_verification(
 
     prov_low_s = provider.strip().lower()
     saw_structured_stream = False
-    observed_tool_runs: list[tuple[str, int | None]] = []
+    observed_tool_runs: list[tuple[str, str, str, int | None]] = []
     if prov_low_s in {"codex", "codex-cli"}:
         for sln in raw_stream_out.splitlines():
             ss = sln.strip()
@@ -1512,11 +1598,13 @@ def run_verification(
                 saw_structured_stream = True
             if sev == "item.completed" and isinstance(sobj.get("item"), dict):
                 sit = sobj["item"]
-                if str(sit.get("type") or "") in {"command_execution", "mcp_tool_call"}:
+                sit_t = str(sit.get("type") or "")
+                if sit_t in {"command_execution", "mcp_tool_call"}:
                     scmd = str(sit.get("command") or sit.get("name") or "").strip()
+                    sout = str(sit.get("aggregated_output") or sit.get("output") or "")
                     raw_ec = sit.get("exit_code")
                     obs_ec = raw_ec if type(raw_ec) is int else None
-                    observed_tool_runs.append((scmd, obs_ec))
+                    observed_tool_runs.append((scmd, sit_t, sout, obs_ec))
     elif prov_low_s in {"agy", "antigravity"}:
         for sln in raw_stream_out.splitlines():
             ss = sln.strip()
@@ -1537,12 +1625,15 @@ def run_verification(
                     if st_u in {"COMPLETED", "DONE", "SUCCESS", "SUCCEEDED", "FINISHED", "OK", "ERROR", "FAILED"}:
                         ti = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
                         raw_ti_cmd = str(ti.get("command") or "").strip()
-                        scmd = raw_ti_cmd if raw_ti_cmd else f"__agy_tool__:{str(su.get('tool_name') or 'tool').strip()}"
+                        tname_low = str(su.get("tool_name") or "").strip().lower()
+                        tout_s = str(ti.get("output") or ti.get("stdout") or su.get("output") or "")
                         raw_ec = ti.get("exit_code")
                         obs_ec = raw_ec if type(raw_ec) is int else (0 if st_u not in {"ERROR", "FAILED"} else 1)
-                        observed_tool_runs.append((scmd, obs_ec))
+                        observed_tool_runs.append((raw_ti_cmd, tname_low, tout_s, obs_ec))
 
-    stream_truncated = _detect_agy_envelope_truncation(raw_stream_out, raw_stream_err, stream_json=saw_structured_stream)
+    stream_truncated = bool(cap_meta.get("capture_incomplete")) or _detect_agy_envelope_truncation(
+        raw_stream_out, raw_stream_err, stream_json=saw_structured_stream
+    )
 
     if prov_low_s in {"agy", "antigravity"}:
         from .client import (
@@ -1559,7 +1650,6 @@ def run_verification(
         text = _extract_codex_json_response(text)
 
     if rc == 124:
-        diag_to = _redact_sensitive_excerpt(raw_stream_err or text or f"verifier timed out after {timeout:.0f}s", 500)
         result["error"] = f"verifier timed out after {timeout:.0f}s"
         result["verification_incomplete"] = True
         result["receipts"] = [{
@@ -1567,12 +1657,11 @@ def run_verification(
             "command": _redact_sensitive_excerpt(" ".join(command[:3]), 200),
             "status": "timeout",
             "exit_code": 124,
-            "stderr_tail": diag_to,
+            "stderr_tail": result["error"],
         }]
         return result
     if rc != 0:
-        diag_err = _redact_sensitive_excerpt((raw_stream_err + "\n" + (text or "")).strip() or f"verifier exited with code {rc}", 500)
-        result["error"] = _redact_sensitive_excerpt(f"verifier exited with code {rc}: {diag_err}", 300)
+        result["error"] = f"verifier exited with code {rc}"
         result["verification_incomplete"] = True
         result["ran"] = False
         result["receipts"] = [{
@@ -1580,7 +1669,7 @@ def run_verification(
             "command": _redact_sensitive_excerpt(" ".join(command[:3]), 200),
             "status": "error",
             "exit_code": rc,
-            "stderr_tail": diag_err,
+            "stderr_tail": result["error"],
         }]
         return result
 
@@ -1598,7 +1687,7 @@ def run_verification(
             "command": _redact_sensitive_excerpt(" ".join(command[:3]), 200),
             "status": "error",
             "exit_code": 1,
-            "stderr_tail": _redact_sensitive_excerpt((raw_stream_err + "\n" + (text or "")).strip() or str(result["error"]), 500),
+            "stderr_tail": str(result["error"]),
         }]
         return result
     if len(findings) < len(attributed):
@@ -1606,36 +1695,35 @@ def run_verification(
         if not result.get("error"):
             result["error"] = f"verifier returned {len(findings)} finding(s) for {len(attributed)} requested check(s)"
 
+    from .forensics import _commands_match_forensic, _normalize_ws
+
     receipts = []
     saw_command_backed = False
     seen_labels: set[str] = set()
     used_obs_indices: set[int] = set()
     credited_expected: set[str] = set()
-    item_to_eid: dict[str, str] = {}
+    eid_by_lower = {eid.lower(): eid for eid in short_expected_ids}
+    exact_item_to_eid: dict[str, str] = {}
     for a_ent in attributed:
         r0 = str(a_ent.get("request_id") or ((a_ent.get("request_ids") or [""])[0])).strip()
         if r0:
-            item_to_eid[a_ent["item"].strip().lower()[:80]] = r0
-            item_to_eid[r0.lower()] = r0
+            norm_it = " ".join(str(a_ent.get("item") or "").strip().lower().split())
+            if norm_it:
+                exact_item_to_eid[norm_it] = r0
 
     for idx_f, f in enumerate(findings):
         raw_lbl = _redact_sensitive_excerpt(str(f.get("label", "")).strip(), 200)
         f["label"] = raw_lbl
         mapped_id = ""
-        lbl_low = raw_lbl.lower()
+        lbl_low = " ".join(raw_lbl.lower().split())
         if lbl_low.startswith("[") and "]" in lbl_low:
             tag_cand = raw_lbl[1 : raw_lbl.index("]")].strip()
-            if tag_cand in short_expected_ids:
-                mapped_id = tag_cand
-        if not mapped_id and raw_lbl in short_expected_ids:
-            mapped_id = raw_lbl
-        if not mapped_id:
-            for k_it, v_eid in item_to_eid.items():
-                if k_it and (lbl_low == k_it or k_it in lbl_low or lbl_low in k_it):
-                    mapped_id = v_eid
-                    break
-        if not mapped_id and len(short_expected_ids) == 1 and len(findings) == 1:
-            mapped_id = short_expected_ids[0]
+            if tag_cand.lower() in eid_by_lower:
+                mapped_id = eid_by_lower[tag_cand.lower()]
+        if not mapped_id and lbl_low in eid_by_lower:
+            mapped_id = eid_by_lower[lbl_low]
+        if not mapped_id and lbl_low in exact_item_to_eid:
+            mapped_id = exact_item_to_eid[lbl_low]
 
         crit_id = mapped_id or raw_lbl or f"check_{idx_f + 1}"
         if crit_id in seen_labels:
@@ -1647,22 +1735,33 @@ def run_verification(
         st = str(f.get("status", "unverified")).strip().lower()
         cmd_s = _redact_sensitive_excerpt(str(f.get("command", "")).strip(), 400)
         f["command"] = cmd_s
+        detail = _redact_sensitive_excerpt(str(f.get("detail", "")), 500)
+        f["detail"] = detail
         rec_exit: int | None = None
 
-        if not isinstance(cmd_s, str) or not cmd_s:
+        if not cmd_s or not saw_structured_stream:
             if st in {"pass", "fail"}:
                 st = "unverified"
                 f["status"] = "unverified"
-        elif saw_structured_stream:
-            # Bind execution fields strictly to engine-observed completed command executions
+            result["verification_incomplete"] = True
+        else:
             matched_run: tuple[str, int | None] | None = None
-            for idx_obs, (o_cmd, o_ec) in enumerate(observed_tool_runs):
-                if idx_obs in used_obs_indices or not o_cmd:
+            for idx_obs, (o_cmd, o_tool, o_out, o_ec) in enumerate(observed_tool_runs):
+                if idx_obs in used_obs_indices:
                     continue
-                if cmd_s == o_cmd or cmd_s in o_cmd or o_cmd.startswith("__agy_tool__:"):
-                    matched_run = (o_cmd, o_ec)
-                    used_obs_indices.add(idx_obs)
-                    break
+                if o_cmd:
+                    if _commands_match_forensic(cmd_s, o_cmd):
+                        matched_run = (o_cmd, o_ec)
+                        used_obs_indices.add(idx_obs)
+                        break
+                elif prov_low_s in {"agy", "antigravity"} and o_tool in {"run_command", "bash", "execute_command"}:
+                    norm_out = _normalize_ws(o_out)
+                    norm_det = _normalize_ws(detail)
+                    cmd_head = cmd_s.split()[0] if cmd_s.split() else ""
+                    if norm_out and ((norm_det and norm_det in norm_out) or (cmd_head and cmd_head in norm_out)):
+                        matched_run = (cmd_s, o_ec)
+                        used_obs_indices.add(idx_obs)
+                        break
             if matched_run is None or matched_run[1] is None:
                 st = "unverified"
                 f["status"] = "unverified"
@@ -1676,30 +1775,25 @@ def run_verification(
                     f["status"] = "fail"
                 elif st not in {"pass", "fail"}:
                     st = "unverified"
-        else:
-            if cmd_s:
-                saw_command_backed = True
-                rec_exit = 0 if st == "pass" else (1 if st == "fail" else None)
 
+        expanded_rids = entry_all_rids.get(mapped_id, [crit_id]) if mapped_id else [crit_id]
         if st in {"pass", "fail"} and rec_exit is not None and mapped_id:
-            if st == "pass" and rec_exit == 0:
-                credited_expected.add(mapped_id)
-            elif st == "fail":
-                credited_expected.add(mapped_id)
+            if (st == "pass" and rec_exit == 0) or st == "fail":
+                for ex_id in expanded_rids:
+                    credited_expected.add(ex_id)
 
-        detail = _redact_sensitive_excerpt(str(f.get("detail", "")), 500)
-        f["detail"] = detail
-        rec: dict[str, Any] = {
-            "criterion_id": crit_id,
-            "command": cmd_s,
-            "status": st,
-            "exit_code": rec_exit,
-        }
-        if st == "pass":
-            rec["stdout_tail"] = detail
-        else:
-            rec["stderr_tail"] = detail
-        receipts.append(rec)
+        for emit_id in expanded_rids:
+            rec: dict[str, Any] = {
+                "criterion_id": emit_id,
+                "command": cmd_s,
+                "status": st,
+                "exit_code": rec_exit,
+            }
+            if st == "pass":
+                rec["stdout_tail"] = detail
+            else:
+                rec["stderr_tail"] = detail
+            receipts.append(rec)
 
     if short_expected_ids:
         missing_short = [eid for eid in short_expected_ids if eid not in credited_expected]
@@ -1714,33 +1808,47 @@ def run_verification(
         if not result.get("error"):
             result["error"] = "verifier returned findings without executed evidence commands"
     result["findings"] = findings
-    result["ran"] = bool(findings) and saw_command_backed and not stream_truncated
+    result["ran"] = bool(findings) and saw_command_backed and not stream_truncated and not bool(result.get("missing_request_ids"))
     result["receipts"] = receipts
     _attribute_findings(result, attributed)
     return result
 
 
 def _attribute_findings(result: dict[str, Any], attributed: list[dict[str, Any]]) -> None:
-    """Tag each finding with the personas that asked for it, by matching the
-    finding's label back to the originating brief item. This lets the second pass
-    hand each persona ONLY the findings for its own concerns, so one persona's
-    need never contaminates another's lens (William's requirement)."""
+    """Tag each finding with the personas that asked for it, preferring exact request IDs before brief item text."""
     if not attributed:
         return
-    # Build a lowercase prefix index of item -> personas.
-    idx = [(a["item"].lower()[:80], a.get("personas", [])) for a in attributed]
+    by_exact_id: dict[str, list[str]] = {}
+    non_id_items: list[tuple[str, list[str]]] = []
+    for a in attributed:
+        personas = list(a.get("personas") or [])
+        rids = [str(x).strip() for x in (a.get("request_ids") or []) if str(x).strip()]
+        r0 = str(a.get("request_id") or "").strip()
+        if r0 and r0 not in rids:
+            rids.insert(0, r0)
+        for rid in rids:
+            by_exact_id[rid.lower()] = personas
+        if not rids:
+            non_id_items.append((str(a.get("item") or "").lower()[:80], personas))
+
     for f in result.get("findings", []):
-        label = str(f.get("label", "")).lower()[:80]
+        raw_label = str(f.get("label", "")).strip()
+        lbl_low = raw_label.lower()
+        if lbl_low.startswith("[") and "]" in lbl_low:
+            tag = lbl_low[1 : lbl_low.index("]")].strip()
+            if tag in by_exact_id:
+                f["personas"] = list(by_exact_id[tag])
+                continue
+        if lbl_low in by_exact_id:
+            f["personas"] = list(by_exact_id[lbl_low])
+            continue
         who: list[str] = []
-        for item_key, personas in idx:
-            # Match if either contains the other's leading text (verifier may
-            # paraphrase the label). Cheap + robust for short items.
-            if item_key and (item_key in label or label in item_key
-                             or item_key[:40] == label[:40]):
-                who = personas
+        short_lbl = lbl_low[:80]
+        for item_key, personas in non_id_items:
+            if item_key and short_lbl and (item_key == short_lbl or item_key in short_lbl):
+                who = list(personas)
                 break
         f["personas"] = who
-
 
 def findings_for_persona(result: dict[str, Any], persona_id: str) -> list[dict[str, Any]]:
     """Return the verifier findings relevant to ONE persona (its own concerns
@@ -2142,26 +2250,49 @@ def run_deep_verifier_tmux(
             preallocated_scratch_dir=deep_scratch,
         )
         out["log_path"] = wres.log_path
-        red_stall = _redact_sensitive_excerpt(wres.stall_reason, 300)
-        red_pane = _redact_sensitive_excerpt(wres.pane_tail, 500)
+        _static_wd_reasons = {
+            "max_wall_exceeded": "verifier exceeded max_wall_s limit",
+            "VERIFIER_STALLED": "verifier stalled without forward progress",
+            "VERIFIER_LOOPING": "verifier terminated due to repeating output loop",
+            "error": "verifier watchdog infrastructure error",
+            "cancelled": "verifier run cancelled",
+        }
+        safe_wd_reason = (
+            ""
+            if wres.status == "completed"
+            else (
+                f"verifier exited with code {wres.exit_code}"
+                if wres.status == "failed"
+                else _static_wd_reasons.get(wres.status, "verifier execution failed")
+            )
+        )
         out["watchdog"] = {
             "status": wres.status,
             "runner": wres.runner,
             "duration_s": wres.duration_s,
             "heartbeats": wres.heartbeats,
-            "stall_reason": red_stall,
+            "stall_reason": safe_wd_reason,
         }
+
+        from .forensics import (
+            _ToolRecord,
+            _inspect_private_log_records,
+            _normalize_ws,
+            _record_matches_manifest_entry,
+        )
+
         raw_text = ""
         log_truncated = False
+        log_scan_error = ""
+        tool_records: list[_ToolRecord] = []
         if wres.log_path:
             lp = Path(wres.log_path)
             if lp.is_file():
-                raw_text = _read_log_bounded(lp, provider=eff_provider)
-                try:
-                    full_ltxt = lp.read_text(encoding="utf-8", errors="replace")
-                    log_truncated = _detect_agy_envelope_truncation(full_ltxt, "", stream_json=True)
-                except OSError:
-                    log_truncated = False
+                _has_hdr, tool_records, log_truncated, log_scan_error = _inspect_private_log_records(
+                    lp, provider=eff_provider
+                )
+                if not log_scan_error:
+                    raw_text = _read_log_bounded(lp, provider=eff_provider)
         else:
             raw_text = wres.stdout
             log_truncated = _detect_agy_envelope_truncation(raw_text, "", stream_json=True)
@@ -2176,48 +2307,172 @@ def run_deep_verifier_tmux(
 
         manifest, independent, missing_ids = parse_verification_manifest(raw_text, expected_request_ids=expected_ids)
 
-        # Safely archive regular non-symlink verifier artifacts from deep_scratch into audit_dir before scratch teardown
+        # Redact secrets across all manifest entries immediately before any early return or publication
+        for m_ent in manifest:
+            m_ent["request_id"] = _redact_sensitive_excerpt(str(m_ent.get("request_id") or ""), 200)
+            m_ent["evidence_command"] = _redact_sensitive_excerpt(str(m_ent.get("evidence_command") or ""), 400)
+            m_ent["observed_excerpt"] = _redact_sensitive_excerpt(str(m_ent.get("observed_excerpt") or ""), 1500)
+        for ind in independent:
+            ind["label"] = _redact_sensitive_excerpt(str(ind.get("label") or "independent_check"), 200)
+            ind["detail"] = _redact_sensitive_excerpt(str(ind.get("detail") or ""), 1500)
+            ind["command"] = _redact_sensitive_excerpt(str(ind.get("command") or ""), 400)
+
+        # Descriptor-walked artifact export from deep_scratch (excluding .runtime_home, symlinks, and >8 MiB payloads)
+        archive_rejected: list[str] = []
         if deep_scratch is not None and manifest:
             sc_res = deep_scratch.resolve()
             art_archive_root = audit_dir / f"{v_run_id}-artifacts"
+            max_art_bytes = 8 * 1024 * 1024
+            o_nof = getattr(os, "O_NOFOLLOW", 0)
+            o_dir = getattr(os, "O_DIRECTORY", 0)
+
+            def _copy_reg_fd_exclusively(src_dfd: int, src_name: str, dst_dfd: int, dst_name: str, budget_rem: int) -> int:
+                sfd = os.open(src_name, os.O_RDONLY | o_nof, dir_fd=src_dfd)
+                try:
+                    sst = os.fstat(sfd)
+                    if not stat.S_ISREG(sst.st_mode) or sst.st_nlink != 1 or sst.st_size > budget_rem:
+                        raise OSError("ineligible or oversize scratch artifact file")
+                    dfd_out = os.open(dst_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nof, 0o600, dir_fd=dst_dfd)
+                    copied = 0
+                    try:
+                        os.fchmod(dfd_out, 0o600)
+                        while True:
+                            blk = os.read(sfd, min(65536, budget_rem - copied + 1))
+                            if not blk:
+                                break
+                            copied += len(blk)
+                            if copied > budget_rem:
+                                raise OSError("scratch artifact exceeded size cap during copy")
+                            mv = memoryview(blk)
+                            off = 0
+                            while off < len(mv):
+                                nw = os.write(dfd_out, mv[off:])
+                                if nw <= 0:
+                                    raise OSError("short artifact archive write")
+                                off += nw
+                    except BaseException:
+                        os.close(dfd_out)
+                        try:
+                            os.unlink(dst_name, dir_fd=dst_dfd)
+                        except OSError as _art_unl_exc:
+                            logger.debug("artifact rollback unlink skipped: %s", _art_unl_exc)
+                        raise
+                    os.close(dfd_out)
+                    return copied
+                finally:
+                    os.close(sfd)
+
+            def _copy_dir_tree_fd(src_dfd: int, dst_dfd: int, budget_box: list[int], count_box: list[int], depth: int) -> None:
+                if depth > 4:
+                    raise OSError("artifact directory depth exceeded")
+                dup_s = os.dup(src_dfd)
+                with os.scandir(dup_s) as it:
+                    for ent in it:
+                        if ent.name in (".", "..", ".runtime_home"):
+                            continue
+                        count_box[0] += 1
+                        if count_box[0] > 64:
+                            raise OSError("artifact directory file count exceeded")
+                        est = ent.stat(follow_symlinks=False)
+                        if stat.S_ISLNK(est.st_mode):
+                            raise OSError("symlink inside artifact directory")
+                        if stat.S_ISREG(est.st_mode):
+                            used = _copy_reg_fd_exclusively(src_dfd, ent.name, dst_dfd, ent.name, budget_box[0])
+                            budget_box[0] -= used
+                        elif stat.S_ISDIR(est.st_mode):
+                            os.mkdir(ent.name, 0o700, dir_fd=dst_dfd)
+                            sub_s = os.open(ent.name, os.O_RDONLY | o_dir | o_nof, dir_fd=src_dfd)
+                            try:
+                                sub_d = os.open(ent.name, os.O_RDONLY | o_dir | o_nof, dir_fd=dst_dfd)
+                                try:
+                                    os.fchmod(sub_d, 0o700)
+                                    _copy_dir_tree_fd(sub_s, sub_d, budget_box, count_box, depth + 1)
+                                finally:
+                                    os.close(sub_d)
+                            finally:
+                                os.close(sub_s)
+                        else:
+                            raise OSError("unsupported special file in artifact directory")
+
+            def _export_one_scratch_path(rel_parts: tuple[str, ...], dst_slot_name: str) -> str:
+                if not rel_parts or rel_parts[0] == ".runtime_home" or any(p in ("", ".", "..") for p in rel_parts):
+                    raise PermissionError("refused unsafe scratch artifact path")
+                art_archive_root.mkdir(parents=True, exist_ok=True)
+                os.chmod(art_archive_root, 0o700)
+                root_sfd = os.open(str(sc_res), os.O_RDONLY | o_dir | o_nof)
+                cur_dfd = root_sfd
+                try:
+                    for seg in rel_parts[:-1]:
+                        nxt = os.open(seg, os.O_RDONLY | o_dir | o_nof, dir_fd=cur_dfd)
+                        os.close(cur_dfd)
+                        cur_dfd = nxt
+                    leaf_name = rel_parts[-1]
+                    lst = os.stat(leaf_name, dir_fd=cur_dfd, follow_symlinks=False)
+                    if stat.S_ISLNK(lst.st_mode):
+                        raise PermissionError("refused symlink scratch artifact")
+                    arch_dfd = os.open(str(art_archive_root), os.O_RDONLY | o_dir | o_nof)
+                    try:
+                        if stat.S_ISREG(lst.st_mode):
+                            _copy_reg_fd_exclusively(cur_dfd, leaf_name, arch_dfd, dst_slot_name, max_art_bytes)
+                            return str(art_archive_root / dst_slot_name)
+                        if stat.S_ISDIR(lst.st_mode):
+                            os.mkdir(dst_slot_name, 0o700, dir_fd=arch_dfd)
+                            dst_sub_path = art_archive_root / dst_slot_name
+                            src_sub = os.open(leaf_name, os.O_RDONLY | o_dir | o_nof, dir_fd=cur_dfd)
+                            try:
+                                dst_sub = os.open(dst_slot_name, os.O_RDONLY | o_dir | o_nof, dir_fd=arch_dfd)
+                                try:
+                                    os.fchmod(dst_sub, 0o700)
+                                    _copy_dir_tree_fd(src_sub, dst_sub, [max_art_bytes], [0], 0)
+                                finally:
+                                    os.close(dst_sub)
+                            except BaseException:
+                                shutil.rmtree(dst_sub_path, ignore_errors=True)
+                                raise
+                            finally:
+                                os.close(src_sub)
+                            return str(dst_sub_path)
+                        raise PermissionError("unsupported scratch artifact entry")
+                    finally:
+                        os.close(arch_dfd)
+                finally:
+                    os.close(cur_dfd)
+
+            sc_prefix = str(sc_res).rstrip(os.sep) + os.sep
             for m_idx, m_ent in enumerate(manifest):
                 raw_aps = m_ent.get("artifact_paths")
                 if not isinstance(raw_aps, list) or not raw_aps:
                     continue
-                rewritten_aps: list[Any] = []
+                rewritten_aps: list[str] = []
                 for idx_ap, ap_val in enumerate(raw_aps):
                     if not isinstance(ap_val, str) or not ap_val.strip():
-                        rewritten_aps.append(ap_val)
                         continue
-                    ap_p = Path(ap_val.strip())
-                    try:
-                        if ap_p.is_absolute() and not os.path.islink(str(ap_p)):
-                            ap_res = ap_p.resolve()
-                            if ap_res.is_relative_to(sc_res):
-                                rel_sub = ap_res.relative_to(sc_res)
-                                has_sym = any(
-                                    os.path.islink(str(sc_res / Path(*rel_sub.parts[:k])))
-                                    for k in range(1, len(rel_sub.parts) + 1)
-                                )
-                                if not has_sym and ap_res.is_file() and ap_res.stat().st_size <= 8 * 1024 * 1024:
-                                    dst_ap = art_archive_root / f"m{m_idx}_{idx_ap}_{rel_sub.name}"
-                                    dst_ap.parent.mkdir(parents=True, exist_ok=True)
-                                    os.chmod(dst_ap.parent, 0o700)
-                                    shutil.copyfile(ap_res, dst_ap)
-                                    os.chmod(dst_ap, 0o600)
-                                    rewritten_aps.append(str(dst_ap))
-                                    continue
-                                if not has_sym and ap_res.is_dir():
-                                    dst_dir = art_archive_root / f"m{m_idx}_{idx_ap}_{rel_sub.name or 'scratch'}"
-                                    dst_dir.mkdir(parents=True, exist_ok=True)
-                                    os.chmod(dst_dir.parent, 0o700)
-                                    os.chmod(dst_dir, 0o700)
-                                    rewritten_aps.append(str(dst_dir))
-                                    continue
-                    except OSError as _va_exc:
-                        logger.debug("verifier handled non-fatal exception: %s", _va_exc)
-                    rewritten_aps.append(ap_val)
+                    ap_s = ap_val.strip()
+                    is_in_scratch = ap_s == str(sc_res) or ap_s.startswith(sc_prefix)
+                    if not is_in_scratch:
+                        try:
+                            if os.path.isabs(ap_s) and Path(ap_s).resolve().is_relative_to(sc_res):
+                                is_in_scratch = True
+                        except OSError:
+                            is_in_scratch = False
+                    if is_in_scratch:
+                        if ap_s.startswith(sc_prefix):
+                            rel_parts = tuple(p for p in ap_s[len(sc_prefix) :].split(os.sep) if p)
+                        else:
+                            rel_parts = ()
+                        slot_name = f"m{m_idx}_{idx_ap}_{rel_parts[-1] if rel_parts else 'artifact'}"
+                        try:
+                            exported = _export_one_scratch_path(rel_parts, slot_name)
+                            rewritten_aps.append(exported)
+                        except OSError as _exp_exc:
+                            logger.debug("scratch artifact export rejected (%s): %s", slot_name, _exp_exc)
+                            archive_rejected.append(f"{m_ent.get('request_id') or '?'}:{rel_parts[-1] if rel_parts else 'scratch'}")
+                    else:
+                        rewritten_aps.append(ap_s)
                 m_ent["artifact_paths"] = rewritten_aps
+
+        if archive_rejected:
+            out["artifact_archive_rejected"] = archive_rejected
 
         out["manifest"] = manifest
         out["independent_findings"] = independent
@@ -2226,51 +2481,75 @@ def run_deep_verifier_tmux(
         safe_cmd_head = _redact_sensitive_excerpt(" ".join(command[:4]), 200)
         if wres.status in ("VERIFIER_STALLED", "VERIFIER_LOOPING", "max_wall_exceeded", "error"):
             out["stall_status"] = wres.status
-            out["stall_reason"] = red_stall
+            out["stall_reason"] = safe_wd_reason
             out["verification_incomplete"] = True
-            out["error"] = red_stall or wres.status
+            out["error"] = safe_wd_reason
             out["receipts"] = [{
                 "criterion_id": "verifier_watchdog",
                 "command": safe_cmd_head,
                 "status": "timeout" if wres.status in ("VERIFIER_STALLED", "VERIFIER_LOOPING", "max_wall_exceeded") else "error",
                 "exit_code": wres.exit_code,
-                "stderr_tail": (red_stall + "\n" + red_pane).strip(),
+                "stderr_tail": safe_wd_reason,
             }]
             return out
 
         if wres.status == "failed":
-            base_fail = red_stall or f"verifier exited with code {wres.exit_code}"
-            if red_pane and red_pane not in base_fail:
-                base_fail = f"{base_fail}: {red_pane}"
-            err_msg = _redact_sensitive_excerpt(base_fail, 300)
             out["stall_status"] = "failed"
-            out["stall_reason"] = err_msg
-            _wd_meta = out.get("watchdog")
-            if isinstance(_wd_meta, dict):
-                _wd_meta["stall_reason"] = err_msg
+            out["stall_reason"] = safe_wd_reason
             out["verification_incomplete"] = True
-            out["error"] = err_msg
+            out["error"] = safe_wd_reason
             out["receipts"] = [{
                 "criterion_id": "verifier_watchdog",
                 "command": safe_cmd_head,
                 "status": "error",
                 "exit_code": wres.exit_code,
-                "stderr_tail": (err_msg + "\n" + red_pane).strip(),
+                "stderr_tail": safe_wd_reason,
             }]
             return out
 
-        if log_truncated:
+        if log_scan_error:
+            out["verification_incomplete"] = True
+            out["ran"] = False
+            out["error"] = log_scan_error
+        elif log_truncated:
             out["verification_incomplete"] = True
             out["error"] = "Verifier log contains binary <truncated N bytes> marker"
 
         findings: list[dict[str, Any]] = []
         receipts: list[dict[str, Any]] = []
+        unverified_manifest_ids: list[str] = []
         for m in manifest:
             st_m = m["status"]
-            r_st = "pass" if st_m == "CONFIRMED_PASS" else ("fail" if st_m == "CONFIRMED_DEFECT" else "unverified")
-            safe_rid = _redact_sensitive_excerpt(str(m["request_id"]), 200)
-            safe_exc = _redact_sensitive_excerpt(str(m["observed_excerpt"]), 1500)
-            safe_ecmd = _redact_sensitive_excerpt(str(m["evidence_command"]), 400)
+            safe_rid = str(m["request_id"])
+            safe_exc = str(m["observed_excerpt"])
+            safe_ecmd = str(m["evidence_command"])
+            matched_trec = None
+            if st_m in ("CONFIRMED_PASS", "CONFIRMED_DEFECT") and not log_scan_error:
+                norm_exc = _normalize_ws(safe_exc)
+                if norm_exc:
+                    matched_trec = next(
+                        (tr for tr in tool_records if _record_matches_manifest_entry(tr, norm_exc, safe_ecmd)),
+                        None,
+                    )
+            if st_m in ("CONFIRMED_PASS", "CONFIRMED_DEFECT") and matched_trec is None and bool(tool_records):
+                r_st = "unverified"
+                rec_ec: int | None = None
+                unverified_manifest_ids.append(safe_rid or "?")
+            elif st_m == "CONFIRMED_PASS":
+                if matched_trec is not None and matched_trec.exit_code not in (None, 0):
+                    r_st = "fail"
+                    rec_ec = matched_trec.exit_code
+                    unverified_manifest_ids.append(safe_rid or "?")
+                else:
+                    r_st = "pass"
+                    rec_ec = matched_trec.exit_code if (matched_trec is not None and matched_trec.exit_code is not None) else 0
+            elif st_m == "CONFIRMED_DEFECT":
+                r_st = "fail"
+                rec_ec = (matched_trec.exit_code if (matched_trec is not None and matched_trec.exit_code is not None) else 1)
+            else:
+                r_st = "unverified"
+                rec_ec = None
+
             findings.append({
                 "label": safe_rid,
                 "status": r_st,
@@ -2278,36 +2557,37 @@ def run_deep_verifier_tmux(
                 "command": safe_ecmd,
             })
             rec = {
-                "criterion_id": str(m["request_id"]) or "verifier",
+                "criterion_id": safe_rid or "verifier",
                 "command": safe_ecmd,
                 "status": r_st,
-                "exit_code": 0 if r_st == "pass" else (1 if r_st == "fail" else None),
-                ("stdout_tail" if r_st == "pass" else "stderr_tail"): str(m["observed_excerpt"]),
+                "exit_code": rec_ec,
+                ("stdout_tail" if r_st == "pass" else "stderr_tail"): safe_exc,
             }
             receipts.append(rec)
+
         for ind in independent:
-            ind_lbl = _redact_sensitive_excerpt(str(ind.get("label") or "independent_check"), 200)
-            ind_det = _redact_sensitive_excerpt(str(ind.get("detail") or ""), 1500)
-            ind_cmd = _redact_sensitive_excerpt(str(ind.get("command") or ""), 400)
-            ind["label"] = ind_lbl
-            ind["detail"] = ind_det
-            ind["command"] = ind_cmd
             findings.append({
-                "label": ind_lbl,
+                "label": str(ind.get("label") or "independent_check"),
                 "status": str(ind.get("status") or "unverified").lower(),
-                "detail": ind_det,
-                "command": ind_cmd,
+                "detail": str(ind.get("detail") or ""),
+                "command": str(ind.get("command") or ""),
             })
         out["findings"] = findings
         out["receipts"] = receipts
-        out["ran"] = bool(manifest or independent) and not log_truncated
+        if unverified_manifest_ids:
+            out["verification_incomplete"] = True
+            if not out.get("error"):
+                out["error"] = f"Verifier manifest entries lack authenticated tool output: {', '.join(unverified_manifest_ids)}"
+        out["ran"] = (
+            bool(manifest or independent)
+            and not log_truncated
+            and not bool(log_scan_error)
+            and not bool(unverified_manifest_ids)
+        )
         if not manifest and not independent:
             out["verification_incomplete"] = True
             out["ran"] = False
-            err_msg = _redact_sensitive_excerpt(
-                str(out.get("error") or "Verifier completed with empty or unparseable manifest output"),
-                300,
-            )
+            err_msg = str(out.get("error") or "Verifier completed with empty or unparseable manifest output")
             out["error"] = err_msg
             if not out["receipts"]:
                 out["receipts"] = [{
@@ -2315,7 +2595,7 @@ def run_deep_verifier_tmux(
                     "command": safe_cmd_head,
                     "status": "error",
                     "exit_code": wres.exit_code if wres.exit_code is not None else 1,
-                    "stderr_tail": _redact_sensitive_excerpt((raw_text or red_pane or err_msg), 500),
+                    "stderr_tail": err_msg,
                 }]
         elif missing_ids:
             out["verification_incomplete"] = True

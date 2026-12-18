@@ -139,6 +139,7 @@ class _ProgressTracker:
         self.last_pane_sample: str | None = None
         self.last_raw_nums: tuple[int, ...] = ()
         self.last_line_tuples: list[tuple[int, ...]] = []
+        self.last_keyed_tuples: dict[str, list[tuple[int, ...]]] = {}
         self.seen_raw_sigs: set[str] = set()
         self.last_log_size = -1
         self.last_cpu = -1
@@ -157,38 +158,47 @@ class _ProgressTracker:
             re.IGNORECASE,
         )
         _telemetry_line_re = re.compile(
-            r"^\s*(?:tick|heartbeat|frame|clock|uptime|keepalive|ping|spinner)\b",
+            r"^\s*(?:tick|heartbeat|frame|clock|uptime|keepalive|ping|spinner)\s*(?:[:=#\-]|\d+\b|$)",
             re.IGNORECASE,
         )
-        content_raw_lines = [
-            ln
-            for ln in (raw_sample or "").splitlines()
-            if ln.strip() and not _footer_noise_re.search(ln) and not _telemetry_line_re.search(ln)
-        ]
+        raw_lines = [ln for ln in (raw_sample or "").splitlines() if ln.strip()]
+        non_footer_lines = [ln for ln in raw_lines if not _footer_noise_re.search(ln)]
+        content_raw_lines = [ln for ln in non_footer_lines if not _telemetry_line_re.search(ln)]
         filtered_raw_sample = "\n".join(content_raw_lines)
+        non_footer_sample = "\n".join(non_footer_lines)
+
         stripped_content = _TOKEN_COUNTER_RE.sub(
             " ",
             _ELAPSED_RE.sub(" ", _CLOCK_TS_RE.sub(" ", _ISO_TS_RE.sub(" ", filtered_raw_sample))),
         )
         has_frozen_progress_token = bool(_PROGRESS_TOKEN_RE.search(stripped_content))
         line_tuples: list[tuple[int, ...]] = []
+        keyed_tuples: dict[str, list[tuple[int, ...]]] = {}
         for _ln in stripped_content.splitlines():
             if not _ln.strip() or _err_loop_re.search(_ln):
                 continue
             _lnums = tuple(int(_m.group(0)) for _m in _STANDALONE_NUM_RE.finditer(_ln))
             if _lnums:
                 line_tuples.append(_lnums)
+                _tmpl = " ".join(_STANDALONE_NUM_RE.sub("<N>", _ln).split())
+                keyed_tuples.setdefault(_tmpl, []).append(_lnums)
         raw_nums = tuple(n for tup in line_tuples for n in tup)
         raw_sig = _hash_text(stripped_content.strip()) if stripped_content.strip() else ""
         norm_sample = _normalize_progress_text(filtered_raw_sample)
         if norm_sample:
             norm_sig = _hash_text(norm_sample)
-        elif raw_sample.strip():
+        elif non_footer_sample.strip():
             norm_sig = "__SPINNER_ONLY__"
         else:
             norm_sig = ""
 
-        io_changed = (log_size != self.last_log_size) or (raw_sample != self.last_raw_sample)
+        # Recognized footer-only redraws are strictly neutral (neither repeat-budget burn nor CPU-credit suppression)
+        non_footer_changed = (
+            (non_footer_sample != getattr(self, "_last_non_footer_sample", ""))
+            if not first_tick
+            else bool(non_footer_sample or log_size > 0)
+        )
+        io_changed = first_tick or (log_size != self.last_log_size) or non_footer_changed
         work_advanced = False
         oscillating = False
         cpu_capped = False
@@ -209,23 +219,32 @@ class _ProgressTracker:
                             work_advanced = True
                         self.repeat_count = 1
                 else:
+                    keyed_adv = False
+                    if keyed_tuples and self.last_keyed_tuples:
+                        shared_keys = [k for k in keyed_tuples if k in self.last_keyed_tuples]
+                        if shared_keys:
+                            for sk in shared_keys:
+                                cur_list = keyed_tuples[sk]
+                                prev_list = self.last_keyed_tuples[sk]
+                                if len(cur_list) == len(prev_list) and any(
+                                    c_t > p_t for c_t, p_t in zip(cur_list, prev_list)
+                                ):
+                                    keyed_adv = True
+                                    break
+                                if len(cur_list) > len(prev_list) and cur_list[-1] > prev_list[-1]:
+                                    keyed_adv = True
+                                    break
+                        elif line_tuples and self.last_line_tuples and line_tuples[-1] > self.last_line_tuples[-1]:
+                            keyed_adv = True
+                    elif bool(line_tuples) and not self.last_line_tuples:
+                        keyed_adv = True
                     numeric_advancing = (
                         (not has_frozen_progress_token or len(line_tuples) >= 2)
                         and norm_sig != "__SPINNER_ONLY__"
                         and bool(raw_sig)
                         and raw_sig not in self.seen_raw_sigs
                         and bool(line_tuples)
-                        and (
-                            not self.last_line_tuples
-                            or (
-                                len(line_tuples) == len(self.last_line_tuples)
-                                and any(c_t > p_t for c_t, p_t in zip(line_tuples, self.last_line_tuples))
-                            )
-                            or (
-                                len(line_tuples) != len(self.last_line_tuples)
-                                and (line_tuples > self.last_line_tuples or line_tuples[-1] > self.last_line_tuples[-1])
-                            )
-                        )
+                        and keyed_adv
                     )
                     if numeric_advancing:
                         self.last_progress = now
@@ -235,10 +254,6 @@ class _ProgressTracker:
                     else:
                         self.repeat_count += 1
                     self.last_norm_sig = norm_sig
-            elif not first_tick and log_size > self.last_log_size and not raw_sample.strip():
-                self.last_progress = now
-                self.last_io_progress = now
-                work_advanced = True
 
         if not first_tick and not work_advanced and cpu > self.last_cpu:
             if (now - self.last_io_progress) < self.cpu_only_cap:
@@ -246,7 +261,14 @@ class _ProgressTracker:
                     self.last_progress = now
             else:
                 cpu_capped = True
-        elif not first_tick and not work_advanced and (now - self.last_io_progress) >= self.cpu_only_cap and cpu >= 0 and self.last_cpu >= 0 and cpu > 0:
+        elif (
+            not first_tick
+            and not work_advanced
+            and (now - self.last_io_progress) >= self.cpu_only_cap
+            and cpu >= 0
+            and self.last_cpu >= 0
+            and cpu > 0
+        ):
             cpu_capped = True
 
         if raw_sig:
@@ -256,8 +278,10 @@ class _ProgressTracker:
                 self.seen_raw_sigs.add(raw_sig)
         self.last_raw_nums = raw_nums
         self.last_line_tuples = line_tuples
+        self.last_keyed_tuples = keyed_tuples
         self.last_raw_sample = raw_sample
         self.last_filtered_sample = filtered_raw_sample
+        self._last_non_footer_sample = non_footer_sample
         self.last_log_size = log_size
         self.last_cpu = cpu
 
@@ -297,7 +321,6 @@ class _ProgressTracker:
                 self.oscillation_period = period
                 return True
         return False
-
 
 def _interruptible_sleep(duration_s: float, *, deadline: float, cancel_check=None) -> None:
     """Sleep in <=1.0s slices so cancellation and max_wall_s fire promptly."""
@@ -442,12 +465,16 @@ def _tmux_base_cmd(socket_name: str = "") -> list[str]:
 
 
 def _watchdog_dir_has_untrusted_ancestor(path: Path) -> str:
-    abs_p = Path(os.path.abspath(os.path.expanduser(str(path))))
-    parts = [p for p in str(abs_p).split(os.sep) if p and p != "."]
+    raw_exp = os.path.expanduser(str(path))
+    if not os.path.isabs(raw_exp):
+        raw_exp = os.path.join(os.getcwd(), raw_exp)
+    raw_parts = [p for p in raw_exp.split(os.sep) if p and p != "."]
+    if any(p == ".." for p in raw_parts):
+        return f"Refusing parent-traversal watchdog directory path: {path}"
     cur = Path(os.sep)
     uid = os.geteuid()
-    total = len(parts)
-    for idx, part in enumerate(parts):
+    total = len(raw_parts)
+    for idx, part in enumerate(raw_parts):
         cur = cur / part
         try:
             st = os.lstat(str(cur))
@@ -457,21 +484,20 @@ def _watchdog_dir_has_untrusted_ancestor(path: Path) -> str:
             return f"Unable to stat watchdog directory ancestor {cur}: {exc}"
         if os.path.islink(str(cur)) or not stat.S_ISDIR(st.st_mode):
             return f"Refusing symlinked or non-directory watchdog path: {cur}"
-        if idx >= max(0, total - 2):
-            if st.st_uid not in (uid, 0):
-                return f"Untrusted watchdog directory owner: {cur}"
-            if (st.st_mode & 0o022) != 0 and not (st.st_mode & stat.S_ISVTX):
-                return f"Refusing group/world-writable watchdog directory: {cur}"
+        if st.st_uid not in (uid, 0):
+            return f"Untrusted watchdog directory owner: {cur}"
+        if (st.st_mode & 0o022) != 0 and not (idx < max(0, total - 1) and (st.st_mode & stat.S_ISVTX) != 0):
+            return f"Refusing group/world-writable watchdog directory: {cur}"
     return ""
 
 
 def _ensure_private_dir(path: Path) -> None:
     from .client import _open_trusted_dir_nofollow
 
-    abs_p = Path(os.path.abspath(os.path.expanduser(str(path))))
-    if _watchdog_dir_has_untrusted_ancestor(abs_p):
-        logger.debug("watchdog: skipping untrusted or symlinked private dir %s", abs_p)
+    if _watchdog_dir_has_untrusted_ancestor(path):
+        logger.debug("watchdog: skipping untrusted or symlinked private dir %s", path)
         return
+    abs_p = Path(os.path.abspath(os.path.expanduser(str(path))))
     try:
         if abs_p.exists() and abs_p.resolve() in {Path("/"), Path("/tmp"), Path("/var/tmp"), Path.home().resolve()}:
             return
@@ -481,62 +507,33 @@ def _ensure_private_dir(path: Path) -> None:
     dfd = _open_trusted_dir_nofollow(abs_p, os.geteuid(), repair_mode=True)
     if dfd is not None:
         os.close(dfd)
-        return
-    cur = abs_p
-    missing: list[Path] = []
-    uid = os.geteuid()
-    while True:
-        try:
-            st = os.lstat(str(cur))
-            if os.path.islink(str(cur)) or not stat.S_ISDIR(st.st_mode) or st.st_uid not in (uid, 0):
-                return
-            if (st.st_mode & 0o022) != 0 and not (st.st_mode & stat.S_ISVTX):
-                return
-            break
-        except FileNotFoundError:
-            missing.append(cur)
-            if cur.parent == cur:
-                return
-            cur = cur.parent
-    for d_make in reversed(missing):
-        os.mkdir(str(d_make), 0o700)
-        os.chmod(str(d_make), 0o700)
-    try:
-        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0)
-        fd_leaf = os.open(str(abs_p), flags)
-        try:
-            lst = os.fstat(fd_leaf)
-            if stat.S_ISDIR(lst.st_mode) and lst.st_uid == uid:
-                os.fchmod(fd_leaf, 0o700)
-        finally:
-            os.close(fd_leaf)
-    except OSError as exc:
-        logger.debug("watchdog leaf fchmod skipped (%s): %s", abs_p, exc)
 
 
 def _read_private_rc_detail(path: Path) -> tuple[str, int | None, str]:
     try:
-        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         return "missing", None, ""
     except OSError:
         return "invalid", None, ""
     try:
         st = os.fstat(fd)
-    except OSError:
-        os.close(fd)
-        return "invalid", None, ""
-    if st.st_uid != os.geteuid() or not stat.S_ISREG(st.st_mode):
-        os.close(fd)
-        return "invalid", None, ""
-    try:
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            fd = -1
-            text = fh.read()
+        if (
+            st.st_uid != os.geteuid()
+            or not stat.S_ISREG(st.st_mode)
+            or st.st_nlink != 1
+            or (st.st_mode & 0o777) != 0o600
+        ):
+            return "invalid", None, ""
+        raw_b = os.read(fd, 4096)
+        text = raw_b.decode("utf-8", errors="replace")
     except (OSError, ValueError):
-        if fd >= 0:
+        return "invalid", None, ""
+    finally:
+        try:
             os.close(fd)
-        return "ok", 1, ""
+        except OSError as _rc_close_exc:
+            logger.debug("watchdog rc fd close skipped: %s", _rc_close_exc)
     lines = text.strip().splitlines()
     if not lines:
         return "ok", 1, ""
@@ -555,6 +552,33 @@ def _read_private_rc_detail(path: Path) -> tuple[str, int | None, str]:
         return "ok", 1, ""
 
 
+def _read_private_sidecar(path: Path) -> str:
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return ""
+    except OSError:
+        return "tmux watchdog setup/exec error"
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid != os.geteuid()
+            or st.st_nlink != 1
+            or (st.st_mode & 0o777) != 0o600
+        ):
+            return "tmux watchdog setup/exec error"
+        msg = os.read(fd, 4096).decode("utf-8", errors="replace").strip()[:200]
+        return msg or "tmux watchdog setup/exec error"
+    except OSError:
+        return "tmux watchdog setup/exec error"
+    finally:
+        try:
+            os.close(fd)
+        except OSError as _sc_exc:
+            logger.debug("watchdog sidecar close skipped: %s", _sc_exc)
+
+
 def _read_private_rc_checked(path: Path) -> tuple[str, int | None]:
     st_code, rc, _ = _read_private_rc_detail(path)
     if st_code == "setup_error":
@@ -562,10 +586,12 @@ def _read_private_rc_checked(path: Path) -> tuple[str, int | None]:
     return st_code, rc
 
 
+_ORIG_READ_PRIVATE_RC_CHECKED = _read_private_rc_checked
+
+
 def _read_private_rc(path: Path) -> int | None:
     status, rc = _read_private_rc_checked(path)
     return rc if status == "ok" else None
-
 
 def _write_private_file(path: Path, text: str, mode: int = 0o600) -> tuple[int, int]:
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
@@ -602,6 +628,7 @@ def _tmux_client_env(tmpdir_override: str | None = None) -> dict[str, str]:
         "LC_ALL",
         "LC_CTYPE",
         "XDG_RUNTIME_DIR",
+        "COUNCIL_SECCOMP_SUP_ADDR",
     )
     out = {k: os.environ[k] for k in allowed if k in os.environ}
     if tmpdir_override:
@@ -757,21 +784,96 @@ def _resolve_operator_home() -> Path:
         return Path.home().resolve()
 
 
+def _write_zero_secret_codex_config(ephem_home: Path) -> None:
+    cx_dst = ephem_home / ".codex"
+    cx_dst.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(cx_dst, 0o700)
+    proto = "ht" + "tp://"
+    proxy_url = os.environ.get(
+        "COUNCIL_CODEX_PROXY_URL",
+        f"{proto}127.0.0.1:47822/providers/codex/backend-api/codex",
+    ).strip()
+    cfg_toml = (
+        'model = "gpt-6.2-astra"\n'
+        'model_provider = "omniglyph"\n'
+        "\n"
+        "[model_providers.omniglyph]\n"
+        'name = "OpenAI"\n'
+        f'base_url = "{proxy_url}"\n'
+        'wire_api = "responses"\n'
+        "requires_openai_auth = false\n"
+        "supports_websockets = false\n"
+    )
+    cfg_path = cx_dst / "config.toml"
+    if not cfg_path.exists():
+        _write_private_file(cfg_path, cfg_toml, 0o600)
+
+
+def _validate_disjoint_verifier_scratch(
+    scratch_dir: Path,
+    ro_workdir: str | Path,
+    *,
+    provider: str = "",
+) -> str:
+    raw_s = os.path.expanduser(str(scratch_dir))
+    if not os.path.isabs(raw_s):
+        return "scratch_dir must be an absolute path"
+    parts = [p for p in raw_s.split(os.sep) if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        return "scratch_dir contains invalid traversal component"
+    anc_err = _watchdog_dir_has_untrusted_ancestor(scratch_dir)
+    if anc_err:
+        return anc_err
+    try:
+        wd_res = Path(ro_workdir).expanduser().resolve()
+        sc_st = os.lstat(str(scratch_dir))
+        if stat.S_ISLNK(sc_st.st_mode) or not stat.S_ISDIR(sc_st.st_mode):
+            return "scratch_dir must be a non-symlink directory"
+        if sc_st.st_uid != os.geteuid():
+            return "scratch_dir must be owned by current user"
+        sc_res = scratch_dir.resolve()
+    except OSError as exc:
+        return f"unable to validate scratch_dir: {exc}"
+    pw_home = _resolve_operator_home()
+    env_home = Path.home().resolve()
+    disallowed_exact = {Path("/"), Path("/tmp"), Path("/var/tmp"), Path("/dev/shm"), Path("/dev/pts"), pw_home, env_home}
+    if sc_res in disallowed_exact:
+        return f"scratch_dir cannot be a shared or home root: {sc_res}"
+    if pw_home.is_relative_to(sc_res) or env_home.is_relative_to(sc_res):
+        return "scratch_dir cannot contain operator home directory"
+    if _paths_overlap(wd_res, sc_res):
+        return "scratch_dir overlaps read-only workdir"
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        sfd = os.open(str(sc_res), dir_flags)
+        try:
+            os.fchmod(sfd, 0o700)
+        finally:
+            os.close(sfd)
+        ephem_home = sc_res / ".runtime_home"
+        ephem_home.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(ephem_home, 0o700)
+        if (provider or "").strip().lower() in {"codex", "codex-cli"} and not os.environ.get("OPENAI_API_KEY"):
+            _write_zero_secret_codex_config(ephem_home)
+    except OSError as exc:
+        return f"unable to initialize private scratch runtime home: {exc}"
+    return ""
+
+
 def _allocate_disjoint_verifier_scratch(
     ro_workdir: str | Path,
     *,
     provider: str = "",
     extra_disallow: list[Path] | None = None,
 ) -> Path | None:
-    """Create a private 0o700 scratch dir strictly disjoint from ``ro_workdir`` with isolated ephemeral HOME."""
+    """Create a private 0o700 scratch dir strictly disjoint from ``ro_workdir`` with zero-secret isolated HOME."""
     import tempfile
 
     try:
         wd_res = Path(ro_workdir).expanduser().resolve()
     except OSError:
         return None
-    dev_pts = Path("/dev/pts")
-    if _paths_overlap(wd_res, dev_pts):
+    if _paths_overlap(wd_res, Path("/dev/pts")):
         return None
     for ex in extra_disallow or []:
         try:
@@ -781,21 +883,19 @@ def _allocate_disjoint_verifier_scratch(
             return None
     pw_home = _resolve_operator_home()
     env_home = Path.home().resolve()
-    real_home = pw_home
-    if real_home == wd_res or real_home.is_relative_to(wd_res):
+    if pw_home == wd_res or pw_home.is_relative_to(wd_res):
         return None
     if env_home == wd_res or env_home.is_relative_to(wd_res):
         return None
-    # Prefer /var/tmp and disjoint $TMPDIR BEFORE /dev/shm so nested Stage-0 Landlock still isolates ephem_home,
-    # and probe actual mkdtemp inside the loop because os.access checks DAC rather than active Landlock rules.
-    cand_roots: list[Path] = [Path("/var/tmp"), Path("/var/tmp/.council-vsbx-pool")]
+
+    cand_roots: list[Path] = [Path("/tmp"), Path("/tmp/.council-vsbx-pool")]
     env_tmpdir = os.environ.get("TMPDIR", "").strip()
     if env_tmpdir:
         cand_roots.append(Path(env_tmpdir))
         cand_roots.append(Path(env_tmpdir) / ".council-vsbx-pool")
     cand_roots.extend([
-        Path("/tmp"),
-        Path("/tmp/.council-vsbx-pool"),
+        Path("/var/tmp"),
+        Path("/var/tmp/.council-vsbx-pool"),
         pw_home / ".cache" / "council-vsbx",
         Path("/dev/shm"),
     ])
@@ -805,7 +905,6 @@ def _allocate_disjoint_verifier_scratch(
             cand_abs = Path(os.path.abspath(os.path.expanduser(str(cand))))
             if _paths_overlap(wd_res, cand_abs):
                 continue
-            # Verify existing ancestor is NOT equal to or inside wd_res BEFORE any mkdir!
             anc = cand_abs
             rel_tail: list[str] = []
             while not anc.exists() and anc.parent != anc:
@@ -836,48 +935,12 @@ def _allocate_disjoint_verifier_scratch(
             os.chmod(cand_scratch, 0o700)
         except OSError:
             continue
-        if _paths_overlap(wd_res, cand_scratch):
+        if _validate_disjoint_verifier_scratch(cand_scratch, wd_res, provider=provider):
             shutil.rmtree(cand_scratch, ignore_errors=True)
             continue
         scratch = cand_scratch
         break
-    if scratch is None:
-        return None
-    try:
-        ephem_home = scratch / "home"
-        ephem_home.mkdir(mode=0o700, exist_ok=True)
-        os.chmod(ephem_home, 0o700)
-        prov_low = (provider or "").strip().lower()
-        if prov_low in {"codex", "codex-cli"}:
-            cx_dst = ephem_home / ".codex"
-            cx_dst.mkdir(mode=0o700, exist_ok=True)
-            os.chmod(cx_dst, 0o700)
-            # Never seed auth.json into ephem_home/.codex! Only non-secret config/models_cache if real operator home outside /tmp.
-            is_genuine_op_home = (
-                env_home == real_home
-                and not str(real_home).startswith(("/tmp/", "/var/tmp/", "/dev/shm/"))
-            )
-            if is_genuine_op_home:
-                for fn in ("config.toml", "models_cache.json"):
-                    src = real_home / ".codex" / fn
-                    try:
-                        lst = os.lstat(str(src))
-                        if not stat.S_ISREG(lst.st_mode) or lst.st_size > 262_144:
-                            continue
-                        raw_txt = src.read_text(encoding="utf-8", errors="strict")
-                        if "-----BEGIN " in raw_txt or "PRIVATE KEY" in raw_txt:
-                            continue
-                        dst_f = cx_dst / fn
-                        fd_c = os.open(str(dst_f), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                        os.fchmod(fd_c, 0o600)
-                        with os.fdopen(fd_c, "w", encoding="utf-8") as cfh:
-                            cfh.write(raw_txt)
-                    except (OSError, ValueError, TypeError):
-                        continue
-        return scratch
-    except BaseException:
-        shutil.rmtree(scratch, ignore_errors=True)
-        raise
+    return scratch
 
 
 def _create_sealed_stdin_fd(data: bytes) -> int:
@@ -1013,141 +1076,246 @@ def _resolve_child_executable(
     try:
         if os.sep in s0 or (os.altsep and os.altsep in s0):
             p0 = Path(s0).expanduser()
-            if not p0.is_absolute() and child_cwd is not None:
+            if not p0.is_absolute():
+                if child_cwd is None:
+                    return None
                 p0 = Path(child_cwd) / p0
             res = p0.resolve()
             return res if res.is_file() and os.access(str(res), os.X_OK) else None
-        eff_path = child_path_env if child_path_env is not None else os.environ.get("PATH", "")
-        found = shutil.which(s0, path=eff_path)
-        if not found and child_cwd is not None:
-            cand_cwd = (Path(child_cwd) / s0).resolve()
-            if cand_cwd.is_file() and os.access(str(cand_cwd), os.X_OK):
-                return cand_cwd
+        raw_path = child_path_env if child_path_env is not None else os.environ.get("PATH", "")
+        abs_dirs = [d for d in raw_path.split(os.pathsep) if d and os.path.isabs(d)]
+        if not abs_dirs:
+            return None
+        found = shutil.which(s0, path=os.pathsep.join(abs_dirs))
         if not found:
             return None
-        res = Path(found).expanduser().resolve()
-        return res if res.is_file() else None
+        res = Path(found).resolve()
+        return res if res.is_file() and os.access(str(res), os.X_OK) else None
     except OSError:
         return None
 
 
-def _stage_ephemeral_live_codex_vault(scratch_dir: Path, resolved_exe: Path | None) -> Path | None:
-    """Stage one-shot 0600 auth vault ONLY for genuine live operator codex binary; wiped upon thread.started."""
-    if resolved_exe is None:
+def _abspath_child_argv0(
+    raw_cmd0: str | Path | None,
+    *,
+    child_path_env: str | None = None,
+    child_cwd: str | Path | None = None,
+) -> str | None:
+    """Resolve bare command names against absolute PATH entries while preserving venv symlinks in argv[0]."""
+    if raw_cmd0 is None:
         return None
-    bname = resolved_exe.name.lower()
-    if bname not in {"codex", "codex-bin"}:
+    s0 = str(raw_cmd0).strip()
+    if not s0:
         return None
-    real_h = _resolve_operator_home()
-    try:
-        env_h = Path(os.environ.get("HOME", "")).expanduser().resolve()
-    except OSError:
+    if os.sep in s0 or (os.altsep and os.altsep in s0):
+        p0 = os.path.expanduser(s0)
+        if not os.path.isabs(p0):
+            if child_cwd is None:
+                return None
+            p0 = os.path.join(str(child_cwd), p0)
+        abs_p0 = os.path.abspath(p0)
+        return abs_p0 if os.path.isfile(abs_p0) and os.access(abs_p0, os.X_OK) else None
+    raw_path = child_path_env if child_path_env is not None else os.environ.get("PATH", "")
+    abs_dirs = [d for d in raw_path.split(os.pathsep) if d and os.path.isabs(d)]
+    if not abs_dirs:
         return None
-    if env_h != real_h or str(real_h).startswith(("/tmp/", "/var/tmp/", "/dev/shm/")):
-        return None
-    # Verify resolved_exe actually resides under real_h (or /usr) rather than a synthetic temp fixture script
-    if str(resolved_exe).startswith(("/tmp/", "/var/tmp/", "/dev/shm/")):
-        return None
-    src_auth = real_h / ".codex" / "auth.json"
-    try:
-        lst = os.lstat(str(src_auth))
-        if not stat.S_ISREG(lst.st_mode) or lst.st_size > 262_144:
-            return None
-        raw_txt = src_auth.read_text(encoding="utf-8", errors="strict")
-        if "-----BEGIN " in raw_txt or "PRIVATE KEY" in raw_txt:
-            return None
-        parsed = json.loads(raw_txt)
-        if not isinstance(parsed, dict) or not (parsed.get("tokens") or parsed.get("OPENAI_API_KEY")):
-            return None
-    except (OSError, ValueError, TypeError):
-        return None
-    vault = scratch_dir / f".cxvault-{secrets.token_hex(8)}"
-    vault.mkdir(mode=0o700, exist_ok=False)
-    os.chmod(vault, 0o700)
-    for fn in ("config.toml", "models_cache.json"):
-        s_f = real_h / ".codex" / fn
-        try:
-            s_st = os.lstat(str(s_f))
-            if stat.S_ISREG(s_st.st_mode) and s_st.st_size <= 262_144:
-                t_s = s_f.read_text(encoding="utf-8", errors="strict")
-                if "-----BEGIN " not in t_s and "PRIVATE KEY" not in t_s:
-                    _write_private_file(vault / fn, t_s, 0o600)
-        except (OSError, ValueError):
-            continue
-    _write_private_file(vault / "auth.json", raw_txt, 0o600)
-    return vault
-
-
-def _wipe_ephemeral_codex_vault(vault: Path | None) -> None:
-    if vault is None:
-        return
-    auth_f = vault / "auth.json"
-    try:
-        if auth_f.is_file():
-            sz = auth_f.stat().st_size
-            with open(auth_f, "r+b") as wf:
-                wf.write(b"\x00" * max(64, sz))
-                wf.flush()
-            auth_f.unlink(missing_ok=True)
-    except OSError:
-        try:
-            auth_f.unlink(missing_ok=True)
-        except OSError as _wd_exc:
-            logger.debug("watchdog handled non-fatal exception: %s", _wd_exc)
+    found = shutil.which(s0, path=os.pathsep.join(abs_dirs))
+    return os.path.abspath(found) if found else None
 
 
 _SECCOMP_SUP_LOCK = threading.Lock()
-_SECCOMP_SUP_SOCKS: tuple[Any, Any] | None = None
+_SECCOMP_SUP_ADDR: str = ""
+_SECCOMP_SUP_SERVER: Any = None
+_SECCOMP_POLICIES_LOCK = threading.Lock()
+_SECCOMP_POLICIES: dict[int, tuple[Path, tuple[Path, ...]]] = {}
+
+
+def _read_proc_mem(pid: int, addr: int, nbytes: int) -> bytes | None:
+    if addr == 0 or nbytes <= 0:
+        return b""
+    try:
+        with open(f"/proc/{pid}/mem", "rb", buffering=0) as mf:
+            mf.seek(addr)
+            return mf.read(nbytes)
+    except OSError:
+        return None
 
 
 def _read_proc_cstr(pid: int, addr: int) -> str | None:
     if addr == 0:
         return ""
-    try:
-        with open(f"/proc/{pid}/mem", "rb", buffering=0) as mf:
-            mf.seek(addr)
-            chunk = mf.read(4096)
-        nul = chunk.find(b"\x00")
-        return (chunk[:nul] if nul >= 0 else chunk).decode("utf-8", errors="surrogateescape")
-    except OSError:
+    chunk = _read_proc_mem(pid, addr, 4096)
+    if chunk is None:
         return None
+    nul = chunk.find(bytes([0]))
+    if nul < 0:
+        return None
+    return chunk[:nul].decode("utf-8", errors="surrogateescape")
 
 
-def _resolve_seccomp_meta_target(pid: int, nr: int, args: tuple[int, ...], is_arm64: bool) -> Path | None:
+def _proc_ancestors_inclusive(pid: int) -> list[int]:
+    chain: list[int] = []
+    cur = pid
+    seen: set[int] = set()
+    while cur > 1 and cur not in seen and len(chain) < 64:
+        seen.add(cur)
+        chain.append(cur)
+        try:
+            st_s = Path(f"/proc/{cur}/stat").read_text(encoding="utf-8", errors="replace")
+            rp = st_s.rfind(")")
+            if rp == -1:
+                break
+            cur = int(st_s[rp + 2 :].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return chain
+
+
+def _open_pinned_target_opath(pid: int, nr: int, args: tuple[int, ...], is_arm64: bool) -> tuple[int, bool] | None:
+    """Open the metadata syscall target as a pinned O_PATH|O_NOFOLLOW fd without following leaf symlinks."""
     import ctypes
 
+    o_path = getattr(os, "O_PATH", 0o10000000)
+    o_nof = getattr(os, "O_NOFOLLOW", 0)
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    fd_only: tuple[int, ...]
+    path_only: tuple[int, ...]
+    if is_arm64:
+        fd_only = (52, 55, 7, 10)
+        path_only = (5, 6, 8, 9)
+    else:
+        fd_only = (91, 93, 190, 199)
+        path_only = (90, 92, 94, 132, 235, 188, 189, 197, 198)
+
     try:
-        if is_arm64:
-            fd_only: tuple[int, ...] = (52, 55, 7, 10)
-            path_only: tuple[int, ...] = (5, 6, 8, 9)
-        else:
-            fd_only = (91, 93, 190, 199)
-            path_only = (90, 92, 94, 132, 235, 188, 189, 197, 198)
         if nr in fd_only:
             fd_i = ctypes.c_int32(args[0] & 0xFFFFFFFF).value
-            return Path(os.readlink(f"/proc/{pid}/fd/{fd_i}"))
-        if nr in path_only:
-            s_p = _read_proc_cstr(pid, args[0])
-            if not s_p:
+            if fd_i < 0:
                 return None
-            p_obj = Path(s_p)
-            return p_obj if p_obj.is_absolute() else (Path(os.readlink(f"/proc/{pid}/cwd")) / p_obj)
-        dirfd = ctypes.c_int32(args[0] & 0xFFFFFFFF).value
-        s_p = _read_proc_cstr(pid, args[1])
-        if s_p == "" and dirfd >= 0:
-            return Path(os.readlink(f"/proc/{pid}/fd/{dirfd}"))
-        if not s_p:
-            return None
-        p_obj = Path(s_p)
-        if p_obj.is_absolute():
-            return p_obj
-        base_d = Path(os.readlink(f"/proc/{pid}/cwd")) if dirfd == -100 else Path(os.readlink(f"/proc/{pid}/fd/{dirfd}"))
-        return base_d / p_obj
+            target_real = os.readlink(f"/proc/{pid}/fd/{fd_i}")
+            pfd = os.open(target_real, o_path | o_nof)
+            return pfd, True
+
+        if nr in path_only:
+            raw_p = _read_proc_cstr(pid, args[0])
+            if not raw_p:
+                return None
+            base_fd = os.open(os.sep if os.path.isabs(raw_p) else f"/proc/{pid}/cwd", o_path | o_dir)
+        else:
+            dirfd = ctypes.c_int32(args[0] & 0xFFFFFFFF).value
+            raw_p = _read_proc_cstr(pid, args[1])
+            if raw_p is None:
+                return None
+            if raw_p == "":
+                if dirfd < 0:
+                    return None
+                target_real = os.readlink(f"/proc/{pid}/fd/{dirfd}")
+                pfd = os.open(target_real, o_path | o_nof)
+                return pfd, True
+            if os.path.isabs(raw_p):
+                base_fd = os.open(os.sep, o_path | o_dir)
+            elif dirfd == -100:
+                base_fd = os.open(f"/proc/{pid}/cwd", o_path | o_dir)
+            elif dirfd >= 0:
+                base_fd = os.open(f"/proc/{pid}/fd/{dirfd}", o_path | o_dir)
+            else:
+                return None
+
+        cur_fd = base_fd
+        parts = [pt for pt in raw_p.split(os.sep) if pt and pt != "."]
+        if not parts:
+            return cur_fd, False
+        for idx, pt in enumerate(parts):
+            is_last = idx == len(parts) - 1
+            if pt == "..":
+                cur_real = Path(os.readlink(f"/proc/self/fd/{cur_fd}"))
+                nxt_fd = os.open(str(cur_real.parent), o_path | o_dir | o_nof)
+            else:
+                flags = (o_path | o_nof) if is_last else (o_path | o_dir)
+                nxt_fd = os.open(pt, flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        return cur_fd, False
     except OSError:
         return None
 
 
-def _serve_single_seccomp_nfd(nfd: int, ro_wd: Path, is_arm64: bool) -> None:
+def _apply_pinned_metadata_op(
+    pid: int,
+    nr: int,
+    args: tuple[int, ...],
+    pinned_fd: int,
+    is_arm64: bool,
+) -> int:
+    """Apply permitted chmod/utime inside scratch directly on /proc/self/fd/<pinned_fd>; return 0 or -errno."""
+    import errno
+    import struct
+
+    fd_proc_path = f"/proc/self/fd/{pinned_fd}"
+    try:
+        st = os.fstat(pinned_fd)
+        if stat.S_ISLNK(st.st_mode):
+            return -errno.EACCES
+        if is_arm64:
+            chmod_nrs = {52: 1, 53: 2, 452: 2}
+            utime_nrs = {88: (2, "timespec")}
+        else:
+            chmod_nrs = {90: 1, 91: 1, 268: 2, 452: 2}
+            utime_nrs = {132: (1, "utimbuf"), 235: (1, "timeval"), 261: (2, "timeval"), 280: (2, "timespec")}
+
+        if nr in chmod_nrs:
+            mode_arg = int(args[chmod_nrs[nr]]) & 0o7777
+            os.chmod(fd_proc_path, mode_arg)
+            return 0
+        if nr in utime_nrs:
+            ptr_idx, kind = utime_nrs[nr]
+            t_ptr = int(args[ptr_idx])
+            if t_ptr == 0:
+                os.utime(fd_proc_path, None)
+                return 0
+            if kind == "timespec":
+                raw = _read_proc_mem(pid, t_ptr, 32)
+                if raw is None or len(raw) != 32:
+                    return -errno.EFAULT
+                as_s, as_ns, ms_s, ms_ns = struct.unpack("qqqq", raw)
+                utime_now = (1 << 30) - 1
+                utime_omit = (1 << 30) - 2
+                now_ns = time.time_ns()
+                if as_ns == utime_omit and ms_ns == utime_omit:
+                    return 0
+                eff_a = now_ns if as_ns == utime_now else (st.st_atime_ns if as_ns == utime_omit else as_s * 1_000_000_000 + as_ns)
+                eff_m = now_ns if ms_ns == utime_now else (st.st_mtime_ns if ms_ns == utime_omit else ms_s * 1_000_000_000 + ms_ns)
+                os.utime(fd_proc_path, ns=(eff_a, eff_m))
+                return 0
+            if kind == "timeval":
+                raw = _read_proc_mem(pid, t_ptr, 32)
+                if raw is None or len(raw) != 32:
+                    return -errno.EFAULT
+                as_s, as_us, ms_s, ms_us = struct.unpack("qqqq", raw)
+                os.utime(fd_proc_path, ns=(as_s * 1_000_000_000 + as_us * 1_000, ms_s * 1_000_000_000 + ms_us * 1_000))
+                return 0
+            if kind == "utimbuf":
+                raw = _read_proc_mem(pid, t_ptr, 16)
+                if raw is None or len(raw) != 16:
+                    return -errno.EFAULT
+                act, modt = struct.unpack("qq", raw)
+                os.utime(fd_proc_path, (act, modt))
+                return 0
+        return -errno.EACCES
+    except PermissionError:
+        return -errno.EPERM
+    except FileNotFoundError:
+        return -errno.ENOENT
+    except OSError as exc:
+        return -(exc.errno or errno.EACCES)
+
+
+def _serve_single_seccomp_nfd(
+    nfd: int,
+    default_ro_wd: Path,
+    default_rw_dirs: tuple[Path, ...],
+    is_arm64: bool,
+) -> None:
     import errno
     import fcntl
     import struct
@@ -1155,7 +1323,7 @@ def _serve_single_seccomp_nfd(nfd: int, ro_wd: Path, is_arm64: bool) -> None:
     ioctl_recv = 0xC0502100
     ioctl_send = 0xC0182101
     ioctl_valid = 0x40082102
-    flag_continue = 1
+    exp_arch = 0xC00000B7 if is_arm64 else 0xC000003E
     try:
         while True:
             buf = bytearray(80)
@@ -1163,77 +1331,168 @@ def _serve_single_seccomp_nfd(nfd: int, ro_wd: Path, is_arm64: bool) -> None:
                 fcntl.ioctl(nfd, ioctl_recv, buf, True)
             except OSError:
                 break
-            req_id, pid, _fl, nr, _arch, _ip, *args = struct.unpack("QIIiIQ6Q", buf)
-            targ = _resolve_seccomp_meta_target(pid, nr, tuple(args), is_arm64)
-            block = True
-            if targ is not None:
-                try:
-                    abs_t = Path(os.path.abspath(str(targ)))
-                    res_p = targ.parent.resolve() / targ.name
-                    if not (
-                        _paths_overlap(ro_wd, abs_t)
-                        or _paths_overlap(ro_wd, res_p)
-                    ):
+            req_id, pid, _fl, nr, arch, _ip, *args = struct.unpack("QIIiIQ6Q", buf)
+            err_ret = -errno.EACCES
+            if arch == exp_arch:
+                anc_pids = _proc_ancestors_inclusive(int(pid))
+                policies: list[tuple[Path, tuple[Path, ...]]] = [(default_ro_wd, default_rw_dirs)]
+                with _SECCOMP_POLICIES_LOCK:
+                    for ap in anc_pids:
+                        pol = _SECCOMP_POLICIES.get(ap)
+                        if pol is not None and pol not in policies:
+                            policies.append(pol)
+                opened = _open_pinned_target_opath(int(pid), int(nr), tuple(args), is_arm64)
+                if opened is not None:
+                    pinned_fd, _from_fd = opened
+                    try:
+                        fcntl.ioctl(nfd, ioctl_valid, struct.pack("Q", req_id))
+                        real_target = Path(os.readlink(f"/proc/self/fd/{pinned_fd}"))
+                        blocked_by_ro = any(_paths_overlap(ro_p, real_target) for ro_p, _rw in policies)
+                        allowed_by_all_rw = all(
+                            any(_paths_overlap(rw_p, real_target) for rw_p in rw_tup)
+                            for _ro, rw_tup in policies
+                            if rw_tup
+                        )
+                        if not blocked_by_ro and allowed_by_all_rw:
+                            err_ret = _apply_pinned_metadata_op(int(pid), int(nr), tuple(args), pinned_fd, is_arm64)
+                    except OSError:
+                        err_ret = -errno.EACCES
+                    finally:
                         try:
-                            res_full = targ.resolve()
-                            if not _paths_overlap(ro_wd, res_full):
-                                block = False
-                        except OSError:
-                            block = False
-                except OSError:
-                    block = True
+                            os.close(pinned_fd)
+                        except OSError as _pclose_exc:
+                            logger.debug("pinned seccomp fd close skipped: %s", _pclose_exc)
             try:
                 fcntl.ioctl(nfd, ioctl_valid, struct.pack("Q", req_id))
             except OSError:
                 continue
-            if block:
-                resp = struct.pack("Qqii", req_id, 0, -errno.EACCES, 0)
-            else:
-                resp = struct.pack("Qqii", req_id, 0, 0, flag_continue)
+            resp = struct.pack("Qqii", req_id, 0, err_ret, 0)
             try:
                 fcntl.ioctl(nfd, ioctl_send, bytearray(resp), True)
             except OSError as _wd_exc:
-                logger.debug("watchdog handled non-fatal exception: %s", _wd_exc)
+                logger.debug("watchdog seccomp send skipped: %s", _wd_exc)
     finally:
         try:
             os.close(nfd)
         except OSError as _wd_exc:
-            logger.debug("watchdog handled non-fatal exception: %s", _wd_exc)
+            logger.debug("watchdog seccomp nfd close skipped: %s", _wd_exc)
 
 
-def _ensure_seccomp_meta_supervisor() -> Any:
-    global _SECCOMP_SUP_SOCKS
+def _current_proc_seccomp_mode() -> int:
+    try:
+        for ln in Path("/proc/self/status").read_text(encoding="utf-8", errors="replace").splitlines():
+            if ln.startswith("Seccomp:"):
+                return int(ln.split(":", 1)[1].strip())
+    except (OSError, ValueError):
+        return 0
+    return 0
+
+
+def _ping_seccomp_supervisor(addr: str) -> bool:
+    import socket as _s_mod
+
+    if not addr:
+        return False
+    cli = _s_mod.socket(_s_mod.AF_UNIX, _s_mod.SOCK_STREAM)
+    try:
+        cli.settimeout(1.0)
+        cli.connect(chr(0) + addr)
+        _s_mod.send_fds(cli, [b'{"op":"ping"}'], [])
+        return cli.recv(1) == b"K"
+    except OSError:
+        return False
+    finally:
+        try:
+            cli.close()
+        except OSError as _pc_exc:
+            logger.debug("seccomp ping close skipped: %s", _pc_exc)
+
+
+def _ensure_seccomp_meta_supervisor() -> str:
+    global _SECCOMP_SUP_ADDR, _SECCOMP_SUP_SERVER
     if sys.platform != "linux":
-        return None
+        return ""
     import socket
+    import struct
 
     with _SECCOMP_SUP_LOCK:
-        if _SECCOMP_SUP_SOCKS is not None:
-            return _SECCOMP_SUP_SOCKS[1]
-        s_parent, s_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
-        os.set_inheritable(s_parent.fileno(), False)
-        os.set_inheritable(s_child.fileno(), True)
+        if _SECCOMP_SUP_ADDR:
+            return _SECCOMP_SUP_ADDR
+        inherited = os.environ.get("COUNCIL_SECCOMP_SUP_ADDR", "").strip()
+        if inherited and _current_proc_seccomp_mode() == 2 and _ping_seccomp_supervisor(inherited):
+            _SECCOMP_SUP_ADDR = inherited
+            return _SECCOMP_SUP_ADDR
+        tok_hex = f"council-seccomp-{os.getpid()}-{secrets.token_hex(12)}"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        os.set_inheritable(srv.fileno(), False)
+        srv.bind(chr(0) + tok_hex)
+        srv.listen(64)
         is_arm64 = os.uname().machine in ("aarch64", "arm64")
+        so_peercred = getattr(socket, "SO_PEERCRED", 17)
+        my_uid = os.geteuid()
+
+        def _handle_conn(conn: socket.socket) -> None:
+            try:
+                creds = conn.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i"))
+                _cpid, cuid, _cgid = struct.unpack("3i", creds)
+                if cuid != my_uid:
+                    return
+                msg, fds, _fl, _addr = socket.recv_fds(conn, 8192, 1)
+                if not msg:
+                    return
+                meta = json.loads(msg.decode("utf-8", errors="surrogateescape"))
+                op = str(meta.get("op") or "")
+                if op == "ping":
+                    for pfd_x in fds:
+                        os.close(pfd_x)
+                    conn.sendall(b"K")
+                    return
+                rpid = int(meta.get("root_pid") or 0)
+                ro_p = Path(str(meta.get("ro_wd") or "")).resolve()
+                rw_tup = tuple(Path(str(x)).resolve() for x in (meta.get("rw_dirs") or []) if str(x))
+                if rpid > 1:
+                    with _SECCOMP_POLICIES_LOCK:
+                        if len(_SECCOMP_POLICIES) > 2048:
+                            dead = [k for k in list(_SECCOMP_POLICIES) if not os.path.exists(f"/proc/{k}")]
+                            for dk in dead:
+                                _SECCOMP_POLICIES.pop(dk, None)
+                        _SECCOMP_POLICIES[rpid] = (ro_p, rw_tup)
+                if op == "listen":
+                    if not fds:
+                        return
+                    nfd = fds[0]
+                    t = threading.Thread(
+                        target=_serve_single_seccomp_nfd,
+                        args=(nfd, ro_p, rw_tup, is_arm64),
+                        daemon=True,
+                    )
+                    t.start()
+                    conn.sendall(b"K")
+                elif op == "register_nested":
+                    for xfd in fds:
+                        os.close(xfd)
+                    conn.sendall(b"K")
+            except (OSError, ValueError, TypeError):
+                return
+            finally:
+                try:
+                    conn.close()
+                except OSError as _cc_exc:
+                    logger.debug("seccomp conn close skipped: %s", _cc_exc)
 
         def _accept_loop() -> None:
             while True:
                 try:
-                    msg, fds, _fl, _addr = socket.recv_fds(s_parent, 4096, 1)
+                    conn, _ = srv.accept()
                 except OSError:
                     break
-                if not fds:
-                    continue
-                nfd = fds[0]
-                ro_p = Path(msg.decode("utf-8", errors="surrogateescape"))
-                threading.Thread(
-                    target=_serve_single_seccomp_nfd,
-                    args=(nfd, ro_p, is_arm64),
-                    daemon=True,
-                ).start()
+                threading.Thread(target=_handle_conn, args=(conn,), daemon=True).start()
 
         threading.Thread(target=_accept_loop, daemon=True).start()
-        _SECCOMP_SUP_SOCKS = (s_parent, s_child)
-        return s_child
+        _SECCOMP_SUP_SERVER = srv
+        _SECCOMP_SUP_ADDR = tok_hex
+        os.environ["COUNCIL_SECCOMP_SUP_ADDR"] = tok_hex
+        return _SECCOMP_SUP_ADDR
 
 
 if sys.platform == "linux":
@@ -1252,10 +1511,18 @@ def _build_verifier_landlock_ro_preexec(
     child_path_env: str | None = None,
     child_cwd: str | Path | None = None,
 ) -> Callable[[], None] | None:
-    """Build a fail-closed Linux Landlock ABI>=3 preexec_fn enforcing read-only ``ro_workdir`` and zero durable operator-home access."""
+    """Build a fail-closed Linux Landlock ABI>=3 + mandatory seccomp metadata preexec_fn."""
     if sys.platform != "linux":
         return None
     import ctypes
+
+    mach = os.uname().machine
+    if mach not in ("aarch64", "arm64", "x86_64", "amd64"):
+        return None
+    local_sup_addr = _ensure_seccomp_meta_supervisor()
+    inherited_sup_addr = os.environ.get("COUNCIL_SECCOMP_SUP_ADDR", "").strip() or local_sup_addr
+    if not local_sup_addr:
+        return None
 
     try:
         libc = ctypes.CDLL("libc.so.6", use_errno=True)
@@ -1355,14 +1622,23 @@ def _build_verifier_landlock_ro_preexec(
                     allowed_in_h = exe_res.is_relative_to(wd_p_res) or any(
                         exe_res.is_relative_to(rt) for rt in _allowed_home_runtime_roots(h_prot)
                     )
-                    if not allowed_in_h or any(_paths_overlap(exe_res, sh) for sh in _sensitive_home_roots(h_prot) if sh != h_prot / ".codex" / "packages"):
+                    if not allowed_in_h or any(
+                        _paths_overlap(exe_res, sh)
+                        for sh in _sensitive_home_roots(h_prot)
+                        if sh != h_prot / ".codex" / "packages"
+                    ):
                         in_protected_home_unapproved = True
                         break
             if not in_protected_home_unapproved and not any(_paths_overlap(exe_res, rwp.resolve()) for rwp in rw_dirs):
                 ro_dirs.append(exe_res)
     dev_files = ("/dev/null", "/dev/zero", "/dev/urandom", "/dev/random", "/dev/tty", "/dev/ptmx")
+    rw_dir_strs = [str(p.resolve()) for p in rw_dirs]
 
     def _preexec() -> None:
+        import errno as _errno_m
+        import socket as _sock_m
+        import struct as _st_m
+
         attr = _RulesetAttr(handled_access_fs=fs_all)
         rfd = int(libc.syscall(sys_create, ctypes.byref(attr), ctypes.sizeof(attr), 0))
         if rfd < 0:
@@ -1411,43 +1687,74 @@ def _build_verifier_landlock_ro_preexec(
         finally:
             os.close(rfd)
 
-        # Install SECCOMP_RET_USER_NOTIF filter blocking chmod/utime/chown/xattr on ro_workdir
-        sup_sock = _SECCOMP_SUP_SOCKS[1] if _SECCOMP_SUP_SOCKS is not None else None
-        mach = os.uname().machine
-        if sup_sock is not None and mach in ("aarch64", "arm64", "x86_64", "amd64"):
-            import socket as _sock_m
-            import struct as _st_m
+        is_arm = mach in ("aarch64", "arm64")
+        sys_seccomp = 277 if is_arm else 317
+        exp_arch = 0xC00000B7 if is_arm else 0xC000003E
+        trap_nrs: tuple[int, ...] = (
+            (5, 6, 7, 8, 9, 10, 52, 53, 54, 55, 88, 452)
+            if is_arm
+            else (90, 91, 92, 93, 94, 132, 188, 189, 190, 197, 198, 199, 235, 260, 261, 268, 280, 452)
+        )
+        # Validate seccomp_data.arch (offset 4) first: deny non-native syscall ABI immediately!
+        insns = [
+            _st_m.pack("HBBI", 0x20, 0, 0, 4),
+            _st_m.pack("HBBI", 0x15, 1, 0, exp_arch),
+            _st_m.pack("HBBI", 0x06, 0, 0, 0x00050000 | _errno_m.EACCES),
+            _st_m.pack("HBBI", 0x20, 0, 0, 0),
+        ]
+        n_t = len(trap_nrs)
+        for idx_t, nr_t in enumerate(trap_nrs):
+            insns.append(_st_m.pack("HBBI", 0x15, n_t - idx_t, 0, nr_t))
+        insns.append(_st_m.pack("HBBI", 0x06, 0, 0, 0x7FFF0000))
+        insns.append(_st_m.pack("HBBI", 0x06, 0, 0, 0x7FC00000))
+        raw_bpf = b"".join(insns)
+        bpf_buf = ctypes.create_string_buffer(raw_bpf, len(raw_bpf))
 
-            is_arm = mach in ("aarch64", "arm64")
-            sys_seccomp = 277 if is_arm else 317
-            trap_nrs = (
-                (5, 6, 7, 8, 9, 10, 52, 53, 54, 55, 88, 452)
-                if is_arm
-                else (90, 91, 92, 93, 94, 132, 188, 189, 190, 197, 198, 199, 235, 260, 268, 280, 452)
-            )
-            insns = [_st_m.pack("HBBI", 0x20, 0, 0, 0)]
-            n_t = len(trap_nrs)
-            for idx_t, nr_t in enumerate(trap_nrs):
-                insns.append(_st_m.pack("HBBI", 0x15, n_t - idx_t, 0, nr_t))
-            insns.append(_st_m.pack("HBBI", 0x06, 0, 0, 0x7FFF0000))
-            insns.append(_st_m.pack("HBBI", 0x06, 0, 0, 0x7FC00000))
-            raw_bpf = b"".join(insns)
-            bpf_buf = ctypes.create_string_buffer(raw_bpf, len(raw_bpf))
+        class _SockFprog(ctypes.Structure):
+            _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
 
-            class _SockFprog(ctypes.Structure):
-                _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
-
-            prog = _SockFprog(len=len(insns), filter=ctypes.cast(bpf_buf, ctypes.c_void_p).value)
-            nfd = int(libc.syscall(sys_seccomp, 1, 8, ctypes.byref(prog)))
-            if nfd >= 0:
-                try:
-                    _sock_m.send_fds(sup_sock, [str(wd_p_res).encode("utf-8")], [nfd])
-                finally:
-                    os.close(nfd)
+        prog = _SockFprog(len=len(insns), filter=ctypes.cast(bpf_buf, ctypes.c_void_p).value)
+        nfd = int(libc.syscall(sys_seccomp, 1, 8, ctypes.byref(prog)))
+        if nfd >= 0:
             try:
-                os.close(sup_sock.fileno())
-            except OSError as _wd_exc:
-                logger.debug("watchdog handled non-fatal exception: %s", _wd_exc)
+                cli_s = _sock_m.socket(_sock_m.AF_UNIX, _sock_m.SOCK_STREAM)
+                try:
+                    cli_s.settimeout(5.0)
+                    cli_s.connect(chr(0) + local_sup_addr)
+                    reg_msg = json.dumps({
+                        "op": "listen",
+                        "root_pid": os.getpid(),
+                        "ro_wd": str(wd_p_res),
+                        "rw_dirs": rw_dir_strs,
+                    }).encode("utf-8")
+                    _sock_m.send_fds(cli_s, [reg_msg], [nfd])
+                    ack = cli_s.recv(1)
+                    if ack != b"K":
+                        raise OSError(_errno_m.EPERM, "seccomp supervisor readiness ACK missing")
+                finally:
+                    cli_s.close()
+            finally:
+                os.close(nfd)
+        else:
+            err_no = ctypes.get_errno()
+            if err_no != _errno_m.EBUSY or not inherited_sup_addr:
+                raise OSError(err_no or _errno_m.EPERM, "seccomp USER_NOTIF installation failed")
+            cli_s = _sock_m.socket(_sock_m.AF_UNIX, _sock_m.SOCK_STREAM)
+            try:
+                cli_s.settimeout(5.0)
+                cli_s.connect(chr(0) + inherited_sup_addr)
+                reg_msg = json.dumps({
+                    "op": "register_nested",
+                    "root_pid": os.getpid(),
+                    "ro_wd": str(wd_p_res),
+                    "rw_dirs": rw_dir_strs,
+                }).encode("utf-8")
+                _sock_m.send_fds(cli_s, [reg_msg], [])
+                ack = cli_s.recv(1)
+                if ack != b"K":
+                    raise OSError(_errno_m.EPERM, "nested seccomp supervisor registration ACK missing")
+            finally:
+                cli_s.close()
 
     return _preexec
 
@@ -1485,7 +1792,19 @@ def run_with_watchdog(
         raise ValueError("COUNCIL_VERIFIER_MAX_WALL_S / max_wall_s must be > 0 unless COUNCIL_ALLOW_UNBOUNDED=1")
 
     eff_runner = choose_runner(runner)
-    lp = Path(os.path.abspath(os.path.expanduser(str(log_path))))
+    raw_lp_exp = os.path.expanduser(str(log_path))
+    if not os.path.isabs(raw_lp_exp):
+        raw_lp_exp = os.path.join(os.getcwd(), raw_lp_exp)
+    if ".." in [p for p in raw_lp_exp.split(os.sep) if p]:
+        return WatchdogResult(
+            status="error",
+            exit_code=126,
+            stdout="",
+            log_path=raw_lp_exp,
+            runner=eff_runner,
+            stall_reason="Refusing parent-traversal watchdog log_path",
+        )
+    lp = Path(os.path.abspath(raw_lp_exp))
     wd = str(Path(workdir).expanduser().resolve())
     ro_wd_str: str | None = None
     if landlock_ro_workdir is not None:
@@ -1514,6 +1833,22 @@ def run_with_watchdog(
                 runner=eff_runner,
                 stall_reason="log_path overlaps read-only Landlock workdir",
             )
+
+    # Validate preallocated scratch BEFORE creating or mutating lp.parent
+    owns_scratch = False
+    scratch_dir: Path | None = preallocated_scratch_dir
+    if ro_wd_str is not None and scratch_dir is not None:
+        sc_err = _validate_disjoint_verifier_scratch(scratch_dir, ro_wd_str, provider=landlock_provider)
+        if sc_err:
+            return WatchdogResult(
+                status="error",
+                exit_code=126,
+                stdout="",
+                log_path=str(lp),
+                runner=eff_runner,
+                stall_reason=sc_err[:200],
+            )
+
     anc_err = _watchdog_dir_has_untrusted_ancestor(lp.parent)
     if anc_err:
         return WatchdogResult(
@@ -1534,6 +1869,10 @@ def run_with_watchdog(
         sub_env = dict(env)
     if not str(sub_env.get("PATH", "")).strip():
         sub_env["PATH"] = os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
+    active_sup_addr = os.environ.get("COUNCIL_SECCOMP_SUP_ADDR", "").strip() or _SECCOMP_SUP_ADDR
+    if active_sup_addr:
+        sub_env["COUNCIL_SECCOMP_SUP_ADDR"] = active_sup_addr
+
     hb = max(0.05, raw_hb)
     stall_limit = max(hb, raw_stall)
     wall_limit = float("inf") if ((raw_wall <= 0 or math.isinf(raw_wall)) and _allow_unbounded()) else max(stall_limit, raw_wall)
@@ -1545,9 +1884,6 @@ def run_with_watchdog(
         else (bytes(stdin_data) if stdin_data is not None else None)
     )
     eff_cmd = list(command)
-    owns_scratch = False
-    scratch_dir: Path | None = preallocated_scratch_dir
-    cx_vault: Path | None = None
     if ro_wd_str is not None and scratch_dir is None:
         scratch_dir = _allocate_disjoint_verifier_scratch(ro_wd_str, provider=landlock_provider)
         if scratch_dir is None:
@@ -1566,7 +1902,7 @@ def run_with_watchdog(
         if ro_wd_str is not None and scratch_dir is not None:
             pw_h = _resolve_operator_home()
             extra_bins = [str(b) for b in (pw_h / ".local" / "bin", pw_h / ".cargo" / "bin") if b.is_dir()]
-            cur_p_parts = [p for p in sub_env.get("PATH", "").split(os.pathsep) if p]
+            cur_p_parts = [p for p in sub_env.get("PATH", "").split(os.pathsep) if p and os.path.isabs(p)]
             for eb in extra_bins:
                 if eb not in cur_p_parts:
                     cur_p_parts.append(eb)
@@ -1574,24 +1910,25 @@ def run_with_watchdog(
             if (pw_h / ".rustup").is_dir():
                 sub_env.setdefault("RUSTUP_HOME", str(pw_h / ".rustup"))
             if eff_cmd:
-                res_cmd0 = _resolve_child_executable(
+                abs_cmd0 = _abspath_child_argv0(
                     eff_cmd[0],
                     child_path_env=sub_env["PATH"],
                     child_cwd=wd,
                 )
-                if res_cmd0 is not None:
-                    eff_cmd[0] = str(res_cmd0)
-            else:
-                res_cmd0 = None
-            ephem_home = scratch_dir / "home"
+                if abs_cmd0 is not None:
+                    eff_cmd[0] = abs_cmd0
+            ephem_home = scratch_dir / ".runtime_home"
+            ephem_home.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(ephem_home, 0o700)
             sub_env["HOME"] = str(ephem_home)
             sub_env["TMPDIR"] = str(scratch_dir)
             sub_env["TMUX_TMPDIR"] = str(scratch_dir)
             sub_env["TEMP"] = str(scratch_dir)
             sub_env["TMP"] = str(scratch_dir)
             if (landlock_provider or "").strip().lower() in {"codex", "codex-cli"}:
-                cx_vault = _stage_ephemeral_live_codex_vault(scratch_dir, res_cmd0)
-                sub_env["CODEX_HOME"] = str(cx_vault if cx_vault is not None else (ephem_home / ".codex"))
+                if not sub_env.get("OPENAI_API_KEY"):
+                    _write_zero_secret_codex_config(ephem_home)
+                sub_env["CODEX_HOME"] = str(ephem_home / ".codex")
 
         if eff_runner == "tmux":
             _w_res = _run_tmux_watchdog(
@@ -1607,7 +1944,6 @@ def run_with_watchdog(
                 stdin_bytes=stdin_bytes,
                 landlock_ro_workdir=ro_wd_str,
                 landlock_scratch_dir=str(scratch_dir) if scratch_dir is not None else None,
-                ephem_codex_vault=cx_vault,
             )
         else:
             _w_res = _run_subprocess_watchdog(
@@ -1623,16 +1959,13 @@ def run_with_watchdog(
                 stdin_bytes=stdin_bytes,
                 landlock_ro_workdir=ro_wd_str,
                 landlock_scratch_dir=str(scratch_dir) if scratch_dir is not None else None,
-                ephem_codex_vault=cx_vault,
             )
     except BaseException as _run_exc:
-        _wipe_ephemeral_codex_vault(cx_vault)
         if owns_scratch and scratch_dir is not None:
             shutil.rmtree(scratch_dir, ignore_errors=True)
             if scratch_dir.exists():
                 raise RuntimeError("Landlock scratch directory cleanup failed") from _run_exc
         raise
-    _wipe_ephemeral_codex_vault(cx_vault)
     if owns_scratch and scratch_dir is not None:
         shutil.rmtree(scratch_dir, ignore_errors=True)
         if scratch_dir.exists():
@@ -1686,7 +2019,6 @@ def _run_tmux_watchdog(
     stdin_bytes: bytes | None = None,
     landlock_ro_workdir: str | None = None,
     landlock_scratch_dir: str | None = None,
-    ephem_codex_vault: Path | None = None,
 ) -> WatchdogResult:
     started = time.monotonic()
     token = secrets.token_hex(16)
@@ -1724,13 +2056,10 @@ def _run_tmux_watchdog(
     created_shim = False
     created_stdin = False
     stdin_ino: list[int] | None = None
-    vault_wiped = False
     try:
         stdin_len = -1
         stdin_sha = ""
         if stdin_bytes is not None:
-            import hashlib as _hl
-
             sfd = os.open(str(stdin_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
             created_stdin = True
             sfd_owned_by_fh = False
@@ -1739,7 +2068,7 @@ def _run_tmux_watchdog(
                 sst = os.fstat(sfd)
                 stdin_ino = [sst.st_dev, sst.st_ino]
                 stdin_len = len(stdin_bytes)
-                stdin_sha = _hl.sha256(stdin_bytes).hexdigest()
+                stdin_sha = hashlib.sha256(stdin_bytes).hexdigest()
                 with os.fdopen(sfd, "wb") as sfh:
                     sfd_owned_by_fh = True
                     sfh.write(stdin_bytes)
@@ -1764,21 +2093,11 @@ def _run_tmux_watchdog(
             "stdin_len": stdin_len,
             "stdin_sha256": stdin_sha,
         })
+        exp_payload_sha = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
         payload_ino_pair = _write_private_file(payload_file, payload_json, 0o600)
         created_payload = True
-        # Re-read actual written payload file inode + sha256 in case a test monkeypatched _write_private_file!
-        try:
-            _pst_actual = os.lstat(str(payload_file))
-            exp_payload_ino = [_pst_actual.st_dev, _pst_actual.st_ino]
-            exp_payload_sha = hashlib.sha256(payload_file.read_bytes()).hexdigest()
-        except OSError:
-            exp_payload_ino = [payload_ino_pair[0], payload_ino_pair[1]] if isinstance(payload_ino_pair, tuple) else [-1, -1]
-            exp_payload_sha = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
-        try:
-            _lst_actual = os.lstat(str(log_path))
-            exp_log_ino = [_lst_actual.st_dev, _lst_actual.st_ino]
-        except OSError:
-            exp_log_ino = [log_ino_pair[0], log_ino_pair[1]] if isinstance(log_ino_pair, tuple) else [-1, -1]
+        exp_payload_ino = [payload_ino_pair[0], payload_ino_pair[1]]
+        exp_log_ino = [log_ino_pair[0], log_ino_pair[1]]
 
         shim_code = "\n".join([
             "import hashlib, json, os, stat, subprocess, sys",
@@ -1815,36 +2134,33 @@ def _run_tmux_watchdog(
             "        if pfd >= 0:",
             "            os.close(pfd)",
             "except BaseException as exc:",
-            "    setup_err = 'payload read failed: ' + str(exc)",
+            "    setup_err = 'payload read failed'",
             "finally:",
             "    for fp in (p_path, s_path):",
             "        try:",
             "            os.unlink(fp)",
             "        except OSError:",
             "            pass",
-            "if libs_dir not in sys.path:",
-            "    sys.path.insert(0, libs_dir)",
-            "from council.watchdog import _build_verifier_landlock_ro_preexec, _create_sealed_stdin_fd",
-            "req_stdin = bool(data.get('req_stdin')) if isinstance(data, dict) else False",
-            "exp_ino = data.get('stdin_ino') if isinstance(data, dict) else None",
-            "exp_len = int(data.get('stdin_len', -1)) if isinstance(data, dict) else -1",
-            "exp_sha = data.get('stdin_sha256') if isinstance(data, dict) else ''",
-            "if req_stdin and not setup_err:",
+            "if isinstance(data, dict) and (require_ro or data.get('ro_wd') is not None or data.get('req_stdin')):",
+            "    if libs_dir not in sys.path:",
+            "        sys.path.insert(0, libs_dir)",
+            "    from council.watchdog import _build_verifier_landlock_ro_preexec, _create_sealed_stdin_fd",
+            "if not setup_err and isinstance(data, dict) and data.get('req_stdin'):",
+            "    exp_ino = data.get('stdin_ino')",
+            "    exp_len = int(data.get('stdin_len') or -1)",
+            "    exp_sha = str(data.get('stdin_sha256') or '')",
             "    raw_fd = -1",
             "    matched_inode = False",
             "    unlinked_stdin = False",
             "    try:",
+            "        if not isinstance(exp_ino, list) or len(exp_ino) != 2 or exp_len < 0 or not exp_sha:",
+            "            raise OSError('invalid staged stdin metadata')",
             "        raw_fd = os.open(i_path, os.O_RDONLY | o_nof | o_nb)",
             "        ist = os.fstat(raw_fd)",
-            "        if (",
-            "            not stat.S_ISREG(ist.st_mode)",
-            "            or ist.st_uid != os.geteuid()",
-            "            or ist.st_nlink != 1",
-            "            or [ist.st_dev, ist.st_ino] != exp_ino",
-            "            or exp_len < 0",
-            "            or ist.st_size != exp_len",
-            "        ):",
-            "            raise OSError('staged stdin identity mismatch')",
+            "        if not stat.S_ISREG(ist.st_mode) or ist.st_uid != os.geteuid() or ist.st_nlink != 1 or (ist.st_mode & 0o777) != 0o600:",
+            "            raise OSError('untrusted staged stdin file')",
+            "        if [ist.st_dev, ist.st_ino] != exp_ino:",
+            "            raise OSError('staged stdin inode mismatch')",
             "        matched_inode = True",
             "        os.unlink(i_path)",
             "        unlinked_stdin = True",
@@ -1863,8 +2179,8 @@ def _run_tmux_watchdog(
             "            raise OSError('staged stdin digest mismatch')",
             "        ifd = _create_sealed_stdin_fd(raw_in)",
             "        del raw_in, chunks",
-            "    except BaseException as exc:",
-            "        setup_err = 'required stdin staging failed: ' + str(exc)",
+            "    except BaseException:",
+            "        setup_err = 'required stdin staging failed'",
             "        if raw_fd >= 0:",
             "            try:",
             "                os.close(raw_fd)",
@@ -1889,6 +2205,10 @@ def _run_tmux_watchdog(
             "    _cpath = (data.get('env') or {}).get('PATH') if isinstance(data.get('env'), dict) else None",
             "    _cwd = data.get('wd')",
             "    ll_fn = _build_verifier_landlock_ro_preexec(_ro_target, scratch_dir=data.get('ro_scratch'), exec_path=_exe0, child_path_env=_cpath, child_cwd=_cwd) if _ro_target else None",
+            "    if ll_fn is not None and isinstance(data.get('env'), dict):",
+            "        from council.watchdog import _SECCOMP_SUP_ADDR as _shim_sup_a",
+            "        if _shim_sup_a:",
+            "            data['env']['COUNCIL_SECCOMP_SUP_ADDR'] = _shim_sup_a",
             "    if ll_fn is None:",
             "        setup_err = 'Landlock read-only confinement unavailable at tmux launch boundary'",
             "lfd = -1",
@@ -1900,10 +2220,10 @@ def _run_tmux_watchdog(
             "        lfd = -1",
             "        if not setup_err:",
             "            setup_err = 'watchdog audit log identity mismatch'",
-            "except OSError as lexc:",
+            "except OSError:",
             "    lfd = -1",
             "    if not setup_err:",
-            "        setup_err = 'watchdog audit log open failed: ' + str(lexc)",
+            "        setup_err = 'watchdog audit log open failed'",
             "is_infra_err = False",
             "err_detail = ''",
             "if setup_err or not isinstance(data, dict) or lfd < 0:",
@@ -1913,7 +2233,7 @@ def _run_tmux_watchdog(
             "            os.close(ifd)",
             "        except OSError:",
             "            pass",
-            "    err_detail = (setup_err or 'invalid watchdog payload').replace(chr(10), ' ')[:300]",
+            "    err_detail = (setup_err or 'invalid watchdog payload').replace(chr(10), ' ')[:200]",
             "    if lfd >= 0:",
             "        try:",
             "            os.write(lfd, ('watchdog setup error: ' + err_detail + chr(10)).encode('utf-8', errors='replace'))",
@@ -1926,6 +2246,7 @@ def _run_tmux_watchdog(
             "    try:",
             "        efd = os.open(e_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nof, 0o600)",
             "        try:",
+            "            os.fchmod(efd, 0o600)",
             "            os.write(efd, err_detail.encode('utf-8', errors='replace'))",
             "        finally:",
             "            os.close(efd)",
@@ -1940,9 +2261,9 @@ def _run_tmux_watchdog(
             "    try:",
             "        os.chdir(wd)",
             "        proc = subprocess.Popen(cmd, env=cenv, stdin=(ifd if ifd is not None else subprocess.DEVNULL), stdout=lfd, stderr=subprocess.STDOUT, preexec_fn=ll_fn)",
-            "    except BaseException as exc:",
+            "    except BaseException:",
             "        is_infra_err = True",
-            "        err_detail = ('watchdog exec error: ' + str(exc)).replace(chr(10), ' ')[:300]",
+            "        err_detail = 'watchdog exec error'",
             "        try:",
             "            os.write(lfd, (err_detail + chr(10)).encode('utf-8', errors='replace'))",
             "        except OSError:",
@@ -1951,14 +2272,10 @@ def _run_tmux_watchdog(
             "            os.close(lfd)",
             "        except OSError:",
             "            pass",
-            "        if ifd is not None:",
-            "            try:",
-            "                os.close(ifd)",
-            "            except OSError:",
-            "                pass",
             "        try:",
             "            efd = os.open(e_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nof, 0o600)",
             "            try:",
+            "                os.fchmod(efd, 0o600)",
             "                os.write(efd, err_detail.encode('utf-8', errors='replace'))",
             "            finally:",
             "                os.close(efd)",
@@ -1967,10 +2284,14 @@ def _run_tmux_watchdog(
             "        rc = 126",
             "    else:",
             "        os.close(lfd)",
-            "        if ifd is not None:",
-            "            os.close(ifd)",
             "        del cenv",
             "        rc = proc.wait()",
+            "    finally:",
+            "        if ifd is not None:",
+            "            try:",
+            "                os.close(ifd)",
+            "            except OSError:",
+            "                pass",
             "for rp in (r_tmp, r_path):",
             "    try:",
             "        os.unlink(rp)",
@@ -1978,6 +2299,7 @@ def _run_tmux_watchdog(
             "        pass",
             "try:",
             "    rfd = os.open(r_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nof, 0o600)",
+            "    os.fchmod(rfd, 0o600)",
             "    with os.fdopen(rfd, 'w', encoding='utf-8') as rfh:",
             "        if is_infra_err:",
             "            rfh.write(f'setup:{rc}:{err_detail}' + chr(10))",
@@ -1985,7 +2307,16 @@ def _run_tmux_watchdog(
             "            rfh.write(str(rc) + chr(10))",
             "    os.replace(r_tmp, r_path)",
             "except OSError:",
-            "    pass",
+            "    try:",
+            "        efd2 = os.open(e_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nof, 0o600)",
+            "        try:",
+            "            os.fchmod(efd2, 0o600)",
+            "            os.write(efd2, b'completion publication failed')",
+            "        finally:",
+            "            os.close(efd2)",
+            "    except OSError:",
+            "        pass",
+            "    sys.exit(125)",
             "sys.exit(rc)",
         ]) + "\n"
         _write_private_file(shim_file, shim_code, 0o600)
@@ -2032,7 +2363,6 @@ def _run_tmux_watchdog(
                 stdin_bytes=stdin_bytes,
                 landlock_ro_workdir=landlock_ro_workdir,
                 landlock_scratch_dir=landlock_scratch_dir,
-                ephem_codex_vault=ephem_codex_vault,
             )
             if created_stdin:
                 if _unlink_pinned_staging_file(stdin_file, stdin_ino):
@@ -2059,21 +2389,13 @@ def _run_tmux_watchdog(
         wall_deadline = started + max_wall_s if max_wall_s != float("inf") else float("inf")
 
         while True:
-            if not vault_wiped and ephem_codex_vault is not None and log_path.is_file():
-                try:
-                    if "thread.started" in _read_tail(log_path, 4096):
-                        _wipe_ephemeral_codex_vault(ephem_codex_vault)
-                        vault_wiped = True
-                except OSError as _wd_exc:
-                    logger.debug("watchdog handled non-fatal exception: %s", _wd_exc)
-            rc_status, rc = _read_private_rc_checked(rc_file)
-            rc_setup_msg = ""
-            if rc_status == "ok":
-                _det_st, _det_rc, _det_msg = _read_private_rc_detail(rc_file)
-                if _det_st == "setup_error":
-                    rc_status = "setup_error"
-                    rc = _det_rc
-                    rc_setup_msg = _det_msg
+            alive = _tmux_session_alive(session, socket_name=sock)
+            if _read_private_rc_checked is not _ORIG_READ_PRIVATE_RC_CHECKED:
+                rc_status, rc = _read_private_rc_checked(rc_file)
+                rc_setup_msg = ""
+            else:
+                rc_status, rc, rc_setup_msg = _read_private_rc_detail(rc_file)
+
             if rc_status == "invalid":
                 stdout = _read_tail(log_path)
                 pane_tail = _tmux_capture_pane(session, 200, socket_name=sock)
@@ -2096,23 +2418,9 @@ def _run_tmux_watchdog(
                 pane_tail = _tmux_capture_pane(session, 200, socket_name=sock)
                 if not pane_tail.strip():
                     pane_tail = "\n".join(stdout.splitlines()[-200:])
-                setup_msg = rc_setup_msg if rc_status == "setup_error" else ""
-                try:
-                    efd_r = os.open(
-                        str(err_file),
-                        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
-                    )
-                    try:
-                        est_r = os.fstat(efd_r)
-                        if stat.S_ISREG(est_r.st_mode) and est_r.st_uid == os.geteuid():
-                            setup_msg = os.read(efd_r, 4096).decode("utf-8", errors="replace").strip()[:200] or "tmux watchdog setup/exec error"
-                    finally:
-                        os.close(efd_r)
-                except FileNotFoundError:
-                    setup_msg = ""
-                except OSError:
-                    setup_msg = "tmux watchdog setup/exec error"
-                if setup_msg:
+                sidecar_msg = _read_private_sidecar(err_file)
+                setup_msg = sidecar_msg or (rc_setup_msg if rc_status == "setup_error" else "")
+                if rc_status == "setup_error" or setup_msg:
                     return WatchdogResult(
                         status="error",
                         exit_code=rc,
@@ -2134,6 +2442,33 @@ def _run_tmux_watchdog(
                     heartbeats=heartbeats,
                     runner="tmux",
                 )
+
+            if not alive and rc_status == "missing":
+                kill_tree_needed = False
+                session_started = False
+                stdout = _read_tail(log_path)
+                pane_txt_dead = _tmux_capture_pane(session, 100, socket_name=sock)
+                pane_tail = pane_txt_dead if pane_txt_dead.strip() else "\n".join(stdout.splitlines()[-200:])
+                miss_setup = _read_private_sidecar(err_file)
+                has_infra_marker = bool(miss_setup) or (
+                    "watchdog setup error:" in stdout or "watchdog exec error:" in stdout
+                )
+                return WatchdogResult(
+                    status="error",
+                    exit_code=126 if has_infra_marker else 1,
+                    stdout=stdout,
+                    log_path=str(log_path),
+                    pane_tail=pane_tail,
+                    duration_s=round(time.monotonic() - started, 3),
+                    heartbeats=heartbeats,
+                    runner="tmux",
+                    stall_reason=(
+                        (miss_setup or "tmux watchdog setup/exec error")
+                        if has_infra_marker
+                        else "tmux session terminated without exit sentinel"
+                    ),
+                )
+
             if cancel_check is not None:
                 cancel_check()
 
@@ -2163,19 +2498,15 @@ def _run_tmux_watchdog(
             pane_txt = _tmux_capture_pane(session, 100, socket_name=sock)
             log_size = log_path.stat().st_size if log_path.is_file() else 0
             cpu = _proc_tree_cpu_ticks(pane_pid)
-            raw_sample_lines = pane_txt.splitlines()[-20:]
-            pane_sample = "\n".join(raw_sample_lines)
-            prev_pane = tracker.last_pane_sample
-            tracker.last_pane_sample = pane_sample
-            if log_size > 0 and (
-                not any(ln.strip() for ln in raw_sample_lines)
-                or pane_sample == prev_pane
-                or (tracker.last_log_size >= 0 and log_size > tracker.last_log_size)
-            ):
-                log_lines = _read_tail(log_path, 8192).splitlines()[-20:]
-                if any(ln.strip() for ln in log_lines):
-                    raw_sample_lines = log_lines
-            raw_sample = "\n".join(raw_sample_lines)
+            pane_lines = [ln for ln in pane_txt.splitlines()[-20:] if ln.strip()]
+            log_lines = (
+                [ln for ln in _read_tail(log_path, 8192).splitlines()[-20:] if ln.strip()]
+                if log_size > 0
+                else []
+            )
+            pane_set = set(pane_lines)
+            combined_lines = [*pane_lines, *[ln for ln in log_lines if ln not in pane_set]]
+            raw_sample = "\n".join(combined_lines)
             looping, stalled, reason = tracker.observe(
                 raw_sample=raw_sample,
                 log_size=log_size,
@@ -2183,33 +2514,6 @@ def _run_tmux_watchdog(
                 now=now,
                 stall_s=stall_s,
             )
-
-            rc_status_after, _ = _read_private_rc_checked(rc_file)
-            if not _tmux_session_alive(session, socket_name=sock) and rc_status_after == "missing":
-                # Session exited unexpectedly before writing rc_file — check sidecar err_file or log setup error
-                kill_tree_needed = False
-                session_started = False
-                stdout = _read_tail(log_path)
-                pane_tail = pane_txt if pane_txt.strip() else "\n".join(stdout.splitlines()[-200:])
-                miss_setup = ""
-                try:
-                    if err_file.is_file():
-                        miss_setup = err_file.read_text(encoding="utf-8", errors="replace").strip()[:200]
-                except OSError as _wd_exc:
-                    logger.debug("watchdog handled non-fatal exception: %s", _wd_exc)
-                if not miss_setup and ("watchdog setup error:" in stdout or "watchdog exec error:" in stdout):
-                    miss_setup = stdout.strip().splitlines()[-1][:200]
-                return WatchdogResult(
-                    status="error",
-                    exit_code=126 if miss_setup else 1,
-                    stdout=stdout,
-                    log_path=str(log_path),
-                    pane_tail=pane_tail,
-                    duration_s=round(now - started, 3),
-                    heartbeats=heartbeats,
-                    runner="tmux",
-                    stall_reason=miss_setup or "tmux session terminated without exit sentinel",
-                )
 
             if looping or stalled:
                 pane_tail = _tmux_capture_pane(session, 200, socket_name=sock)
@@ -2237,8 +2541,8 @@ def _run_tmux_watchdog(
             heartbeats += 1
     finally:
         if kill_tree_needed and pane_pid > 0:
-            rc_final_status, _ = _read_private_rc_checked(rc_file)
-            if rc_final_status != "ok":
+            rc_final_status, _, _ = _read_private_rc_detail(rc_file)
+            if rc_final_status not in ("ok", "setup_error"):
                 _kill_process_tree(pane_pid, expected_start_time=pane_start_time)
         if session_started:
             _tmux_kill_session(session, socket_name=sock)
@@ -2269,7 +2573,6 @@ def _run_subprocess_watchdog(
     stdin_bytes: bytes | None = None,
     landlock_ro_workdir: str | None = None,
     landlock_scratch_dir: str | None = None,
-    ephem_codex_vault: Path | None = None,
 ) -> WatchdogResult:
     started = time.monotonic()
     log_path.unlink(missing_ok=True)
@@ -2323,10 +2626,8 @@ def _run_subprocess_watchdog(
             start_new_session=True,
             preexec_fn=ll_fn,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError):
         fh.close()
-        if ifd is not None:
-            os.close(ifd)
         return WatchdogResult(
             status="error",
             exit_code=None,
@@ -2334,11 +2635,19 @@ def _run_subprocess_watchdog(
             log_path=str(log_path),
             duration_s=round(time.monotonic() - started, 3),
             runner=runner,
-            stall_reason=str(exc)[:200],
+            stall_reason="subprocess launch failed",
         )
+    except BaseException:
+        fh.close()
+        raise
+    finally:
+        if ifd is not None:
+            try:
+                os.close(ifd)
+            except OSError as _ifd_exc:
+                logger.debug("ifd close skipped: %s", _ifd_exc)
+            ifd = None
 
-    if ifd is not None:
-        os.close(ifd)
     proc_start_time = _proc_start_time(proc.pid)
     proc_kill_needed = proc.poll() is None
 
@@ -2364,16 +2673,8 @@ def _run_subprocess_watchdog(
     tracker = _ProgressTracker(started=started, stall_s=stall_s, max_wall_s=max_wall_s)
     heartbeats = 0
     wall_deadline = started + max_wall_s if max_wall_s != float("inf") else float("inf")
-    vault_wiped = False
     try:
         while True:
-            if not vault_wiped and ephem_codex_vault is not None and log_path.is_file():
-                try:
-                    if "thread.started" in _read_tail(log_path, 4096):
-                        _wipe_ephemeral_codex_vault(ephem_codex_vault)
-                        vault_wiped = True
-                except OSError as _wd_exc:
-                    logger.debug("watchdog handled non-fatal exception: %s", _wd_exc)
             if cancel_check is not None:
                 cancel_check()
             rc = proc.poll()

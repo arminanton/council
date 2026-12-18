@@ -479,7 +479,10 @@ def _open_trusted_registry_fd(run_dir: Path, uid: int) -> int | None:
         if not stat.S_ISDIR(st.st_mode):
             os.close(cur_fd)
             return None
-        if idx >= total - 3 and (st.st_uid not in (uid, 0) or (st.st_mode & 0o022) != 0):
+        if st.st_uid not in (uid, 0):
+            os.close(cur_fd)
+            return None
+        if (st.st_mode & 0o022) != 0 and not (idx < total - 3 and (st.st_mode & stat.S_ISVTX) != 0):
             os.close(cur_fd)
             return None
     try:
@@ -526,16 +529,17 @@ def _pid_alive_same_uid(pid: int, uid: int, exp_starttime: int | None = None) ->
     except (OSError, OverflowError):
         return False
     if sys.platform == "linux":
+        if exp_starttime is None:
+            return False
         try:
             st = os.stat(f"/proc/{pid}")
         except OSError:
             return False
         if st.st_uid != uid:
             return False
-        if exp_starttime is not None:
-            cur_st = _proc_starttime_ticks(pid)
-            if cur_st is None or cur_st != exp_starttime:
-                return False
+        cur_st = _proc_starttime_ticks(pid)
+        if cur_st is None or cur_st != exp_starttime:
+            return False
         return True
     proc_dir = Path(f"/proc/{pid}")
     if proc_dir.exists():

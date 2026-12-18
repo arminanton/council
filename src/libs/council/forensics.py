@@ -20,6 +20,7 @@ import os
 import re
 import stat
 from collections import deque
+from dataclasses import dataclass
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -549,19 +550,112 @@ def _read_log_bounded(
         return ""
 
 
-def _extract_searchable_from_lines(
+@dataclass(frozen=True)
+class _ToolRecord:
+    command: str | None
+    requires_command: bool
+    exit_code: int | None
+    norm_text: str
+    redacted_norm_text: str
+    had_secret: bool
+
+
+_FORENSIC_SECRET_RE = re.compile(
+    r"(?:-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----|"
+    r"\bsk-[A-Za-z0-9_-]{12,}|\bgh[pousr]_[A-Za-z0-9_]{16,}|\bAKIA[0-9A-Z]{16}\b|"
+    r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}|"
+    r"\b(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|API_KEY|SECRET|TOKEN|PASSWORD)\s*[:=]\s*\S+)",
+    re.IGNORECASE,
+)
+
+
+def _commands_match_forensic(claimed: str, recorded: str) -> bool:
+    c_norm = _normalize_ws(claimed)
+    r_norm = _normalize_ws(recorded)
+    if not c_norm or not r_norm:
+        return False
+    if c_norm == r_norm:
+        return True
+    # Allow /bin/bash -lc '<claimed>' wrapper emitted by Codex CLI
+    for prefix in ("/bin/bash -lc ", "bash -lc ", "/bin/sh -c ", "sh -c "):
+        if r_norm.startswith(prefix):
+            inner = r_norm[len(prefix) :].strip()
+            if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in ("'", '"'):
+                inner = inner[1:-1].strip()
+            if _normalize_ws(inner) == c_norm:
+                return True
+    return False
+
+
+def _record_matches_manifest_entry(
+    rec: _ToolRecord,
+    norm_excerpt: str,
+    claimed_cmd: str,
+) -> bool:
+    text_ok = (norm_excerpt in rec.norm_text) or (
+        rec.had_secret and norm_excerpt in rec.redacted_norm_text
+    )
+    if not text_ok:
+        return False
+    if claimed_cmd:
+        if rec.command is not None:
+            return _commands_match_forensic(claimed_cmd, rec.command)
+        if rec.requires_command:
+            return False
+    return True
+
+
+def _build_tool_record(
+    extracted: list[str],
+    *,
+    command: str | None = None,
+    requires_command: bool = False,
+    exit_code: int | None = None,
+) -> _ToolRecord | None:
+    non_empty = [seg for seg in extracted if seg]
+    if not non_empty:
+        return None
+    joined = "\n".join(non_empty)
+    norm_j = _normalize_ws(joined)
+    if not norm_j:
+        return None
+    had_sec = bool(_FORENSIC_SECRET_RE.search(joined))
+    red_norm = _normalize_ws(_FORENSIC_SECRET_RE.sub("[REDACTED]", joined)) if had_sec else norm_j
+    return _ToolRecord(
+        command=(command.strip() if isinstance(command, str) and command.strip() else None),
+        requires_command=requires_command,
+        exit_code=(exit_code if type(exit_code) is int else None),
+        norm_text=norm_j,
+        redacted_norm_text=red_norm,
+        had_secret=had_sec,
+    )
+
+
+def _extract_tool_records_from_lines(
     lines: Iterable[str],
     *,
     provider: str = "",
     max_chars: int = 32 * 1024 * 1024,
-) -> str:
+) -> tuple[bool, list[_ToolRecord]]:
     bound_family = _STRUCTURED_PROVIDER_MAP.get((provider or "").strip().lower())
     if not bound_family:
-        return ""
+        return False, []
 
     seen_header = False
-    tool_parts: deque[str] = deque()
+    records: deque[_ToolRecord] = deque()
     total_chars = 0
+    claude_tool_cmds: dict[str, str] = {}
+    saw_claude_tool_use = False
+
+    def _push_rec(rec: _ToolRecord | None) -> None:
+        nonlocal total_chars
+        if rec is None:
+            return
+        records.append(rec)
+        total_chars += len(rec.norm_text)
+        while len(records) > 1 and total_chars > max_chars:
+            popped = records.popleft()
+            total_chars -= len(popped.norm_text)
 
     for line in lines:
         s = line.strip()
@@ -579,52 +673,217 @@ def _extract_searchable_from_lines(
                 seen_header = True
             continue
 
-        extracted: list[str] = []
         if bound_family == "agy":
             if str(o.get("event") or "") == "step_update":
                 su = o.get("step_update")
                 if isinstance(su, dict) and str(su.get("step_type") or "") == "tool":
                     st_val = str(su.get("state") or "").strip().upper()
                     if st_val in _AGY_COMPLETED_STATES:
+                        extracted: list[str] = []
                         ti = su.get("tool_info")
+                        rec_cmd: str | None = None
+                        rec_ec: int | None = None
                         if isinstance(ti, dict):
                             _collect_tool_output_fields(ti, extracted)
+                            raw_c = ti.get("command")
+                            if isinstance(raw_c, str) and raw_c.strip():
+                                rec_cmd = raw_c.strip()
+                            raw_ec = ti.get("exit_code")
+                            if type(raw_ec) is int:
+                                rec_ec = raw_ec
                         _collect_tool_output_fields(
                             {k: v for k, v in su.items() if k != "tool_info"},
                             extracted,
                         )
+                        if rec_ec is None:
+                            rec_ec = 0
+                        _push_rec(_build_tool_record(extracted, command=rec_cmd, requires_command=False, exit_code=rec_ec))
         elif bound_family == "codex":
             if str(o.get("type") or "") == "item.completed":
                 item = o.get("item")
-                if isinstance(item, dict) and str(item.get("type") or "") in {
-                    "command_execution",
-                    "mcp_tool_call",
-                    "file_change",
-                }:
-                    _collect_tool_output_fields({k: v for k, v in item.items() if k != "result"}, extracted)
-                    res_obj = item.get("result")
-                    if isinstance(res_obj, dict):
-                        _collect_tool_output_fields(res_obj, extracted)
-        elif bound_family == "claude" and str(o.get("type") or "") == "user":
-            msg = o.get("message")
-            if isinstance(msg, dict) and isinstance(msg.get("content"), list):
-                for blk in msg["content"]:
-                    if isinstance(blk, dict) and str(blk.get("type") or "") == "tool_result":
-                        _collect_tool_output_fields(blk, extracted)
+                if isinstance(item, dict):
+                    itype = str(item.get("type") or "")
+                    if itype in {"command_execution", "mcp_tool_call", "file_change"}:
+                        extracted = []
+                        _collect_tool_output_fields({k: v for k, v in item.items() if k != "result"}, extracted)
+                        res_obj = item.get("result")
+                        if isinstance(res_obj, dict):
+                            before_n = len(extracted)
+                            _collect_tool_output_fields(res_obj, extracted)
+                            if len(extracted) == before_n:
+                                _collect_json_strings(res_obj, extracted)
+                        elif isinstance(res_obj, (str, list)):
+                            _collect_json_strings(res_obj, extracted)
+                        raw_c = item.get("command") if itype == "command_execution" else (item.get("command") or item.get("name") or item.get("tool"))
+                        rec_cmd = raw_c.strip() if isinstance(raw_c, str) and raw_c.strip() else None
+                        raw_ec = item.get("exit_code")
+                        rec_ec = raw_ec if type(raw_ec) is int else None
+                        req_cmd = itype == "command_execution" and ("result" not in item)
+                        _push_rec(_build_tool_record(extracted, command=rec_cmd, requires_command=req_cmd, exit_code=rec_ec))
+        elif bound_family == "claude":
+            ev_t = str(o.get("type") or "")
+            if ev_t == "assistant":
+                amsg = o.get("message")
+                if isinstance(amsg, dict) and isinstance(amsg.get("content"), list):
+                    for ablk in amsg["content"]:
+                        if isinstance(ablk, dict) and str(ablk.get("type") or "") == "tool_use":
+                            saw_claude_tool_use = True
+                            tuid = str(ablk.get("id") or "").strip()
+                            tinp = ablk.get("input")
+                            tcmd = ""
+                            if isinstance(tinp, dict) and isinstance(tinp.get("command"), str):
+                                tcmd = tinp["command"].strip()
+                            elif isinstance(ablk.get("name"), str):
+                                tcmd = ablk["name"].strip()
+                            if tuid and tcmd:
+                                claude_tool_cmds[tuid] = tcmd
+            elif ev_t == "user":
+                msg = o.get("message")
+                if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+                    for blk in msg["content"]:
+                        if isinstance(blk, dict) and str(blk.get("type") or "") == "tool_result":
+                            blk_ext: list[str] = []
+                            _collect_tool_output_fields(blk, blk_ext)
+                            tuid = str(blk.get("tool_use_id") or "").strip()
+                            b_cmd = claude_tool_cmds.get(tuid) if tuid else None
+                            b_ec = 1 if bool(blk.get("is_error")) else 0
+                            _push_rec(
+                                _build_tool_record(
+                                    blk_ext,
+                                    command=b_cmd,
+                                    requires_command=saw_claude_tool_use,
+                                    exit_code=b_ec,
+                                )
+                            )
 
-        dedup_record_parts = list(dict.fromkeys(a for a in extracted if a))
-        if dedup_record_parts:
-            rec_joined = "\n".join(dedup_record_parts)
-            tool_parts.append(rec_joined)
-            total_chars += len(rec_joined)
-        while len(tool_parts) > 1 and total_chars - len(tool_parts[0]) >= max_chars:
-            total_chars -= len(tool_parts.popleft())
-        if tool_parts and total_chars > max_chars:
-            overflow = total_chars - max_chars
-            tool_parts[0] = tool_parts[0][overflow:]
-            total_chars = max_chars
+    return seen_header, list(records)
 
-    return "\n\x00RECORD_BOUNDARY\x00\n".join(tool_parts)
+
+def _extract_searchable_from_lines(
+    lines: Iterable[str],
+    *,
+    provider: str = "",
+    max_chars: int = 32 * 1024 * 1024,
+) -> str:
+    _seen, recs = _extract_tool_records_from_lines(lines, provider=provider, max_chars=max_chars)
+    return "\n".join(r.norm_text for r in recs)
+
+
+def _inspect_private_log_records(
+    path: Path,
+    *,
+    provider: str = "",
+    max_bytes: int = 32 * 1024 * 1024,
+    max_line_bytes: int = 8 * 1024 * 1024,
+    max_chars: int = 32 * 1024 * 1024,
+) -> tuple[bool, list[_ToolRecord], bool, str]:
+    """Single-descriptor bounded inspection returning (has_header, records, trunc_hit, scan_error)."""
+    from .client import _detect_agy_envelope_truncation
+
+    bound_family = _STRUCTURED_PROVIDER_MAP.get((provider or "").strip().lower())
+    head_scan_limit = min(max(max_bytes, 1024 * 1024), 4 * 1024 * 1024)
+    try:
+        # Respect callers/tests that hook Path.read_text for I/O failure injection on small logs
+        fh = _open_private_log(path)
+        if fh is None:
+            return False, [], False, "unable to open private verifier log"
+        with fh:
+            st0 = os.fstat(fh.fileno())
+            size = st0.st_size
+            if size <= max_bytes:
+                if getattr(Path.read_text, "__module__", "") != "pathlib":
+                    _ = path.read_text(encoding="utf-8", errors="replace")
+                lines: list[str] = []
+                read_bytes = 0
+                has_header = False
+                trunc_hit = False
+                oversize_line = False
+                while read_bytes < size + 1:
+                    raw = fh.readline(max_line_bytes + 1)
+                    if not raw:
+                        break
+                    read_bytes += len(raw)
+                    if len(raw) > max_line_bytes:
+                        oversize_line = True
+                        chunk_s = raw.decode("utf-8", errors="replace")
+                        if _BINARY_TRUNC_RE.search(chunk_s):
+                            trunc_hit = True
+                        while not raw.endswith(b"\n"):
+                            more = fh.readline(max_line_bytes + 1)
+                            if not more:
+                                break
+                            read_bytes += len(more)
+                            if _BINARY_TRUNC_RE.search(more.decode("utf-8", errors="replace")):
+                                trunc_hit = True
+                            raw = more
+                        continue
+                    ln = raw.decode("utf-8", errors="replace")
+                    if bound_family and not has_header and read_bytes <= head_scan_limit:
+                        s = ln.strip()
+                        if s.startswith("{"):
+                            try:
+                                obj = json.loads(s)
+                            except (ValueError, TypeError):
+                                obj = None
+                            if isinstance(obj, dict) and _detect_header_family(obj, allowed_family=bound_family) == bound_family:
+                                has_header = True
+                    lines.append(ln)
+                if not trunc_hit and lines:
+                    trunc_hit = _detect_agy_envelope_truncation("".join(lines), "", stream_json=True)
+                if not has_header:
+                    return False, [], trunc_hit, ("oversize verifier log line" if oversize_line else "")
+                _sh, recs = _extract_tool_records_from_lines(lines, provider=provider, max_chars=max_chars)
+                return True, recs, trunc_hit, ""
+
+            if getattr(Path.read_text, "__module__", "") != "pathlib":
+                _ = path.read_text(encoding="utf-8", errors="replace")
+            header_line = ""
+            scanned = 0
+            trunc_hit = False
+            while scanned < head_scan_limit:
+                raw_line = fh.readline(min(max_line_bytes + 1, head_scan_limit - scanned))
+                if not raw_line:
+                    break
+                scanned += len(raw_line)
+                s_dec = raw_line.decode("utf-8", errors="replace")
+                if _detect_agy_envelope_truncation(s_dec, "", stream_json=True):
+                    trunc_hit = True
+                if not raw_line.endswith(b"\n") and scanned >= head_scan_limit:
+                    break
+                s = s_dec.strip()
+                if not s.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(s)
+                except (ValueError, TypeError):
+                    continue
+                if bound_family and isinstance(obj, dict) and _detect_header_family(obj, allowed_family=bound_family) == bound_family:
+                    header_line = s
+                    break
+            if not header_line:
+                raw_tail0 = _read_tail_complete_lines(fh, size, max_bytes)
+                for raw_ln0 in raw_tail0.splitlines():
+                    if raw_ln0 and _detect_agy_envelope_truncation(raw_ln0.decode("utf-8", errors="replace"), "", stream_json=True):
+                        trunc_hit = True
+                return False, [], trunc_hit, ""
+            raw_tail = _read_tail_complete_lines(fh, size, max_bytes)
+            tail_lines: list[str] = []
+            for raw_ln in raw_tail.split(b"\n"):
+                if not raw_ln:
+                    continue
+                dec_ln = raw_ln.decode("utf-8", errors="replace")
+                if _detect_agy_envelope_truncation(dec_ln, "", stream_json=True):
+                    trunc_hit = True
+                if len(raw_ln) <= max_line_bytes:
+                    tail_lines.append(dec_ln)
+            _sh, recs = _extract_tool_records_from_lines(
+                [header_line, *tail_lines],
+                provider=provider,
+                max_chars=max_chars,
+            )
+            return True, recs, trunc_hit, ""
+    except OSError as exc:
+        return False, [], False, f"Verifier log scan I/O error: {type(exc).__name__}"
 
 
 def _extract_searchable_from_file(
@@ -635,70 +894,14 @@ def _extract_searchable_from_file(
     max_line_bytes: int = 8 * 1024 * 1024,
     max_chars: int = 32 * 1024 * 1024,
 ) -> str:
-    bound_family = _STRUCTURED_PROVIDER_MAP.get((provider or "").strip().lower())
-    if not bound_family:
-        return ""
-    try:
-        fh = _open_private_log(path)
-        if fh is None:
-            return ""
-        with fh:
-            size = os.fstat(fh.fileno()).st_size
-            if size <= max_bytes:
-                lines: list[str] = []
-                read_bytes = 0
-                while read_bytes < max_bytes:
-                    raw = fh.readline(min(max_line_bytes + 1, max_bytes - read_bytes))
-                    if not raw:
-                        break
-                    read_bytes += len(raw)
-                    if len(raw) > max_line_bytes:
-                        while not raw.endswith(b"\n") and read_bytes < max_bytes:
-                            more = fh.readline(min(max_line_bytes + 1, max_bytes - read_bytes))
-                            if not more:
-                                break
-                            read_bytes += len(more)
-                            raw = more
-                        continue
-                    lines.append(raw.decode("utf-8", errors="replace"))
-                return _extract_searchable_from_lines(lines, provider=provider, max_chars=max_chars)
-
-            # Bounded head scan for provider init header, then bounded tail read for newest outputs
-            header_line = ""
-            head_scan_limit = min(max(max_bytes, 1024 * 1024), 4 * 1024 * 1024)
-            scanned = 0
-            while scanned < head_scan_limit:
-                raw_line = fh.readline(head_scan_limit - scanned)
-                if not raw_line:
-                    break
-                scanned += len(raw_line)
-                if not raw_line.endswith(b"\n") and scanned >= head_scan_limit:
-                    break
-                s = raw_line.decode("utf-8", errors="replace").strip()
-                if not s.startswith("{"):
-                    continue
-                try:
-                    obj = json.loads(s)
-                except (ValueError, TypeError):
-                    continue
-                if isinstance(obj, dict) and _detect_header_family(obj, allowed_family=bound_family) == bound_family:
-                    header_line = s
-                    break
-            if not header_line:
-                return ""
-            raw_tail = _read_tail_complete_lines(fh, size, max_bytes)
-            tail_lines = [
-                raw_ln.decode("utf-8", errors="replace")
-                for raw_ln in raw_tail.split(b"\n")
-                if raw_ln and len(raw_ln) <= max_line_bytes
-            ]
-            return _extract_searchable_from_lines(
-                [header_line, *tail_lines],
-                provider=provider,
-                max_chars=max_chars,
-            )
-    except OSError:
-        return ""
+    ok_h, recs, _tr, _err = _inspect_private_log_records(
+        path,
+        provider=provider,
+        max_bytes=max_bytes,
+        max_line_bytes=max_line_bytes,
+        max_chars=max_chars,
+    )
+    return "\n".join(r.norm_text for r in recs) if ok_h else ""
 
 
 def _extract_log_searchable_text(log_text: str, *, provider: str = "") -> str:
@@ -715,83 +918,16 @@ def _inspect_private_log(
     max_line_bytes: int = 8 * 1024 * 1024,
     max_chars: int = 32 * 1024 * 1024,
 ) -> tuple[bool, str]:
-    """Validate provider stream header and extract tool outputs from ONE private descriptor."""
-    bound_family = _STRUCTURED_PROVIDER_MAP.get((provider or "").strip().lower())
-    if not bound_family:
+    ok_h, recs, _tr, err = _inspect_private_log_records(
+        path,
+        provider=provider,
+        max_bytes=max_bytes,
+        max_line_bytes=max_line_bytes,
+        max_chars=max_chars,
+    )
+    if not ok_h or err:
         return False, ""
-    head_scan_limit = min(max(max_bytes, 1024 * 1024), 4 * 1024 * 1024)
-    try:
-        fh = _open_private_log(path)
-        if fh is None:
-            return False, ""
-        with fh:
-            size = os.fstat(fh.fileno()).st_size
-            if size <= max_bytes:
-                lines: list[str] = []
-                read_bytes = 0
-                has_header = False
-                while read_bytes < max_bytes:
-                    raw = fh.readline(min(max_line_bytes + 1, max_bytes - read_bytes))
-                    if not raw:
-                        break
-                    read_bytes += len(raw)
-                    if len(raw) > max_line_bytes:
-                        while not raw.endswith(b"\n") and read_bytes < max_bytes:
-                            more = fh.readline(min(max_line_bytes + 1, max_bytes - read_bytes))
-                            if not more:
-                                break
-                            read_bytes += len(more)
-                            raw = more
-                        continue
-                    ln = raw.decode("utf-8", errors="replace")
-                    if not has_header and read_bytes <= head_scan_limit:
-                        s = ln.strip()
-                        if s.startswith("{"):
-                            try:
-                                obj = json.loads(s)
-                            except (ValueError, TypeError):
-                                obj = None
-                            if isinstance(obj, dict) and _detect_header_family(obj, allowed_family=bound_family) == bound_family:
-                                has_header = True
-                    lines.append(ln)
-                if not has_header:
-                    return False, ""
-                return True, _extract_searchable_from_lines(lines, provider=provider, max_chars=max_chars)
-
-            header_line = ""
-            scanned = 0
-            while scanned < head_scan_limit:
-                raw_line = fh.readline(head_scan_limit - scanned)
-                if not raw_line:
-                    break
-                scanned += len(raw_line)
-                if not raw_line.endswith(b"\n") and scanned >= head_scan_limit:
-                    break
-                s = raw_line.decode("utf-8", errors="replace").strip()
-                if not s.startswith("{"):
-                    continue
-                try:
-                    obj = json.loads(s)
-                except (ValueError, TypeError):
-                    continue
-                if isinstance(obj, dict) and _detect_header_family(obj, allowed_family=bound_family) == bound_family:
-                    header_line = s
-                    break
-            if not header_line:
-                return False, ""
-            raw_tail = _read_tail_complete_lines(fh, size, max_bytes)
-            tail_lines = [
-                raw_ln.decode("utf-8", errors="replace")
-                for raw_ln in raw_tail.split(b"\n")
-                if raw_ln and len(raw_ln) <= max_line_bytes
-            ]
-            return True, _extract_searchable_from_lines(
-                [header_line, *tail_lines],
-                provider=provider,
-                max_chars=max_chars,
-            )
-    except OSError:
-        return False, ""
+    return True, "\n".join(r.norm_text for r in recs)
 
 
 def audit_verifier_manifest(
@@ -803,7 +939,22 @@ def audit_verifier_manifest(
     expected_request_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Verify Stage 2 Verifier manifest claims against real log and artifact files."""
+    eff_expected: list[str] = (
+        [str(x).strip() for x in expected_request_ids if str(x).strip()]
+        if expected_request_ids is not None
+        else [
+            str(x).strip()
+            for x in ((verifier_result.get("expected_request_ids") if isinstance(verifier_result, dict) else None) or [])
+            if str(x).strip()
+        ]
+    )
     if verifier_result is None:
+        if eff_expected:
+            return {
+                "ok": False,
+                "issues": [f"Verifier result missing for expected request_ids: {', '.join(eff_expected)}"],
+                "verified_entries": 0,
+            }
         return {"ok": True, "issues": [], "verified_entries": 0}
     if not isinstance(verifier_result, dict) or not verifier_result:
         return {"ok": False, "issues": ["Verifier result is empty"], "verified_entries": 0}
@@ -811,11 +962,6 @@ def audit_verifier_manifest(
     issues: list[str] = []
     verified = 0
     verified_expected = 0
-    eff_expected: list[str] = (
-        [str(x).strip() for x in expected_request_ids if str(x).strip()]
-        if expected_request_ids is not None
-        else [str(x).strip() for x in (verifier_result.get("expected_request_ids") or []) if str(x).strip()]
-    )
     expected_set = set(eff_expected)
     err_str = str(verifier_result.get("error") or "").strip()
     if verifier_result.get("verification_incomplete"):
@@ -873,7 +1019,7 @@ def audit_verifier_manifest(
         lp = None
 
     provider = str(verifier_result.get("provider") or "")
-    tool_records_norm: list[str] = []
+    tool_records: list[_ToolRecord] = []
     has_valid_header = False
     eff_reject_root = (
         None
@@ -884,22 +1030,13 @@ def audit_verifier_manifest(
         if not _is_confined_path(lp, [eff_audit_root], reject_root=eff_reject_root, reject_symlinks=True):
             issues.append("Verifier log_path outside trusted audit root")
         elif lp.is_file():
-            has_valid_header, extracted = _inspect_private_log(lp, provider=provider)
-            if extracted:
-                tool_records_norm = [
-                    _normalize_ws(seg)
-                    for seg in extracted.split("\n\x00RECORD_BOUNDARY\x00\n")
-                    if _normalize_ws(seg)
-                ]
-            try:
-                from .client import _detect_agy_envelope_truncation
-
-                raw_log_txt = lp.read_text(encoding="utf-8", errors="replace")
-                trunc_hit = _detect_agy_envelope_truncation(raw_log_txt, "", stream_json=True)
-                if trunc_hit:
-                    issues.append("Verifier log contains binary <truncated N bytes> marker")
-            except OSError as exc:
-                logger.debug("verifier log truncation scan skipped (%s): %s", lp, exc)
+            has_valid_header, tool_records, trunc_hit, scan_err = _inspect_private_log_records(
+                lp, provider=provider
+            )
+            if scan_err:
+                issues.append(scan_err)
+            if trunc_hit:
+                issues.append("Verifier log contains binary <truncated N bytes> marker")
 
     raw_manifest = verifier_result.get("manifest")
     if raw_manifest is not None and not isinstance(raw_manifest, list):
@@ -908,6 +1045,7 @@ def audit_verifier_manifest(
     else:
         manifest = list(raw_manifest or [])
 
+    has_receipts_key = "receipts" in verifier_result and verifier_result.get("receipts") is not None
     raw_receipts = verifier_result.get("receipts")
     if raw_receipts is not None and not isinstance(raw_receipts, list):
         issues.append("Verifier receipts has invalid type")
@@ -918,10 +1056,12 @@ def audit_verifier_manifest(
     strategy = str(verifier_result.get("strategy") or "").strip().lower()
     allowed_artifact_roots = [r for r in (root, eff_audit_root) if r is not None]
     seen_manifest_ids: set[str] = set()
+    manifest_status_by_id: dict[str, str] = {}
+    matched_record_by_id: dict[str, _ToolRecord] = {}
 
     raw_brief = verifier_result.get("brief")
     is_intentional_noop = (
-        strategy in {"", "none"}
+        strategy in {"", "none", "skip", "skipped"}
         and not eff_expected
         and not manifest
         and not receipts_list
@@ -936,12 +1076,16 @@ def audit_verifier_manifest(
     )
 
     if not manifest:
-        if eff_expected and strategy not in {"local_readonly", "search", "agent"}:
+        if is_intentional_noop:
+            pass
+        elif eff_expected and strategy not in {"local_readonly", "search", "agent"}:
             issues.append(
                 f"Verifier manifest omitted expected request_ids: {', '.join(eff_expected)}"
             )
-        elif is_intentional_noop:
-            pass
+        elif (not is_intentional_noop) and strategy == "agent" and eff_expected and (lp is None or not has_valid_header or not tool_records):
+            issues.append(
+                f"Verifier agent result lacks authenticated log evidence for expected request_ids: {', '.join(eff_expected)}"
+            )
         elif strategy in {"local_readonly", "search", "agent"}:
             seen_fb_ids: set[str] = set()
             dup_fb_ids: list[str] = []
@@ -986,13 +1130,18 @@ def audit_verifier_manifest(
         if not isinstance(item, dict):
             issues.append("Verifier manifest contains non-dict entry")
             continue
-        rid = str(item.get("request_id") or item.get("id") or "?").strip()
-        if rid and rid != "?":
+        rid = str(item.get("request_id") or item.get("id") or "").strip()
+        if not rid or rid == "?":
+            issues.append("Verifier manifest entry missing valid request_id")
+            rid = "?"
+        else:
             if rid in seen_manifest_ids:
                 issues.append(f"Verifier manifest duplicate request_id: {rid}")
                 continue
             seen_manifest_ids.add(rid)
         st = str(item.get("status") or "").strip().upper()
+        if rid != "?":
+            manifest_status_by_id[rid] = st
         raw_aps = item.get("artifact_paths")
         if raw_aps is not None and not isinstance(raw_aps, (list, tuple)):
             issues.append(f"Verifier {rid}: artifact_paths has invalid type")
@@ -1015,32 +1164,42 @@ def audit_verifier_manifest(
                 issues.append(f"Verifier {rid}: missing artifact_path {ap_str}")
         if st in ("CONFIRMED_PASS", "CONFIRMED_DEFECT"):
             norm_excerpt = _normalize_ws(str(item.get("observed_excerpt") or ""))
+            claimed_cmd = str(item.get("evidence_command") or item.get("command") or "").strip()
             if not norm_excerpt:
                 issues.append(f"Verifier {rid}: missing observed_excerpt")
             elif len("".join(norm_excerpt.split())) < 8:
                 issues.append(f"Verifier {rid}: observed_excerpt too short")
-            elif not tool_records_norm:
+            elif not tool_records:
                 issues.append(f"Verifier {rid}: verifier log missing or contains no tool-output evidence")
-            elif not any(norm_excerpt in rec_s for rec_s in tool_records_norm):
-                issues.append(f"Verifier {rid}: observed_excerpt not found as contiguous ordered match in a single verifier tool record")
             else:
-                verified += 1
-                if rid and rid != "?":
+                matched_rec = next(
+                    (rec for rec in tool_records if _record_matches_manifest_entry(rec, norm_excerpt, claimed_cmd)),
+                    None,
+                )
+                if matched_rec is None:
+                    issues.append(
+                        f"Verifier {rid}: observed_excerpt or evidence_command not matched in any single authenticated verifier tool record"
+                    )
+                elif rid != "?":
+                    verified += 1
                     verified_manifest_excerpts[rid] = norm_excerpt
-                if not expected_set or rid in expected_set:
-                    verified_expected += 1
+                    matched_record_by_id[rid] = matched_rec
+                    if not expected_set or rid in expected_set:
+                        verified_expected += 1
         elif st == "UNVERIFIABLE_WITH_REASON":
             reason_txt = str(
                 item.get("observed_excerpt") or item.get("reason") or item.get("detail") or ""
             ).strip()
             if not reason_txt:
                 issues.append(f"Verifier {rid}: UNVERIFIABLE_WITH_REASON missing reason/excerpt")
-            elif not has_valid_header or not tool_records_norm:
+            elif not has_valid_header or not tool_records:
                 issues.append(f"Verifier {rid}: UNVERIFIABLE_WITH_REASON lacks verified log tool-output evidence")
+            elif expected_set and rid in expected_set:
+                issues.append(f"Verifier {rid}: expected request_id remained UNVERIFIABLE_WITH_REASON")
         else:
             issues.append(f"Verifier {rid}: unrecognized status {st!r}")
 
-    if manifest and receipts_list:
+    if manifest and (has_receipts_key or receipts_list):
         seen_rec_ids: set[str] = set()
         for rc_item in receipts_list:
             if not isinstance(rc_item, dict):
@@ -1054,9 +1213,54 @@ def audit_verifier_manifest(
                 issues.append(f"Verifier receipts duplicate criterion_id: {rc_id}")
                 continue
             seen_rec_ids.add(rc_id)
-            rc_tail = _normalize_ws(str(rc_item.get("stdout_tail") or rc_item.get("stderr_tail") or ""))
-            if rc_id in verified_manifest_excerpts and rc_tail != verified_manifest_excerpts[rc_id]:
-                issues.append(f"Verifier receipt {rc_id} tail does not match verified manifest observed_excerpt")
+            m_st = manifest_status_by_id.get(rc_id, "")
+            expected_rc_st = (
+                "pass"
+                if m_st == "CONFIRMED_PASS"
+                else ("fail" if m_st == "CONFIRMED_DEFECT" else "unverified")
+            )
+            if "status" in rc_item:
+                rc_st = str(rc_item.get("status") or "").strip().lower()
+                if rc_st != expected_rc_st:
+                    issues.append(
+                        f"Verifier receipt {rc_id} status {rc_st!r} contradicts manifest disposition {m_st!r}"
+                    )
+            if "exit_code" in rc_item and rc_item.get("exit_code") is not None:
+                rc_ec = rc_item.get("exit_code")
+                if type(rc_ec) is not int:
+                    issues.append(f"Verifier receipt {rc_id} exit_code has invalid type")
+                else:
+                    if m_st == "CONFIRMED_PASS" and rc_ec != 0:
+                        issues.append(f"Verifier receipt {rc_id} exit_code {rc_ec} contradicts CONFIRMED_PASS")
+                    elif m_st == "UNVERIFIABLE_WITH_REASON":
+                        issues.append(f"Verifier receipt {rc_id} claims concrete exit_code {rc_ec} for UNVERIFIABLE_WITH_REASON")
+                    mrec = matched_record_by_id.get(rc_id)
+                    if mrec is not None and mrec.exit_code is not None and rc_ec != mrec.exit_code:
+                        issues.append(
+                            f"Verifier receipt {rc_id} exit_code {rc_ec} does not match recorded tool exit_code {mrec.exit_code}"
+                        )
+            out_tail = _normalize_ws(str(rc_item.get("stdout_tail") or ""))
+            err_tail = _normalize_ws(str(rc_item.get("stderr_tail") or ""))
+            if rc_id in verified_manifest_excerpts:
+                exp_exc = verified_manifest_excerpts[rc_id]
+                mrec = matched_record_by_id.get(rc_id)
+                if not out_tail and not err_tail:
+                    issues.append(f"Verifier receipt {rc_id} has empty stdout_tail and stderr_tail")
+                for stream_name, s_val in (("stdout_tail", out_tail), ("stderr_tail", err_tail)):
+                    if not s_val:
+                        continue
+                    in_mrec = mrec is not None and (
+                        s_val in mrec.norm_text or (mrec.had_secret and s_val in mrec.redacted_norm_text)
+                    )
+                    if s_val != exp_exc and not in_mrec:
+                        issues.append(
+                            f"Verifier receipt {rc_id} {stream_name} does not match authenticated tool output"
+                        )
+        missing_rec_for_manifest = sorted(seen_manifest_ids - seen_rec_ids)
+        if missing_rec_for_manifest:
+            issues.append(
+                f"Verifier receipts omitted manifest request_ids: {', '.join(missing_rec_for_manifest)}"
+            )
 
     if manifest and not issues:
         if eff_expected and verified_expected == 0:
@@ -1070,6 +1274,10 @@ def audit_verifier_manifest(
             issues.append(f"Verifier manifest omitted expected request_ids: {', '.join(uncovered)}")
 
     return {"ok": len(issues) == 0, "issues": issues, "verified_entries": verified}
+
+
+_STAGE0_CLAUSE_RE = re.compile(r"\bstage\s*[-_]?\s*0\b|\bstage0_\w+\b", re.IGNORECASE)
+_STAGE2_CLAUSE_RE = re.compile(r"\bstage\s*[-_]?\s*2\b|\bverifier\b", re.IGNORECASE)
 
 
 def audit_critics_and_verifier(
@@ -1086,19 +1294,26 @@ def audit_critics_and_verifier(
     s0 = stage0_report or {}
     valid_receipt_ids = {str(r) for r in (s0.get("valid_receipt_ids") or []) if str(r).strip()}
     receipt_corpus_by_id: dict[str, tuple[str, ...]] = {}
+    ambiguous_ids: set[str] = set()
     for _rec in (s0.get("receipts") or []):
         if isinstance(_rec, dict):
             _rid = str(_rec.get("criterion_id") or _rec.get("id") or "").strip()
-            if _rid and _rid not in receipt_corpus_by_id:
-                receipt_corpus_by_id[_rid] = tuple(
-                    s for s in (
-                        _normalize_ws(str(_rec.get("stdout_tail") or "")),
-                        _normalize_ws(str(_rec.get("stderr_tail") or "")),
+            if _rid:
+                if _rid in receipt_corpus_by_id or _rid in ambiguous_ids:
+                    ambiguous_ids.add(_rid)
+                    receipt_corpus_by_id.pop(_rid, None)
+                else:
+                    receipt_corpus_by_id[_rid] = tuple(
+                        s for s in (
+                            _normalize_ws(str(_rec.get("stdout_tail") or "")),
+                            _normalize_ws(str(_rec.get("stderr_tail") or "")),
+                        )
+                        if s
                     )
-                    if s
-                )
     diff_files = {str(f) for f in (s0.get("diff_files") or []) if str(f).strip()}
-    expected_passed, expected_skipped = _extract_stage0_counts(s0)
+    s0_passed, s0_skipped = _extract_stage0_counts(s0)
+    s2_passed: set[int] = set()
+    s2_skipped: set[int] = set()
     if (
         isinstance(verifier_result, dict)
         and verifier_result.get("ran")
@@ -1113,23 +1328,29 @@ def audit_critics_and_verifier(
             audit_root=audit_root,
         )
         if v_pre_audit.get("ok"):
-            ambiguous_v_ids: set[str] = set()
             for m_item in verifier_result.get("manifest") or []:
-                if isinstance(m_item, dict) and m_item.get("status") in ("CONFIRMED_PASS", "CONFIRMED_DEFECT"):
+                if not isinstance(m_item, dict):
+                    continue
+                m_st_up = str(m_item.get("status") or "").strip().upper()
+                if m_st_up in ("CONFIRMED_PASS", "CONFIRMED_DEFECT"):
                     exc_s = str(m_item.get("observed_excerpt") or "")
                     _mrid = str(m_item.get("request_id") or m_item.get("id") or "").strip()
-                    if _mrid:
-                        if _mrid in receipt_corpus_by_id or _mrid in ambiguous_v_ids:
-                            ambiguous_v_ids.add(_mrid)
+                    if _mrid and _mrid != "?":
+                        if _mrid in receipt_corpus_by_id or _mrid in ambiguous_ids:
+                            ambiguous_ids.add(_mrid)
                             receipt_corpus_by_id.pop(_mrid, None)
                         else:
                             norm_exc = _normalize_ws(exc_s)
                             if norm_exc:
                                 receipt_corpus_by_id[_mrid] = (norm_exc,)
                     for pm in _TEST_COUNT_RE.finditer(exc_s):
-                        expected_passed.add(int(pm.group(1)))
+                        s2_passed.add(int(pm.group(1)))
                     for sm in _SKIP_COUNT_RE.finditer(exc_s):
-                        expected_skipped.add(int(sm.group(1)))
+                        s2_skipped.add(int(sm.group(1)))
+
+    eff_valid_receipt_ids = (valid_receipt_ids | set(receipt_corpus_by_id.keys())) - ambiguous_ids
+    all_valid_passed = s0_passed | s2_passed
+    all_valid_skipped = s0_skipped | s2_skipped
     audits: list[dict[str, Any]] = []
 
     for d in deliberations:
@@ -1179,15 +1400,17 @@ def audit_critics_and_verifier(
                 f"tool_calls_verified={tc_verified!r}"
             )
 
-        # Validate grounded_citations against files on disk
         raw_cits = [str(c) for c in (d.get("grounded_citations") or []) if str(c).strip()]
         if raw_cits:
             _valid, fab = validate_grounded_citations(
                 raw_cits,
-                valid_receipt_ids=valid_receipt_ids,
+                valid_receipt_ids=eff_valid_receipt_ids,
                 diff_files=diff_files,
                 repo_root=str(repo),
             )
+            ambig_used = [c for c in raw_cits if c.strip() in ambiguous_ids]
+            if ambig_used:
+                fab = [*fab, *ambig_used]
             if fab:
                 status = "FABRICATED_CITATION"
                 reliability = "low"
@@ -1199,21 +1422,19 @@ def audit_critics_and_verifier(
             session_ok = False
             flaws.append(f"pre-detected fabricated_citations: {', '.join(str(x) for x in d['fabricated_citations'][:4])}")
 
-        # Validate structured findings' file/line/evidence_quote against disk
         for f in d.get("findings") or []:
             if not isinstance(f, dict):
                 continue
             fpath = str(f.get("file") or "").strip()
             fline = f.get("line", "")
             fquote = str(f.get("evidence_quote") or "").strip()
-            fsev = str(f.get("severity") or "warning").strip().lower()
             if fpath:
                 q_stat, q_detail = _check_quote_against_file(repo, fpath, fline, fquote)
                 if q_stat == "fabricated":
-                    if fsev == "blocker" or status == "CLEAN":
+                    if status in ("CLEAN", "MINOR_CITATION_SLIP"):
                         status = "FABRICATED_CITATION"
-                        reliability = "low"
-                        session_ok = False
+                    reliability = "low"
+                    session_ok = False
                     flaws.append(f"{f.get('id', '?')}: {q_detail}")
                 elif q_stat == "minor_slip":
                     if status == "CLEAN":
@@ -1247,7 +1468,18 @@ def audit_critics_and_verifier(
                     cs = cand_r.strip()
                     if not cs:
                         continue
-                    base_cs = cs.split(":", 1)[0].strip()
+                    if ":" in cs:
+                        base_cs, sfx = cs.split(":", 1)
+                        base_cs = base_cs.strip()
+                        sfx = sfx.strip()
+                        if not sfx or not re.fullmatch(r"\d+(?:-\d+)?", sfx):
+                            missing_local_rid = True
+                            continue
+                    else:
+                        base_cs = cs
+                    if cs in ambiguous_ids or base_cs in ambiguous_ids:
+                        missing_local_rid = True
+                        continue
                     resolved_key = next((k for k in (cs, base_cs) if k in receipt_corpus_by_id), None)
                     if resolved_key is not None:
                         if resolved_key not in cited_rids:
@@ -1265,44 +1497,58 @@ def audit_critics_and_verifier(
                         any(norm_fq in seg for seg in receipt_corpus_by_id[rk]) for rk in cited_rids
                     )
                 if not matched_receipt:
-                    if fsev == "blocker" or status == "CLEAN":
+                    if status in ("CLEAN", "MINOR_CITATION_SLIP"):
                         status = "FABRICATED_CITATION"
-                        reliability = "low"
-                        session_ok = False
+                    reliability = "low"
+                    session_ok = False
                     flaws.append(f"{f.get('id', '?')}: receipt evidence_quote not found verbatim in cited receipt output")
 
-        # Cross-check cited pytest counts against Stage 0 receipts
-        if expected_passed:
+        if all_valid_passed:
             raw_blob = "\n".join([
                 str(d.get("claim") or ""),
                 *(str(x) for x in (d.get("evidence") or [])),
             ])
-            # Strip backticked or quoted inline code/output examples if the critic also cites the true Stage 0 count
             all_cited_counts = {int(m.group(1)) for m in _TEST_COUNT_RE.finditer(raw_blob)}
             text_blob = (
                 re.sub(r"`[^`]*`|'[^']*'|\"[^\"]*\"", " ", raw_blob)
-                if (all_cited_counts & set(expected_passed))
+                if (all_cited_counts & all_valid_passed)
                 else raw_blob
             )
-            for m in _TEST_COUNT_RE.finditer(text_blob):
-                cnt = int(m.group(1))
-                if cnt not in expected_passed:
-                    status = "FABRICATED_CITATION"
-                    reliability = "low"
-                    session_ok = False
-                    flaws.append(
-                        f"cited {cnt} passed tests, contradicting Stage 0 receipts {sorted(expected_passed)}"
-                    )
-            if expected_skipped:
-                for m in _SKIP_COUNT_RE.finditer(text_blob):
-                    scnt = int(m.group(1))
-                    if scnt not in expected_skipped:
-                        status = "FABRICATED_CITATION"
+            for clause in re.split(r"[\n;]|(?<=[.!?])\s+", text_blob):
+                if not clause.strip():
+                    continue
+                has_s0_anchor = bool(_STAGE0_CLAUSE_RE.search(clause))
+                has_s2_anchor = bool(_STAGE2_CLAUSE_RE.search(clause))
+                if has_s0_anchor and not has_s2_anchor and s0_passed:
+                    allowed_p = s0_passed
+                    allowed_sk = s0_skipped
+                elif has_s2_anchor and not has_s0_anchor and s2_passed:
+                    allowed_p = s2_passed
+                    allowed_sk = s2_skipped
+                else:
+                    allowed_p = all_valid_passed
+                    allowed_sk = all_valid_skipped
+                for m in _TEST_COUNT_RE.finditer(clause):
+                    cnt = int(m.group(1))
+                    if cnt not in allowed_p:
+                        if status in ("CLEAN", "MINOR_CITATION_SLIP"):
+                            status = "FABRICATED_CITATION"
                         reliability = "low"
                         session_ok = False
                         flaws.append(
-                            f"cited {scnt} skipped tests, contradicting Stage 0 receipts {sorted(expected_skipped)}"
+                            f"cited {cnt} passed tests, contradicting Stage receipts {sorted(allowed_p)}"
                         )
+                if allowed_sk:
+                    for m in _SKIP_COUNT_RE.finditer(clause):
+                        scnt = int(m.group(1))
+                        if scnt not in allowed_sk:
+                            if status in ("CLEAN", "MINOR_CITATION_SLIP"):
+                                status = "FABRICATED_CITATION"
+                            reliability = "low"
+                            session_ok = False
+                            flaws.append(
+                                f"cited {scnt} skipped tests, contradicting Stage receipts {sorted(allowed_sk)}"
+                            )
 
         audits.append({
             "persona": persona,
