@@ -379,6 +379,7 @@ async def _run_agent_async(
         _is_truthy_env,
         _resolve_live_agy_command_model,
         _scrubbed_cli_env,
+        _unlink_running_marker,
         _write_running_marker,
     )
     prov_norm = (provider or "").strip().lower()
@@ -396,7 +397,12 @@ async def _run_agent_async(
         elif prov_norm in {"codex", "codex-cli"}:
             exec_cmd = [*exec_cmd[:-1], "-"]
             stdin_payload = raw_prompt.encode("utf-8")
+        else:
+            raise ValueError(
+                f"Verifier provider {provider!r} does not support confined stdin transport for prompts exceeding {_verifier_argv_max_bytes()} UTF-8 bytes"
+            )
 
+    audit_dir.mkdir(parents=True, exist_ok=True)
     run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-verifier-{uuid.uuid4().hex[:8]}"
     log_path = audit_dir / f"run-{run_id}.log"
     cmd_summary = (
@@ -404,18 +410,22 @@ async def _run_agent_async(
         if stdin_payload is not None
         else f"{' '.join(exec_cmd[:-1])} <PROMPT len={len(exec_cmd[-1]) if exec_cmd else 0}>"
     )
+    log_fd = os.open(
+        str(log_path),
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    log_fh = os.fdopen(log_fd, "wb", buffering=0)
     try:
-        log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        log_fh = os.fdopen(log_fd, "wb", buffering=0)
         log_fh.write(
             f"# council VERIFIER run {run_id}\n# command: {cmd_summary}\n# timeout: {timeout}s\n# ---- output ----\n".encode(
                 "utf-8", "replace"
             )
         )
-    except Exception:
-        log_fh = None
+    except BaseException:
+        log_fh.close()
+        raise
 
-    (audit_dir / "_running").mkdir(parents=True, exist_ok=True)
     sub_env = _scrubbed_cli_env(provider)
     marker_cmd = [*exec_cmd, "<stdin>"] if stdin_payload is not None else exec_cmd
     marker = _write_running_marker(
@@ -440,13 +450,11 @@ async def _run_agent_async(
                 stderr=asyncio.subprocess.PIPE,
                 start_new_session=True,
             )
-        except Exception:
-            marker.unlink(missing_ok=True)
-            if log_fh:
-                try:
-                    log_fh.close()
-                except OSError as close_exc:
-                    logging.getLogger(__name__).debug("verifier log_fh close failed: %s", close_exc)
+        except BaseException:
+            try:
+                log_fh.close()
+            except OSError as close_exc:
+                logging.getLogger(__name__).debug("verifier log_fh close failed: %s", close_exc)
             raise
         if run_state is not None:
             run_state.add_child_pid(proc.pid)
@@ -461,17 +469,31 @@ async def _run_agent_async(
                 await proc.wait()
             except Exception as wait_exc:
                 logging.getLogger(__name__).debug("verifier proc.wait failed: %s", wait_exc)
-            if log_fh:
-                try:
-                    log_fh.write(f"\n# ---- TIMEOUT after {timeout}s ----\n".encode("utf-8"))
-                    log_fh.close()
-                except Exception as log_exc:
-                    logging.getLogger(__name__).debug("verifier timeout log write failed: %s", log_exc)
+            try:
+                log_fh.write(f"\n# ---- TIMEOUT after {timeout}s ----\n".encode("utf-8"))
+                log_fh.close()
+            except Exception as log_exc:
+                logging.getLogger(__name__).debug("verifier timeout log write failed: %s", log_exc)
             return "", 124
     finally:
-        marker.unlink(missing_ok=True)
-        if proc is not None and run_state is not None:
-            run_state.discard_child_pid(proc.pid)
+        # Terminate and reap child process group BEFORE retiring tracking or run marker (cancellation-safe).
+        if proc is not None and proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.kill()
+                except OSError as _cleanup_exc:
+                    logger.debug("ignored non-fatal exception: %s", _cleanup_exc)
+            try:
+                await proc.wait()
+            except BaseException as wait_exc:
+                logging.getLogger(__name__).debug("verifier cancel proc.wait warning: %s", wait_exc)
+        try:
+            if proc is not None and run_state is not None:
+                run_state.discard_child_pid(proc.pid)
+        finally:
+            _unlink_running_marker(marker)
     text = (out or b"").decode("utf-8", "replace")
     if log_fh:
         try:
@@ -1490,14 +1512,19 @@ def run_deep_verifier_tmux(
     if raw_max_wall <= 0 and os.environ.get("COUNCIL_ALLOW_UNBOUNDED", "").strip().lower() not in {"1", "true", "yes"}:
         raise ValueError("COUNCIL_VERIFIER_MAX_WALL_S must be > 0 unless COUNCIL_ALLOW_UNBOUNDED=1")
 
-    from .client import _write_running_marker
+    from .client import _unlink_running_marker, _write_running_marker
     from .watchdog import _build_verifier_landlock_ro_preexec
 
     sub_env = _scrubbed_cli_env(eff_provider)
     exec_cmd = list(command)
     stdin_payload: bytes | None = None
     ro_sandbox_wd: str | None = None
-    if eff_provider in {"codex", "codex-cli"} and _linux_bwrap_userns_restricted() and _build_verifier_landlock_ro_preexec(wd) is not None:
+    if eff_provider in {"codex", "codex-cli"} and _linux_bwrap_userns_restricted():
+        # Fail-closed: if Linux bwrap userns is restricted, require kernel Landlock ABI>=3 RO confinement or refuse launch.
+        if _build_verifier_landlock_ro_preexec(wd, exec_path=(exec_cmd[0] if exec_cmd else None)) is None:
+            out["error"] = "Linux userns restricted and kernel Landlock ABI>=3 read-only confinement is unavailable"
+            out["verification_incomplete"] = True
+            return out
         if "--sandbox" in exec_cmd:
             sbx_idx = exec_cmd.index("--sandbox")
             del exec_cmd[sbx_idx : min(len(exec_cmd), sbx_idx + 2)]
@@ -1514,7 +1541,13 @@ def run_deep_verifier_tmux(
         elif eff_provider in {"codex", "codex-cli"} and exec_cmd and exec_cmd[-1] == prompt:
             exec_cmd = [*exec_cmd[:-1], "-"]
             stdin_payload = prompt.encode("utf-8")
-    (audit_dir / "_running").mkdir(parents=True, exist_ok=True)
+        else:
+            out["error"] = (
+                f"Verifier provider {eff_provider!r} does not support confined stdin transport "
+                f"for prompts exceeding {_verifier_argv_max_bytes()} UTF-8 bytes"
+            )
+            out["verification_incomplete"] = True
+            return out
     v_run_id = log_path.stem
     marker_cmd = [*exec_cmd, "<stdin>"] if stdin_payload is not None else exec_cmd
     v_marker = _write_running_marker(
@@ -1539,9 +1572,10 @@ def run_deep_verifier_tmux(
             cancel_check=cancel_check,
             stdin_data=stdin_payload,
             landlock_ro_workdir=ro_sandbox_wd,
+            landlock_provider=eff_provider,
         )
     finally:
-        v_marker.unlink(missing_ok=True)
+        _unlink_running_marker(v_marker)
     out["log_path"] = wres.log_path
     out["watchdog"] = {
         "status": wres.status,

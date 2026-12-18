@@ -10,6 +10,7 @@ verdict matching ``git_state_hash`` in the per-project (or legacy) ``ledger.db``
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
@@ -446,37 +447,110 @@ _SAFE_LEADING_CD_RE = re.compile(
 )
 
 
+def _is_trusted_marker_registry(run_dir: Path, uid: int) -> bool:
+    """Verify run_dir has no symlinked component and trusted ownership/permissions."""
+    try:
+        raw_p = Path(os.path.abspath(os.path.expanduser(str(run_dir))))
+    except OSError:
+        return False
+    cur = Path(raw_p.anchor or "/")
+    for part in raw_p.parts[1:]:
+        cur = cur / part
+        try:
+            lst = os.lstat(str(cur))
+        except OSError:
+            return False
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+            return False
+    # Check leaf (_running), parent (audit), and workspace dir ownership & non-group/world-writability
+    for check_p in (raw_p, raw_p.parent, raw_p.parent.parent):
+        try:
+            cst = os.lstat(str(check_p))
+        except OSError:
+            return False
+        if cst.st_uid not in (uid, 0) or (cst.st_mode & 0o022) != 0:
+            return False
+    return True
+
+
+def _pid_alive_same_uid(pid: int, uid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return False
+    except OSError:
+        return False
+    proc_status = Path(f"/proc/{pid}/status")
+    if proc_status.is_file():
+        try:
+            st = os.stat(f"/proc/{pid}")
+            if st.st_uid != uid:
+                return False
+        except OSError:
+            return False
+    return True
+
+
 def _is_verified_council_subprocess() -> bool:
-    """Verify COUNCIL_SUBPROCESS=1 against an active run marker token in audit/_running."""
+    """Verify COUNCIL_SUBPROCESS=1 against a private 0600 run marker token in trusted audit/_running."""
     if os.environ.get("COUNCIL_SUBPROCESS") != "1":
         return False
     tok = os.environ.get("COUNCIL_SUBPROCESS_TOKEN", "").strip()
     if not tok:
         return False
-    try:
-        from council.paths import get_paths
-
-        run_dir = get_paths().audit_dir / "_running"
-    except Exception:
-        ws_base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.council/workspace")
-        run_dir = Path(ws_base) / "audit" / "_running"
-    if not run_dir.is_dir():
-        return False
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     uid = os.geteuid()
-    try:
-        for idx, mf in enumerate(sorted(run_dir.glob("*.run"))):
-            if idx >= 128:
-                break
+    cand_dirs: list[Path] = []
+    ws_env = os.environ.get("COUNCIL_WORKSPACE", "").strip()
+    if ws_env:
+        # Never call .resolve() or get_paths() when COUNCIL_WORKSPACE is set, so symlinked ancestors fail closed.
+        cand_dirs.append(Path(ws_env).expanduser() / "audit" / "_running")
+    else:
+        src_env = os.environ.get("COUNCIL_SRC", "").strip()
+        if src_env:
+            cand_dirs.append(Path(src_env).expanduser().parent / "workspace" / "audit" / "_running")
+        repo_ws = Path(os.path.abspath(__file__)).parents[5] / "workspace" / "audit" / "_running"
+        if repo_ws not in cand_dirs:
+            cand_dirs.append(repo_ws)
+        home_ws = Path(os.path.expanduser("~/.council/workspace")) / "audit" / "_running"
+        if home_ws not in cand_dirs:
+            cand_dirs.append(home_ws)
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    for run_dir in cand_dirs:
+        if not _is_trusted_marker_registry(run_dir, uid):
+            continue
+        candidates: list[tuple[int, str]] = []
+        try:
+            with os.scandir(str(run_dir)) as it:
+                for entry in it:
+                    if not entry.name.endswith(".run"):
+                        continue
+                    try:
+                        est = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(est.st_mode) or est.st_uid != uid or (est.st_mode & 0o077) != 0:
+                        continue
+                    candidates.append((est.st_mtime_ns, entry.path))
+        except OSError:
+            continue
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for _mtime, mpath in candidates[:4096]:
             try:
-                rfd = os.open(str(mf), open_flags)
+                rfd = os.open(mpath, open_flags)
             except OSError:
                 continue
             try:
                 rst = os.fstat(rfd)
-                if not stat.S_ISREG(rst.st_mode) or rst.st_uid != uid or (rst.st_mode & 0o022) != 0:
+                if (
+                    not stat.S_ISREG(rst.st_mode)
+                    or rst.st_uid != uid
+                    or rst.st_nlink != 1
+                    or (rst.st_mode & 0o077) != 0
+                ):
                     continue
-                txt = os.read(rfd, 8192).decode("utf-8", errors="replace")
+                txt = os.read(rfd, 16384).decode("utf-8", errors="replace")
             except OSError:
                 continue
             finally:
@@ -495,14 +569,8 @@ def _is_verified_council_subprocess() -> bool:
                         m_pid = int(line.split(":", 1)[1].strip())
                     except ValueError:
                         m_pid = 0
-            if m_tok and m_tok == tok and m_pid > 0:
-                try:
-                    os.kill(m_pid, 0)
-                    return True
-                except OSError:
-                    continue
-    except OSError:
-        return False
+            if m_tok and hmac.compare_digest(m_tok, tok) and _pid_alive_same_uid(m_pid, uid):
+                return True
     return False
 
 

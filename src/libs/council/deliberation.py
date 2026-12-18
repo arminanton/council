@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from . import contract, deception, dossier, findings_registry, forensics, ledger, parsing, prompts, slop_scan
-from .client import call_model, reset_backend_circuit_breaker, stateless_scope
+from .client import CouncilQuotaExhaustedError, _cli_command, call_model, reset_backend_circuit_breaker, stateless_scope
 from .config import builder_model_name, load_config, model_family, resolve_budget_profile_models, runtime_provider
 
 _ORIGINAL_CALL_MODEL = call_model
@@ -457,6 +457,11 @@ def _deliberator_output(
         record["confidence"] = 0.0
         record["claim"] = f"{role} pass failed: {str(exc)[:160]}"
         record["error"] = str(exc)
+        record["error_kind"] = (
+            "quota_exhausted"
+            if (isinstance(exc, CouncilQuotaExhaustedError) or isinstance(getattr(exc, "__cause__", None), CouncilQuotaExhaustedError))
+            else "backend_error"
+        )
         record["backend_tokens"] = 0
         return record
     parsed = parsing.extract_json_object(response.text)
@@ -3094,18 +3099,45 @@ def run_council_v2(
             repo_root=env["repo_path"],
         )
 
+    def _canonical_provider_family(p_name: str) -> str:
+        p_low = (p_name or "").strip().lower()
+        return {
+            "agy": "agy",
+            "antigravity": "agy",
+            "codex": "codex",
+            "codex-cli": "codex",
+            "copilot": "copilot",
+            "copilot-cli": "copilot",
+            "claude": "claude",
+            "claude-cli": "claude",
+            "claude-code": "claude",
+            "gemini": "gemini",
+            "gemini-cli": "gemini",
+        }.get(p_low, p_low)
+
+    def _resolve_provider_executable_realpath(p_name: str) -> str | None:
+        try:
+            probe_cmd = _cli_command(p_name.strip().lower(), "default", "probe", stateless=True)
+        except Exception:
+            probe_cmd = [p_name.strip()]
+        if not probe_cmd or not probe_cmd[0]:
+            return None
+        exe = probe_cmd[0]
+        found = shutil.which(exe) or (exe if os.path.isfile(exe) and os.access(exe, os.X_OK) else None)
+        return os.path.realpath(found) if found else None
+
+    raw_wave1_calls = [rec for w in waves for rec in w] if (needs_sharding and waves) else list(deliberations)
     failures = [d for d in deliberations if d.get("error")]
     fb_prov = os.environ.get("COUNCIL_FALLBACK_PROVIDER", "").strip()
+    prim_exe_rp = _resolve_provider_executable_realpath(provider)
+    fb_exe_rp = _resolve_provider_executable_realpath(fb_prov) if fb_prov else None
     if (
-        failures
-        and len(failures) == len(deliberations)
+        raw_wave1_calls
+        and all(rec.get("error_kind") == "quota_exhausted" for rec in raw_wave1_calls)
         and fb_prov
-        and fb_prov.lower() != provider.strip().lower()
-        and shutil.which(fb_prov)
-        and all(
-            ("RESOURCE_EXHAUSTED" in str(d.get("error")) or "Individual quota reached" in str(d.get("error")))
-            for d in failures
-        )
+        and _canonical_provider_family(fb_prov) != _canonical_provider_family(provider)
+        and fb_exe_rp is not None
+        and fb_exe_rp != prim_exe_rp
     ):
         logger.warning("Council v2.0 provider %s hit quota exhaustion; failing over to opt-in %s", provider, fb_prov)
         provider = fb_prov

@@ -40,6 +40,10 @@ def stateless_scope(enabled: bool = True):
 
 from .runstore import CouncilBackendUnavailable, CouncilCancelled, _safe_kill, current_run
 
+
+class CouncilQuotaExhaustedError(RuntimeError):
+    """Raised when a provider CLI exits with a verified rate-limit or quota-exhausted status."""
+
 logger = logging.getLogger(__name__)
 
 
@@ -308,7 +312,7 @@ def _retry_backend_call(fn, *, what: str, cancel_check=None, provider_key: str |
         f"{str(last_exc)[:300]}",
         attempts=attempts_used,
         last_error=str(last_exc),
-    )
+    ) from last_exc
 
 
 
@@ -701,9 +705,28 @@ def _audit_root() -> Path:
 
 
 def _write_private_text(path: Path, text: str) -> None:
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError as _cleanup_exc:
+        logger.debug("ignored non-fatal exception: %s", _cleanup_exc)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(text)
+
+
+def _unlink_running_marker(marker: Path) -> None:
+    """Unlink primary run marker and any canonical workspace mirror without masking caller errors."""
+    try:
+        marker.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.debug("run marker unlink warning (%s): %s", marker, exc)
+    try:
+        canon_mirror = _audit_root() / "_running" / marker.name
+        if canon_mirror != marker:
+            canon_mirror.unlink(missing_ok=True)
+    except Exception as exc:
+        logger.debug("canonical run marker mirror unlink skipped: %s", exc)
 
 
 def _write_running_marker(
@@ -717,20 +740,55 @@ def _write_running_marker(
     *,
     subprocess_token: str = "",
 ) -> Path:
-    marker = audit_dir / "_running" / f"{run_id}.run"
+    run_sub = audit_dir / "_running"
+    run_sub.mkdir(parents=True, exist_ok=True)
+    try:
+        if (run_sub.stat().st_mode & 0o022) != 0:
+            os.chmod(run_sub, 0o700)
+        if (audit_dir.stat().st_mode & 0o022) != 0:
+            os.chmod(audit_dir, 0o700)
+        if (
+            audit_dir.parent.is_dir()
+            and audit_dir.parent.stat().st_uid == os.geteuid()
+            and (audit_dir.parent.stat().st_mode & 0o022) != 0
+        ):
+            os.chmod(audit_dir.parent, audit_dir.parent.stat().st_mode & ~0o022)
+    except OSError as _cleanup_exc:
+        logger.debug("ignored non-fatal exception: %s", _cleanup_exc)
+    marker = run_sub / f"{run_id}.run"
+    cmd_head = " ".join(str(x) for x in cmd[:-1])[:512] if cmd else ""
+    cmd_summary = f"{cmd_head} <PROMPT len={len(str(cmd[-1]))} chars>" if cmd else ""
+    # Place pid and token at the very top of the marker so bounded reads (<8 KB) always capture them.
     lines = [
-        f"run_id: {run_id}",
-        f"provider: {provider}",
-        f"model: {model}",
+        f"run_id: {str(run_id)[:160]}",
         f"pid: {pid}",
-        f"started_at: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
-        f"log: {log_path}",
-        f"command: {f'{chr(32).join(cmd[:-1])} <PROMPT len={len(cmd[-1])} chars>' if cmd else ''}",
     ]
     if subprocess_token:
         lines.append(f"token: {subprocess_token}")
-    lines.append("")
-    _write_private_text(marker, "\n".join(lines))
+    lines.extend([
+        f"provider: {str(provider)[:64]}",
+        f"model: {str(model)[:128]}",
+        f"started_at: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
+        f"log: {str(log_path)[:512]}",
+        f"command: {cmd_summary}",
+        "",
+    ])
+    payload = "\n".join(lines)
+    _write_private_text(marker, payload)
+    if subprocess_token:
+        try:
+            canon_root = _audit_root()
+            if canon_root.resolve() != audit_dir.resolve():
+                canon_sub = canon_root / "_running"
+                canon_sub.mkdir(parents=True, exist_ok=True)
+                try:
+                    if (canon_sub.stat().st_mode & 0o022) != 0:
+                        os.chmod(canon_sub, 0o700)
+                except OSError as _cleanup_exc:
+                    logger.debug("ignored non-fatal exception: %s", _cleanup_exc)
+                _write_private_text(canon_sub / marker.name, payload)
+        except Exception as exc:
+            logger.debug("canonical marker mirror write skipped: %s", exc)
     return marker
 
 
@@ -1214,10 +1272,57 @@ def _resolve_live_agy_command_model(command: list[str]) -> list[str]:
     return out
 
 
+_MODEL_PAYLOAD_SCHEMA_KEYS = frozenset({
+    "claim",
+    "verdict",
+    "findings",
+    "what_evidence_supports",
+    "verification_manifest",
+    "manifest",
+    "independent_findings",
+})
+_ENVELOPE_SIGNAL_KEYS = frozenset({
+    "event",
+    "type",
+    "subtype",
+    "response",
+    "result",
+    "error",
+    "errors",
+    "is_error",
+    "item",
+    "step_update",
+})
+
+
+def _is_pure_model_schema_dict(obj: dict[str, Any]) -> bool:
+    return bool(_MODEL_PAYLOAD_SCHEMA_KEYS.intersection(obj.keys())) and not bool(
+        _ENVELOPE_SIGNAL_KEYS.intersection(obj.keys())
+    )
+
+
+def _dict_has_error_signal(d: dict[str, Any]) -> bool:
+    ev_low = str(d.get("event") or d.get("type") or "").strip().lower()
+    st_low = str(d.get("status") or "").strip().lower()
+    sub_low = str(d.get("subtype") or "").strip().lower()
+    return (
+        bool(d.get("is_error"))
+        or ev_low in {"error", "turn.failed", "item.failed", "run.failed"}
+        or ev_low.endswith((".error", ".failed", "_error"))
+        or st_low in {"error", "failed"}
+        or sub_low.startswith("error")
+        or bool(d.get("error"))
+        or bool(d.get("errors"))
+    )
+
+
 def _strip_model_and_tool_payloads(obj: dict[str, Any]) -> dict[str, Any] | None:
     """Return envelope metadata dict with model/tool response payloads removed, or None to skip line completely."""
+    if _is_pure_model_schema_dict(obj):
+        return None
     ev = str(obj.get("event") or obj.get("type") or "").strip()
-    if ev == "step_update":
+    ev_low = ev.lower()
+    if ev_low == "step_update":
         su = obj.get("step_update")
         if isinstance(su, dict) and str(su.get("step_type") or "").strip().lower() in {
             "agent_response",
@@ -1226,97 +1331,93 @@ def _strip_model_and_tool_payloads(obj: dict[str, Any]) -> dict[str, Any] | None
         }:
             return None
         return obj
-    if ev == "result" or "response" in obj:
-        rm = dict(obj)
-        is_err_env = (
-            bool(rm.get("is_error"))
-            or str(rm.get("status") or "").strip().lower() == "error"
-            or str(rm.get("subtype") or "").strip().lower() in {"error", "error_during_execution"}
+    if ev_low in {"assistant", "content_block_delta", "content_block_start", "user", "tool_result"}:
+        rm_cl = dict(obj)
+        for payload_k in ("message", "delta", "content", "content_block", "tool_use_result", "result"):
+            rm_cl.pop(payload_k, None)
+        return rm_cl
+    if ev_low in {"item.started", "item.updated", "item.completed"} and isinstance(obj.get("item"), dict):
+        rm_cx = dict(obj)
+        icopy = dict(obj["item"])
+        item_t = str(icopy.get("type") or "").strip().lower()
+        item_is_err = (
+            item_t in {"error", "turn.failed"}
+            or str(icopy.get("status") or "").strip().lower() in {"error", "failed"}
+            or bool(icopy.get("error"))
+            or bool(icopy.get("errors"))
         )
+        if not item_is_err:
+            for payload_k in ("text", "aggregated_output", "output", "content", "result", "patch", "changes", "message"):
+                icopy.pop(payload_k, None)
+        rm_cx["item"] = icopy
+        return rm_cx
+    if ev_low == "result" or "response" in obj or "result" in obj:
+        rm = dict(obj)
+        is_err_env = _dict_has_error_signal(rm)
         if isinstance(rm.get("result"), dict):
             rc = dict(rm["result"])
-            rc_is_err = (
-                is_err_env
-                or bool(rc.get("is_error"))
-                or str(rc.get("status") or "").strip().lower() == "error"
-            )
+            rc_is_err = is_err_env or _dict_has_error_signal(rc)
             if not rc_is_err:
-                rc.pop("response", None)
+                for k_drop in ("response", "text", "content", "output", "claim", "findings"):
+                    rc.pop(k_drop, None)
             rm["result"] = rc
-        elif isinstance(rm.get("result"), str) and not is_err_env:
+        elif not is_err_env:
             rm.pop("result", None)
         if not is_err_env:
             rm.pop("response", None)
+            for k_drop in ("claim", "findings", "what_evidence_supports"):
+                rm.pop(k_drop, None)
         return rm
-    if ev in {"item.started", "item.updated", "item.completed"} and isinstance(obj.get("item"), dict):
-        rm_cx = dict(obj)
-        icopy = dict(obj["item"])
-        for payload_k in ("text", "aggregated_output", "output", "content", "result", "patch", "changes"):
-            icopy.pop(payload_k, None)
-        rm_cx["item"] = icopy
-        return rm_cx
-    if ev in {"assistant", "content_block_delta", "content_block_start", "user", "tool_result"}:
-        rm_cl = dict(obj)
-        for payload_k in ("message", "delta", "content", "content_block", "tool_use_result"):
-            rm_cl.pop(payload_k, None)
-        return rm_cl
+    if not _dict_has_error_signal(obj):
+        rm_gen = dict(obj)
+        for k_drop in ("text", "content", "delta", "claim", "findings", "what_evidence_supports"):
+            rm_gen.pop(k_drop, None)
+        return rm_gen
     return obj
 
 
-def _detect_agy_envelope_truncation(raw_text: str, raw_stderr: str, *, stream_json: bool) -> bool:
-    """Detect binary `<truncated N bytes>` markers across CLI transport/envelope metadata (AGY, Codex, Claude, Copilot)."""
+def _detect_agy_envelope_truncation(raw_text: str, raw_stderr: str, *, stream_json: bool = False) -> bool:
+    """Detect binary `<truncated N bytes>` markers across CLI transport/envelope metadata (live & forensic parity)."""
+    del stream_json
     if _BINARY_TRUNC_RE.search(raw_stderr or ""):
         return True
     if not raw_text:
         return False
-    if not stream_json:
-        stripped = raw_text.lstrip()
-        if stripped.startswith("{"):
-            try:
-                obj = json.loads(stripped)
-                if isinstance(obj, dict):
-                    if (
-                        any(k in obj for k in ("claim", "verdict", "findings", "what_evidence_supports"))
-                        and "event" not in obj
-                        and "type" not in obj
-                        and "response" not in obj
-                        and "result" not in obj
-                    ):
-                        return False
-                    meta = _strip_model_and_tool_payloads(obj)
-                    return bool(meta and _BINARY_TRUNC_RE.search(json.dumps(meta, ensure_ascii=False)))
-            except (ValueError, TypeError) as exc:
-                logger.debug("non-stream json truncation check fallback: %s", exc)
-        # For plain-text responses wrapping a JSON block, scan text outside the JSON block
-        first_brace = raw_text.find("{")
-        last_brace = raw_text.rfind("}")
-        if 0 <= first_brace < last_brace:
-            outside = raw_text[:first_brace] + "\n" + raw_text[last_brace + 1 :]
-            return bool(_BINARY_TRUNC_RE.search(outside))
-        return bool(_BINARY_TRUNC_RE.search(raw_text))
-    for ln in raw_text.splitlines():
-        s = ln.strip()
-        if not s or s.startswith("#"):
-            continue
-        if not s.startswith("{"):
-            if _BINARY_TRUNC_RE.search(s):
-                return True
-            continue
-        try:
-            obj = json.loads(s)
-        except (ValueError, TypeError):
-            if _BINARY_TRUNC_RE.search(s):
-                return True
-            continue
-        if not isinstance(obj, dict):
-            continue
-        meta_obj = _strip_model_and_tool_payloads(obj)
-        if meta_obj is None:
-            continue
-        if _BINARY_TRUNC_RE.search(json.dumps(meta_obj, ensure_ascii=False)):
+    main_part = raw_text
+    if "\n# ---- stderr ----\n" in raw_text:
+        main_part, trailing_err = raw_text.split("\n# ---- stderr ----\n", 1)
+        if _BINARY_TRUNC_RE.search(trailing_err):
             return True
+    active_lines = [ln for ln in main_part.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    if not active_lines:
+        return False
+    joined = "\n".join(active_lines)
+    decoder = json.JSONDecoder()
+    pos = 0
+    n = len(joined)
+    while pos < n:
+        brace_idx = joined.find("{", pos)
+        if brace_idx == -1:
+            if _BINARY_TRUNC_RE.search(joined[pos:]):
+                return True
+            break
+        if brace_idx > pos and _BINARY_TRUNC_RE.search(joined[pos:brace_idx]):
+            return True
+        try:
+            obj, end_pos = decoder.raw_decode(joined, brace_idx)
+        except (ValueError, TypeError):
+            next_nl = joined.find("\n", brace_idx)
+            seg_end = n if next_nl == -1 else next_nl
+            if _BINARY_TRUNC_RE.search(joined[brace_idx:seg_end]):
+                return True
+            pos = seg_end + 1
+            continue
+        if isinstance(obj, dict):
+            meta = _strip_model_and_tool_payloads(obj)
+            if meta and _BINARY_TRUNC_RE.search(json.dumps(meta, ensure_ascii=False)):
+                return True
+        pos = end_pos
     return False
-
 
 def _parse_codex_jsonl_stream(raw_text: str) -> tuple[bool, str, int]:
     """Parse `codex exec --json` JSONL output into `(saw_jsonl, response_text, tool_calls)`."""
@@ -1476,6 +1577,10 @@ async def cli_call(
     elif is_codex and len(full_prompt.encode("utf-8")) > _agy_argv_max_bytes() and command and command[-1] == full_prompt:
         command = [*command[:-1], "-"]
         stdin_payload = full_prompt.encode("utf-8")
+    elif len(full_prompt.encode("utf-8")) > _agy_argv_max_bytes() and any(full_prompt == arg for arg in command):
+        raise ValueError(
+            f"Council provider {provider} does not support confined stdin transport for prompts exceeding {_agy_argv_max_bytes()} UTF-8 bytes"
+        )
     if not shutil.which(command[0]):
         raise FileNotFoundError(f"Council provider executable not found for {provider}: {command[0]}")
     # Default: 300s wall-clock cap. Reject <=0 / NaN / Inf unless COUNCIL_ALLOW_UNBOUNDED=1.
@@ -1671,23 +1776,40 @@ async def cli_call(
                         command[0] if command else "",
                     )
             err_dec = bytes(stderr_buf).decode(errors="replace")
-            priority_lines = [
-                ln.strip()[:240]
-                for ln in err_dec.splitlines()
-                if ln.strip()
-                and not ln.lstrip().startswith("[omniglyph]")
-                and (
-                    "AGY_ERROR:" in ln
-                    or "RESOURCE_EXHAUSTED" in ln
-                    or "Individual quota reached" in ln
-                    or ln.lstrip().lower().startswith("error:")
+            # Classify error using ONLY static category strings so raw stderr never enters claims, reports, or SQLite.
+            unquoted_lines: list[str] = []
+            for raw_ln in err_dec.splitlines():
+                s_ln = raw_ln.strip()
+                if not s_ln or s_ln.startswith("[omniglyph]") or s_ln.startswith("{") or s_ln.startswith(">"):
+                    continue
+                unquoted_lines.append(re.sub(r'"[^"]*"|\x27[^\x27]*\x27', " ", s_ln))
+            clean_err = "\n".join(unquoted_lines)
+            clean_low = clean_err.lower()
+            has_perm_cli = any(m in clean_low for m in _NON_TRANSIENT_CLI_MARKERS) or any(
+                k in clean_low for k in ("x509", "certificate verify failed", "unknown_ca", "unable to get local issuer")
+            )
+            is_genuine_quota = (not has_perm_cli) and bool(
+                re.search(
+                    r"\b(?:RESOURCE_EXHAUSTED|Individual quota reached|QUOTA_EXHAUSTED)\b"
+                    r"|(?:error code:\s*429|http\s*429|status[:=\s]+429|too many requests|rate[_\s-]limit(?:ed| exceeded)?)",
+                    clean_err,
+                    re.IGNORECASE,
                 )
-            ]
-            err_head = (" | ".join(priority_lines[-2:]) + " | ") if priority_lines else ""
+            )
+            if is_genuine_quota:
+                raise CouncilQuotaExhaustedError(
+                    f"Council provider {provider} failed with code {rc} "
+                    f"[quota_exhausted: rate limit / error code: 429] (full log: {log_path})"
+                )
+            if has_perm_cli:
+                static_cat = "permanent_cli_error: invalid model or configuration"
+            elif any(m in clean_low for m in _TRANSIENT_ERROR_MARKERS):
+                static_cat = "transient_backend_error: service unavailable"
+            else:
+                static_cat = "provider_exit_nonzero"
             raise RuntimeError(
-                f"Council provider {provider} failed with code {rc}: "
-                f"{err_head}{err_dec[-1500:]} "
-                f"(full log: {log_path})"
+                f"Council provider {provider} failed with code {rc} "
+                f"[{static_cat}] (full log: {log_path})"
             )
         raw_text = bytes(stdout_buf).decode(errors="replace").strip()
         raw_stderr = bytes(stderr_buf).decode(errors="replace")

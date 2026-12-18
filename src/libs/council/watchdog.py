@@ -155,9 +155,18 @@ class _ProgressTracker:
             r"(?:^\s*(?:error|fatal|traceback|exception)\b|\b(?:retrying|retry\s+\d+|attempt\s+\d+\s+failed|connection\s+failed)\b)",
             re.IGNORECASE,
         )
+        _footer_noise_re = re.compile(
+            r"^\s*(?:footer|status|statusbar|clock|uptime|mem|memory|rss|load|heartbeat|tick|frame|refresh|pane|window)\b",
+            re.IGNORECASE,
+        )
+        has_frozen_progress_token = bool(_PROGRESS_TOKEN_RE.search(stripped_for_nums or ""))
+        nonempty_lines = [ln for ln in (stripped_for_nums or "").splitlines() if ln.strip()]
         line_tuples: list[tuple[int, ...]] = []
-        for _ln in (stripped_for_nums or "").splitlines():
-            if _err_loop_re.search(_ln):
+        for _lidx, _ln in enumerate(nonempty_lines):
+            if _err_loop_re.search(_ln) or _footer_noise_re.search(_ln):
+                continue
+            # On multi-line frames with zero log growth and zero CPU growth, ignore trailing footer line numbers
+            if len(nonempty_lines) >= 2 and _lidx == len(nonempty_lines) - 1 and not log_grew and cpu <= self.last_cpu:
                 continue
             _lnums = tuple(int(_m.group(0)) for _m in _STANDALONE_NUM_RE.finditer(_ln))
             if _lnums:
@@ -189,8 +198,11 @@ class _ProgressTracker:
                         self.last_progress = now
                         self.repeat_count = 1
                 else:
+                    # If an explicit _PROGRESS_TOKEN_RE exists ("Step 1 of 10", "20%") and norm_sig did not change,
+                    # the actual work step is frozen; never allow an unlabeled counter/footer to reset stall tracking.
                     numeric_advancing = (
-                        norm_sig != "__SPINNER_ONLY__"
+                        not has_frozen_progress_token
+                        and norm_sig != "__SPINNER_ONLY__"
                         and bool(raw_sig)
                         and raw_sig not in self.seen_raw_sigs
                         and bool(line_tuples)
@@ -620,8 +632,100 @@ def _proc_tree_cpu_ticks(root_pid: int) -> int:
 
 
 
-def _build_verifier_landlock_ro_preexec(ro_workdir: str | Path) -> Callable[[], None] | None:
-    """Build a Linux Landlock preexec_fn enforcing read-only access on ``ro_workdir`` and blocking sensitive home credentials."""
+def _paths_overlap(a: Path, b: Path) -> bool:
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def _allocate_disjoint_verifier_scratch(
+    ro_workdir: str | Path,
+    *,
+    provider: str = "",
+    extra_disallow: list[Path] | None = None,
+) -> Path | None:
+    """Create a private 0o700 scratch dir strictly disjoint from ``ro_workdir`` with isolated ephemeral HOME."""
+    import tempfile
+
+    try:
+        wd_res = Path(ro_workdir).expanduser().resolve()
+    except OSError:
+        return None
+    dev_pts = Path("/dev/pts")
+    if _paths_overlap(wd_res, dev_pts):
+        return None
+    for ex in extra_disallow or []:
+        try:
+            if _paths_overlap(wd_res, ex.resolve()):
+                return None
+        except OSError:
+            return None
+    real_home = Path.home().resolve()
+    cand_roots = [
+        Path("/dev/shm"),
+        Path("/var/tmp"),
+        Path("/tmp"),
+        real_home / ".cache" / "council-vsbx",
+    ]
+    chosen_root: Path | None = None
+    for cand in cand_roots:
+        try:
+            if not cand.exists():
+                cand.mkdir(parents=True, mode=0o700, exist_ok=True)
+            c_res = cand.resolve()
+        except OSError:
+            continue
+        if not os.access(str(c_res), os.W_OK | os.X_OK):
+            continue
+        if _paths_overlap(wd_res, c_res):
+            continue
+        chosen_root = c_res
+        break
+    if chosen_root is None:
+        return None
+    try:
+        scratch = Path(tempfile.mkdtemp(prefix="council-vsbx-", dir=str(chosen_root))).resolve()
+        os.chmod(scratch, 0o700)
+    except OSError:
+        return None
+    if _paths_overlap(wd_res, scratch):
+        shutil.rmtree(scratch, ignore_errors=True)
+        return None
+    ephem_home = scratch / "home"
+    ephem_home.mkdir(mode=0o700, exist_ok=True)
+    prov_low = (provider or "").strip().lower()
+    if prov_low in {"codex", "codex-cli"}:
+        cx_dst = ephem_home / ".codex"
+        cx_dst.mkdir(mode=0o700, exist_ok=True)
+        for fn in ("config.toml", "auth.json", "models_cache.json"):
+            src = real_home / ".codex" / fn
+            try:
+                lst = os.lstat(str(src))
+                if stat.S_ISREG(lst.st_mode):
+                    shutil.copy2(src, cx_dst / fn)
+                    os.chmod(cx_dst / fn, 0o600)
+            except OSError:
+                continue
+        og_dst = ephem_home / ".omniglyph"
+        og_dst.mkdir(mode=0o700, exist_ok=True)
+        for fn in ("warp-ca.pem", "warp-ca-key.pem", "warp-ca-bundle.pem"):
+            src = real_home / ".omniglyph" / fn
+            try:
+                lst = os.lstat(str(src))
+                if stat.S_ISREG(lst.st_mode):
+                    shutil.copy2(src, og_dst / fn)
+                    os.chmod(og_dst / fn, 0o600)
+            except OSError:
+                continue
+    return scratch
+
+
+def _build_verifier_landlock_ro_preexec(
+    ro_workdir: str | Path,
+    *,
+    scratch_dir: str | Path | None = None,
+    extra_rw_inside_workdir: list[str | Path] | None = None,
+    exec_path: str | Path | None = None,
+) -> Callable[[], None] | None:
+    """Build a fail-closed Linux Landlock ABI>=3 preexec_fn enforcing read-only ``ro_workdir`` and zero durable operator-home access."""
     if sys.platform != "linux":
         return None
     import ctypes
@@ -633,8 +737,47 @@ def _build_verifier_landlock_ro_preexec(ro_workdir: str | Path) -> Callable[[], 
     sys_create, sys_add, sys_restrict = 444, 445, 446
     pr_set_no_new_privs = 38
     abi = int(libc.syscall(sys_create, None, 0, 1))
-    if abi < 1:
+    # Require ABI >= 3 so LANDLOCK_ACCESS_FS_TRUNCATE (1 << 14) is always enforced by the kernel.
+    if abi < 3:
         return None
+
+    try:
+        wd_p_res = Path(ro_workdir).expanduser().resolve()
+    except OSError:
+        return None
+    if not wd_p_res.is_dir() or wd_p_res == Path("/"):
+        return None
+    if extra_rw_inside_workdir:
+        return None
+
+    home_res = Path.home().resolve()
+    rw_dirs: list[Path] = [Path("/dev/pts")]
+    if scratch_dir is not None:
+        try:
+            sc_res = Path(scratch_dir).expanduser().resolve()
+        except OSError:
+            return None
+        if not sc_res.is_dir():
+            return None
+        rw_dirs.insert(0, sc_res)
+    else:
+        for cand_tmp in (Path("/dev/shm"), Path("/var/tmp"), Path("/tmp")):
+            try:
+                ct_res = cand_tmp.resolve()
+            except OSError:
+                continue
+            if ct_res.is_dir() and not _paths_overlap(wd_p_res, ct_res):
+                rw_dirs.insert(0, ct_res)
+                break
+
+    # Reject any layout where a writable grant is equal to, ancestor of, or descendant of ro_workdir.
+    for rwp in rw_dirs:
+        try:
+            rwr = rwp.resolve()
+        except OSError:
+            return None
+        if _paths_overlap(wd_p_res, rwr):
+            return None
 
     class _RulesetAttr(ctypes.Structure):
         _fields_ = [("handled_access_fs", ctypes.c_uint64)]
@@ -643,11 +786,10 @@ def _build_verifier_landlock_ro_preexec(ro_workdir: str | Path) -> Callable[[], 
         _pack_ = 1
         _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
 
-    fs_all = (1 << 15) - 1 if abi >= 3 else ((1 << 14) - 1 if abi >= 2 else (1 << 13) - 1)
+    fs_all = (1 << 15) - 1
     fs_ro_dir = 0x0001 | 0x0004 | 0x0008
-    fs_rw_file = 0x0002 | 0x0004 | ((1 << 14) if abi >= 3 else 0)
-    wd_p_res = Path(ro_workdir).expanduser().resolve()
-    home_res = Path.home().resolve()
+    fs_ro_file = 0x0001 | 0x0004
+    fs_rw_file = 0x0002 | 0x0004 | (1 << 14)
     o_path = getattr(os, "O_PATH", 0o10000000)
 
     ro_dirs = [
@@ -662,15 +804,40 @@ def _build_verifier_landlock_ro_preexec(ro_workdir: str | Path) -> Callable[[], 
         home_res / ".rustup",
         home_res / ".cargo",
         home_res / "_",
+        home_res / ".codex" / "packages",
     ]
-    rw_dirs = [
-        Path("/tmp"),
-        Path("/var/tmp"),
-        Path("/dev/shm"),
-        Path("/dev/pts"),
-        home_res / ".codex",
-        home_res / ".omniglyph",
-    ]
+    if exec_path is not None and str(exec_path).strip():
+        raw_exe = str(exec_path).strip()
+        resolved_exe_str = shutil.which(raw_exe) or raw_exe
+        try:
+            exe_res = Path(resolved_exe_str).expanduser().resolve()
+        except OSError:
+            exe_res = None
+        if exe_res is not None and exe_res.is_file():
+            sensitive_home = tuple(
+                home_res / sname
+                for sname in (
+                    ".ssh",
+                    ".aws",
+                    ".gnupg",
+                    ".kube",
+                    ".docker",
+                    ".config",
+                    ".netrc",
+                    ".npmrc",
+                    ".pypirc",
+                    ".git-credentials",
+                    ".codex",
+                    ".omniglyph",
+                    ".claude",
+                    ".gemini",
+                    ".council",
+                )
+            )
+            if not any(_paths_overlap(exe_res, rwp.resolve()) for rwp in rw_dirs) and not any(
+                _paths_overlap(exe_res, sh) for sh in sensitive_home
+            ):
+                ro_dirs.append(exe_res)
     dev_files = ("/dev/null", "/dev/zero", "/dev/urandom", "/dev/random", "/dev/tty", "/dev/ptmx")
 
     def _preexec() -> None:
@@ -688,19 +855,21 @@ def _build_verifier_landlock_ro_preexec(ro_workdir: str | Path) -> Callable[[], 
                 pfd = os.open(sp, o_path)
                 try:
                     st = os.fstat(pfd)
-                    acc = fs_ro_dir if stat.S_ISDIR(st.st_mode) else (0x0001 | 0x0004)
+                    acc = fs_ro_dir if stat.S_ISDIR(st.st_mode) else fs_ro_file
                     pb = _PathBeneathAttr(allowed_access=acc, parent_fd=pfd)
-                    libc.syscall(sys_add, rfd, 1, ctypes.byref(pb), 0)
+                    if int(libc.syscall(sys_add, rfd, 1, ctypes.byref(pb), 0)) != 0:
+                        raise OSError(ctypes.get_errno(), f"landlock_add_rule RO failed: {sp}")
                 finally:
                     os.close(pfd)
             for p in rw_dirs:
                 sp = str(p)
                 if not os.path.exists(sp):
-                    continue
+                    raise OSError(2, f"required Landlock RW path missing: {sp}")
                 pfd = os.open(sp, o_path)
                 try:
                     pb = _PathBeneathAttr(allowed_access=fs_all, parent_fd=pfd)
-                    libc.syscall(sys_add, rfd, 1, ctypes.byref(pb), 0)
+                    if int(libc.syscall(sys_add, rfd, 1, ctypes.byref(pb), 0)) != 0:
+                        raise OSError(ctypes.get_errno(), f"landlock_add_rule RW failed: {sp}")
                 finally:
                     os.close(pfd)
             for dv in dev_files:
@@ -709,7 +878,8 @@ def _build_verifier_landlock_ro_preexec(ro_workdir: str | Path) -> Callable[[], 
                 pfd = os.open(dv, o_path)
                 try:
                     pb = _PathBeneathAttr(allowed_access=fs_rw_file, parent_fd=pfd)
-                    libc.syscall(sys_add, rfd, 1, ctypes.byref(pb), 0)
+                    if int(libc.syscall(sys_add, rfd, 1, ctypes.byref(pb), 0)) != 0:
+                        raise OSError(ctypes.get_errno(), f"landlock_add_rule dev failed: {dv}")
                 finally:
                     os.close(pfd)
             if int(libc.prctl(pr_set_no_new_privs, 1, 0, 0, 0)) != 0:
@@ -736,10 +906,12 @@ def run_with_watchdog(
     cancel_check=None,
     stdin_data: bytes | str | None = None,
     landlock_ro_workdir: str | None = None,
+    landlock_provider: str = "",
 ) -> WatchdogResult:
     """Run ``command`` under an active progress heartbeat watchdog."""
     eff_runner = choose_runner(runner)
-    _ensure_private_dir(log_path.parent)
+    lp = Path(log_path)
+    _ensure_private_dir(lp.parent)
     wd = str(Path(workdir).expanduser().resolve())
     sub_env = dict(os.environ if env is None else env)
     if not str(sub_env.get("PATH", "")).strip():
@@ -757,33 +929,59 @@ def run_with_watchdog(
         if isinstance(stdin_data, str)
         else (bytes(stdin_data) if stdin_data is not None else None)
     )
-    if eff_runner == "tmux":
-        return _run_tmux_watchdog(
+    scratch_dir: Path | None = None
+    if landlock_ro_workdir is not None:
+        scratch_dir = _allocate_disjoint_verifier_scratch(landlock_ro_workdir, provider=landlock_provider)
+        if scratch_dir is None:
+            return WatchdogResult(
+                status="error",
+                exit_code=126,
+                stdout="",
+                log_path=str(lp),
+                duration_s=0.0,
+                runner=eff_runner,
+                stall_reason="Landlock disjoint scratch allocation failed or unsafe overlapping workdir layout",
+            )
+        ephem_home = scratch_dir / "home"
+        sub_env["HOME"] = str(ephem_home)
+        sub_env["TMPDIR"] = str(scratch_dir)
+        sub_env["TEMP"] = str(scratch_dir)
+        sub_env["TMP"] = str(scratch_dir)
+        if (landlock_provider or "").strip().lower() in {"codex", "codex-cli"}:
+            sub_env["CODEX_HOME"] = str(ephem_home / ".codex")
+    try:
+        if eff_runner == "tmux":
+            return _run_tmux_watchdog(
+                command,
+                wd=wd,
+                log_path=lp,
+                session=sess,
+                heartbeat_s=hb,
+                stall_s=stall_limit,
+                max_wall_s=wall_limit,
+                env=sub_env,
+                cancel_check=cancel_check,
+                stdin_bytes=stdin_bytes,
+                landlock_ro_workdir=landlock_ro_workdir,
+                landlock_scratch_dir=str(scratch_dir) if scratch_dir is not None else None,
+            )
+        return _run_subprocess_watchdog(
             command,
             wd=wd,
-            log_path=log_path,
-            session=sess,
+            log_path=lp,
             heartbeat_s=hb,
             stall_s=stall_limit,
             max_wall_s=wall_limit,
             env=sub_env,
+            runner=eff_runner,
             cancel_check=cancel_check,
             stdin_bytes=stdin_bytes,
             landlock_ro_workdir=landlock_ro_workdir,
+            landlock_scratch_dir=str(scratch_dir) if scratch_dir is not None else None,
         )
-    return _run_subprocess_watchdog(
-        command,
-        wd=wd,
-        log_path=log_path,
-        heartbeat_s=hb,
-        stall_s=stall_limit,
-        max_wall_s=wall_limit,
-        env=sub_env,
-        runner=eff_runner,
-        cancel_check=cancel_check,
-        stdin_bytes=stdin_bytes,
-        landlock_ro_workdir=landlock_ro_workdir,
-    )
+    finally:
+        if scratch_dir is not None:
+            shutil.rmtree(scratch_dir, ignore_errors=True)
 
 
 def _run_tmux_watchdog(
@@ -799,20 +997,17 @@ def _run_tmux_watchdog(
     cancel_check=None,
     stdin_bytes: bytes | None = None,
     landlock_ro_workdir: str | None = None,
+    landlock_scratch_dir: str | None = None,
 ) -> WatchdogResult:
     started = time.monotonic()
     token = secrets.token_hex(16)
     rc_token = secrets.token_hex(16)
     rc_file = log_path.with_name(f"{log_path.name}.{rc_token}.rc")
     rc_tmp = log_path.with_name(f"{log_path.name}.{rc_token}.rc.tmp")
+    err_file = log_path.with_name(f"{log_path.name}.{rc_token}.setup_err")
     payload_file = log_path.with_name(f"{log_path.name}.{token}.env.json")
     shim_file = log_path.with_name(f"{log_path.name}.{token}.run.py")
     stdin_file = log_path.with_name(f"{log_path.name}.{token}.stdin")
-    rc_file.unlink(missing_ok=True)
-    rc_tmp.unlink(missing_ok=True)
-    payload_file.unlink(missing_ok=True)
-    shim_file.unlink(missing_ok=True)
-    stdin_file.unlink(missing_ok=True)
     log_path.unlink(missing_ok=True)
     _write_private_file(log_path, "", 0o600)
 
@@ -826,7 +1021,7 @@ def _run_tmux_watchdog(
 
     libs_dir = str(Path(__file__).resolve().parents[1])
     shim_code = "\n".join([
-        "import json, os, subprocess, sys",
+        "import hashlib, json, os, stat, subprocess, sys",
         f"libs_dir = {libs_dir!r}",
         f"p_path = {str(payload_file)!r}",
         f"s_path = {str(shim_file)!r}",
@@ -834,50 +1029,111 @@ def _run_tmux_watchdog(
         f"l_path = {str(log_path)!r}",
         f"r_path = {str(rc_file)!r}",
         f"r_tmp = {str(rc_tmp)!r}",
-        "with open(p_path, 'r', encoding='utf-8') as fh:",
-        "    data = json.load(fh)",
+        f"e_path = {str(err_file)!r}",
+        "setup_err = ''",
         "ifd = None",
+        "data = None",
         "try:",
-        "    if os.path.isfile(i_path):",
-        "        ifd = os.open(i_path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))",
+        "    with open(p_path, 'r', encoding='utf-8') as fh:",
+        "        data = json.load(fh)",
+        "except BaseException as exc:",
+        "    setup_err = 'payload read failed: ' + str(exc)",
         "finally:",
-        "    for fp in (p_path, s_path, i_path):",
+        "    for fp in (p_path, s_path):",
         "        try:",
         "            os.unlink(fp)",
         "        except OSError:",
         "            pass",
-        "cmd = data['cmd']",
-        "cenv = data['env']",
-        "wd = data['wd']",
-        "ro_wd = data.get('ro_wd')",
-        "del data",
+        "req_stdin = bool(data.get('req_stdin')) if isinstance(data, dict) else False",
+        "exp_ino = data.get('stdin_ino') if isinstance(data, dict) else None",
+        "exp_sha = data.get('stdin_sha256') if isinstance(data, dict) else ''",
+        "if req_stdin and not setup_err:",
+        "    try:",
+        "        ifd = os.open(i_path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))",
+        "        ist = os.fstat(ifd)",
+        "        if not stat.S_ISREG(ist.st_mode) or [ist.st_dev, ist.st_ino] != exp_ino:",
+        "            raise OSError('staged stdin identity mismatch')",
+        "        raw_in = b''",
+        "        while True:",
+        "            chk = os.read(ifd, 65536)",
+        "            if not chk:",
+        "                break",
+        "            raw_in += chk",
+        "        if hashlib.sha256(raw_in).hexdigest() != exp_sha:",
+        "            raise OSError('staged stdin digest mismatch')",
+        "        os.lseek(ifd, 0, os.SEEK_SET)",
+        "        os.unlink(i_path)",
+        "    except BaseException as exc:",
+        "        setup_err = 'required stdin staging failed: ' + str(exc)",
+        "        try:",
+        "            os.truncate(i_path, 0)",
+        "        except OSError:",
+        "            pass",
+        "        try:",
+        "            os.unlink(i_path)",
+        "        except OSError:",
+        "            pass",
+        "        if ifd is not None:",
+        "            try:",
+        "                os.close(ifd)",
+        "            except OSError:",
+        "                pass",
+        "            ifd = None",
+        "else:",
+        "    try:",
+        "        if req_stdin:",
+        "            os.unlink(i_path)",
+        "    except OSError:",
+        "        pass",
         "ll_fn = None",
-        "if ro_wd:",
+        "if not setup_err and isinstance(data, dict) and data.get('ro_wd') is not None:",
         "    if libs_dir not in sys.path:",
         "        sys.path.insert(0, libs_dir)",
         "    from council.watchdog import _build_verifier_landlock_ro_preexec",
-        "    ll_fn = _build_verifier_landlock_ro_preexec(ro_wd)",
+        "    _exe0 = data['cmd'][0] if data.get('cmd') else None",
+        "    ll_fn = _build_verifier_landlock_ro_preexec(data['ro_wd'], scratch_dir=data.get('ro_scratch'), exec_path=_exe0)",
+        "    if ll_fn is None:",
+        "        setup_err = 'Landlock read-only confinement unavailable at tmux launch boundary'",
         "try:",
-        "    os.chdir(wd)",
+        "    lfd = os.open(l_path, os.O_WRONLY | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0))",
         "except OSError:",
+        "    lfd = os.open(l_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0), 0o600)",
+        "if setup_err or not isinstance(data, dict):",
         "    if ifd is not None:",
-        "        os.close(ifd)",
-        "    rc = 127",
-        "else:",
-        "    try:",
-        "        lfd = os.open(l_path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)",
-        "    except OSError:",
-        "        lfd = os.open(l_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)",
-        "    try:",
-        "        proc = subprocess.Popen(cmd, env=cenv, stdin=(ifd if ifd is not None else subprocess.DEVNULL), stdout=lfd, stderr=subprocess.STDOUT, preexec_fn=ll_fn)",
-        "    except OSError as exc:",
         "        try:",
-        "            os.write(lfd, ('watchdog exec error: ' + str(exc) + chr(10)).encode('utf-8', errors='replace'))",
+        "            os.close(ifd)",
+        "        except OSError:",
+        "            pass",
+        "    msg = setup_err or 'invalid watchdog payload'",
+        "    try:",
+        "        os.write(lfd, ('watchdog setup error: ' + msg + chr(10)).encode('utf-8', errors='replace'))",
+        "        efd = os.open(e_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0), 0o600)",
+        "        os.write(efd, msg.encode('utf-8', errors='replace'))",
+        "        os.close(efd)",
+        "    except OSError:",
+        "        pass",
+        "    os.close(lfd)",
+        "    rc = 126",
+        "else:",
+        "    cmd = data['cmd']",
+        "    cenv = data['env']",
+        "    wd = data['wd']",
+        "    del data",
+        "    try:",
+        "        os.chdir(wd)",
+        "        proc = subprocess.Popen(cmd, env=cenv, stdin=(ifd if ifd is not None else subprocess.DEVNULL), stdout=lfd, stderr=subprocess.STDOUT, preexec_fn=ll_fn)",
+        "    except BaseException as exc:",
+        "        msg = 'watchdog exec error: ' + str(exc)",
+        "        try:",
+        "            os.write(lfd, (msg + chr(10)).encode('utf-8', errors='replace'))",
+        "            efd = os.open(e_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0), 0o600)",
+        "            os.write(efd, msg.encode('utf-8', errors='replace'))",
+        "            os.close(efd)",
         "        finally:",
         "            os.close(lfd)",
         "            if ifd is not None:",
         "                os.close(ifd)",
-        "        rc = 127",
+        "        rc = 126",
         "    else:",
         "        os.close(lfd)",
         "        if ifd is not None:",
@@ -889,7 +1145,7 @@ def _run_tmux_watchdog(
         "        os.unlink(rp)",
         "    except OSError:",
         "        pass",
-        "rfd = os.open(r_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)",
+        "rfd = os.open(r_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)",
         "with os.fdopen(rfd, 'w', encoding='utf-8') as rfh:",
         "    rfh.write(str(rc) + chr(10))",
         "os.replace(r_tmp, r_path)",
@@ -904,24 +1160,48 @@ def _run_tmux_watchdog(
     pane_start_time: int | None = None
     session_started = False
     kill_tree_needed = False
+    created_payload = False
+    created_shim = False
+    created_stdin = False
     try:
-        # Store cmd/env in an atomic 0o600 payload file and immediately unlink both
-        # payload and shim inside the Python exec shim before spawning the target
-        # command, avoiding .run.sh TOCTOU windows and /proc/<pid>/cmdline secrets.
-        _write_private_file(
-            payload_file,
-            json.dumps({"cmd": list(command), "env": clean_env, "wd": wd, "ro_wd": landlock_ro_workdir}),
-            0o600,
-        )
+        stdin_ino: list[int] | None = None
+        stdin_sha = ""
         if stdin_bytes is not None:
-            sfd = os.open(str(stdin_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            import hashlib as _hl
+
+            sfd = os.open(str(stdin_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            created_stdin = True
             try:
+                sst = os.fstat(sfd)
+                stdin_ino = [sst.st_dev, sst.st_ino]
+                stdin_sha = _hl.sha256(stdin_bytes).hexdigest()
                 with os.fdopen(sfd, "wb") as sfh:
                     sfh.write(stdin_bytes)
             except BaseException:
+                try:
+                    os.truncate(str(stdin_file), 0)
+                except OSError as _cleanup_exc:
+                    logger.debug("ignored non-fatal exception: %s", _cleanup_exc)
                 stdin_file.unlink(missing_ok=True)
+                created_stdin = False
                 raise
+        _write_private_file(
+            payload_file,
+            json.dumps({
+                "cmd": list(command),
+                "env": clean_env,
+                "wd": wd,
+                "ro_wd": landlock_ro_workdir,
+                "ro_scratch": landlock_scratch_dir,
+                "req_stdin": stdin_bytes is not None,
+                "stdin_ino": stdin_ino,
+                "stdin_sha256": stdin_sha,
+            }),
+            0o600,
+        )
+        created_payload = True
         _write_private_file(shim_file, shim_code, 0o600)
+        created_shim = True
 
         new_sess = subprocess.run(
             [
@@ -943,9 +1223,19 @@ def _run_tmux_watchdog(
             check=False,
         )
         if new_sess.returncode != 0:
-            payload_file.unlink(missing_ok=True)
-            shim_file.unlink(missing_ok=True)
-            stdin_file.unlink(missing_ok=True)
+            if created_payload:
+                payload_file.unlink(missing_ok=True)
+                created_payload = False
+            if created_shim:
+                shim_file.unlink(missing_ok=True)
+                created_shim = False
+            if created_stdin:
+                try:
+                    os.truncate(str(stdin_file), 0)
+                except OSError as _cleanup_exc:
+                    logger.debug("ignored non-fatal exception: %s", _cleanup_exc)
+                stdin_file.unlink(missing_ok=True)
+                created_stdin = False
             return _run_subprocess_watchdog(
                 command,
                 wd=wd,
@@ -958,6 +1248,7 @@ def _run_tmux_watchdog(
                 cancel_check=cancel_check,
                 stdin_bytes=stdin_bytes,
                 landlock_ro_workdir=landlock_ro_workdir,
+                landlock_scratch_dir=landlock_scratch_dir,
             )
 
         session_started = True
@@ -994,6 +1285,22 @@ def _run_tmux_watchdog(
                 pane_tail = _tmux_capture_pane(session, 200, socket_name=sock)
                 if not pane_tail.strip():
                     pane_tail = "\n".join(stdout.splitlines()[-200:])
+                if err_file.is_file():
+                    try:
+                        setup_msg = err_file.read_text(encoding="utf-8", errors="replace").strip()[:200]
+                    except OSError:
+                        setup_msg = "tmux watchdog setup/exec error"
+                    return WatchdogResult(
+                        status="error",
+                        exit_code=rc,
+                        stdout=stdout,
+                        log_path=str(log_path),
+                        pane_tail=pane_tail,
+                        duration_s=round(time.monotonic() - started, 3),
+                        heartbeats=heartbeats,
+                        runner="tmux",
+                        stall_reason=setup_msg or "tmux watchdog setup/exec error",
+                    )
                 return WatchdogResult(
                     status="completed" if rc == 0 else "failed",
                     exit_code=rc,
@@ -1106,11 +1413,19 @@ def _run_tmux_watchdog(
             _tmux_kill_session(session, socket_name=sock)
         if auto_sock:
             _tmux_kill_server(auto_sock)
-        payload_file.unlink(missing_ok=True)
-        shim_file.unlink(missing_ok=True)
-        stdin_file.unlink(missing_ok=True)
+        if created_payload:
+            payload_file.unlink(missing_ok=True)
+        if created_shim:
+            shim_file.unlink(missing_ok=True)
+        if created_stdin:
+            try:
+                os.truncate(str(stdin_file), 0)
+            except OSError as _cleanup_exc:
+                logger.debug("ignored non-fatal exception: %s", _cleanup_exc)
+            stdin_file.unlink(missing_ok=True)
         rc_file.unlink(missing_ok=True)
         rc_tmp.unlink(missing_ok=True)
+        err_file.unlink(missing_ok=True)
 
 
 def _run_subprocess_watchdog(
@@ -1126,6 +1441,7 @@ def _run_subprocess_watchdog(
     cancel_check=None,
     stdin_bytes: bytes | None = None,
     landlock_ro_workdir: str | None = None,
+    landlock_scratch_dir: str | None = None,
 ) -> WatchdogResult:
     started = time.monotonic()
     log_path.unlink(missing_ok=True)
@@ -1133,22 +1449,61 @@ def _run_subprocess_watchdog(
     fh = os.fdopen(fd, "wb", buffering=0)
     sub_env = dict(env)
     sub_env.setdefault("PYTHONUNBUFFERED", "1")
-    ll_fn = _build_verifier_landlock_ro_preexec(landlock_ro_workdir) if landlock_ro_workdir else None
+    ll_fn: Callable[[], None] | None = None
+    if landlock_ro_workdir is not None:
+        ll_fn = _build_verifier_landlock_ro_preexec(
+            landlock_ro_workdir,
+            scratch_dir=landlock_scratch_dir,
+            exec_path=(command[0] if command else None),
+        )
+        if ll_fn is None:
+            fh.close()
+            return WatchdogResult(
+                status="error",
+                exit_code=126,
+                stdout="",
+                log_path=str(log_path),
+                duration_s=round(time.monotonic() - started, 3),
+                runner=runner,
+                stall_reason="Landlock read-only confinement unavailable at subprocess launch boundary",
+            )
     ifd: int | None = None
     if stdin_bytes is not None:
         in_tmp = log_path.with_name(f"{log_path.name}.{secrets.token_hex(8)}.stdin")
+        created_in_tmp = False
         try:
-            sfd = os.open(str(in_tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            sfd = os.open(str(in_tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            created_in_tmp = True
+            wst = os.fstat(sfd)
             with os.fdopen(sfd, "wb") as sfh:
                 sfh.write(stdin_bytes)
             ifd = os.open(str(in_tmp), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            rst = os.fstat(ifd)
+            if not stat.S_ISREG(rst.st_mode) or (rst.st_dev, rst.st_ino) != (wst.st_dev, wst.st_ino):
+                raise OSError("reopened stdin inode mismatch")
+            os.unlink(str(in_tmp))
+            created_in_tmp = False
         except BaseException:
-            fh.close()
             if ifd is not None:
-                os.close(ifd)
+                try:
+                    os.close(ifd)
+                except OSError as _cleanup_exc:
+                    logger.debug("ignored non-fatal exception: %s", _cleanup_exc)
+                ifd = None
+            if created_in_tmp:
+                try:
+                    os.truncate(str(in_tmp), 0)
+                except OSError as _cleanup_exc:
+                    logger.debug("ignored non-fatal exception: %s", _cleanup_exc)
+                try:
+                    in_tmp.unlink(missing_ok=True)
+                except OSError as _cleanup_exc:
+                    logger.debug("ignored non-fatal exception: %s", _cleanup_exc)
+            try:
+                fh.close()
+            except OSError as _cleanup_exc:
+                logger.debug("ignored non-fatal exception: %s", _cleanup_exc)
             raise
-        finally:
-            in_tmp.unlink(missing_ok=True)
     try:
         proc = subprocess.Popen(
             command,
