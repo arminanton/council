@@ -222,7 +222,15 @@ def canonicalize_verification_requests(deliberations: list[dict[str, Any]]) -> l
             if rid:
                 explicit_ids.add(rid)
             rec: dict[str, Any] | None = None
+            req_fals_l = re.sub(r"\s+", " ", req["falsifies"]).strip().lower()
             for cand in by_instr.get(norm_instr, ()):
+                if rid and cand["request_ids"] and rid not in cand["request_ids"]:
+                    continue
+                if not rid and cand["request_ids"]:
+                    continue
+                cand_fals_l = re.sub(r"\s+", " ", str(cand.get("falsifies") or "")).strip().lower()
+                if cand_fals_l and req_fals_l and cand_fals_l != req_fals_l:
+                    continue
                 cand_target_l = cand["target"].strip().lower()
                 same_explicit_id = bool(rid and rid in cand["request_ids"])
                 if cand_target_l != req_target_l and not (same_explicit_id and (not cand_target_l or not req_target_l)):

@@ -24,7 +24,7 @@ list_active() {
   for marker in "${RUN_DIR}"/*.run; do
     found=1
     echo "── $(basename "${marker}" .run) ─────────────────────"
-    cat "${marker}"
+    grep -v '^token:' "${marker}" || true
     echo
   done
   if [ $found -eq 0 ]; then
@@ -68,7 +68,7 @@ if [ -n "${1:-}" ]; then
   fi
   log=$(grep '^log: ' "${marker}" | sed 's/^log: //')
   echo "── attaching to $(basename "${marker}" .run) ──"
-  cat "${marker}"; echo
+  grep -v '^token:' "${marker}" || true; echo
   exec tail -n +1 -F "${log}"
 fi
 

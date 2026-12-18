@@ -43,6 +43,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import logging
 import os
 import re
@@ -128,10 +129,11 @@ def choose_strategy(provider: str | None, *, workdir: str | None = None) -> str:
 
 
 def _verifier_timeout() -> float:
-    try:
-        return max(10.0, float(os.environ.get("COUNCIL_VERIFIER_TIMEOUT", "180")))
-    except (TypeError, ValueError):
-        return 180.0
+    raw_s = os.environ.get("COUNCIL_VERIFIER_TIMEOUT", "180").strip()
+    val = float(raw_s)
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError("COUNCIL_VERIFIER_TIMEOUT must be a positive finite number")
+    return max(1.0, val)
 
 
 def _bounded_tool_allowlist() -> str:
@@ -269,27 +271,65 @@ def _redact_sensitive_excerpt(text: str, limit: int = 500) -> str:
     return scrubbed[-limit:]
 
 
+def _ancestors_are_trusted(target: Path, uid: int) -> bool:
+    """Walk from / without following symlinks; return True only when every existing ancestor is an owned non-writable dir."""
+    raw_s = os.path.abspath(os.path.expanduser(str(target)))
+    parts = [p for p in raw_s.split(os.sep) if p and p != "."]
+    cur = Path(os.sep)
+    total = len(parts)
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        try:
+            st = os.lstat(str(cur))
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            logger.debug("ancestor lstat failed (%s): %s", cur, exc)
+            return False
+        if os.path.islink(str(cur)) or not os.path.isdir(str(cur)):
+            return False
+        if idx >= max(0, total - 3):
+            if st.st_uid not in (uid, 0):
+                return False
+            if (st.st_mode & 0o022) != 0 and not (idx == max(0, total - 3) and (st.st_mode & 0o1000) != 0):
+                return False
+    return True
+
+
+def _resolve_projected(cand: Path) -> Path:
+    anc = cand
+    rel_parts: list[str] = []
+    while not anc.exists() and anc.parent != anc:
+        rel_parts.append(anc.name)
+        anc = anc.parent
+    base_res = anc.resolve()
+    for p in reversed(rel_parts):
+        base_res = base_res / p
+    return base_res
+
+
 def _init_private_workspace_root(ws_base: Path) -> None:
-    """Create missing private owned components down to ws_base with 0700 without altering modes of pre-existing directories."""
+    """Create missing private owned components down to ws_base with 0700 ONLY after full root-to-leaf ancestor validation."""
     uid = os.geteuid()
+    if not _ancestors_are_trusted(ws_base, uid):
+        return
     missing: list[Path] = []
-    cur = ws_base
+    cur = Path(os.path.abspath(os.path.expanduser(str(ws_base))))
     while True:
-        is_missing = False
         try:
             st = os.lstat(str(cur))
             if os.path.islink(str(cur)) or not os.path.isdir(str(cur)) or st.st_uid not in (uid, 0):
                 return
+            if (st.st_mode & 0o022) != 0 and not (st.st_mode & 0o1000):
+                return
             break
         except FileNotFoundError:
-            is_missing = True
-        except OSError:
-            return
-        if is_missing:
             missing.append(cur)
             if cur.parent == cur:
                 return
             cur = cur.parent
+        except OSError:
+            return
     for d_create in reversed(missing):
         try:
             os.mkdir(str(d_create), 0o700)
@@ -302,7 +342,7 @@ def _prepare_verifier_audit_dir(
     audit_dir: str | Path | None,
     ro_workdir: str | Path | None,
 ) -> tuple[Path, str]:
-    """Return (un-resolved absolute Path preserving symlinks for O_NOFOLLOW, overlap_error)."""
+    """Return (un-resolved absolute Path preserving symlinks for O_NOFOLLOW, overlap_error) without mutating rejected paths."""
     from .watchdog import _paths_overlap
 
     wd_res: Path | None = None
@@ -317,7 +357,7 @@ def _prepare_verifier_audit_dir(
         cand = Path(raw_exp)
         if wd_res is not None:
             try:
-                cand_res = cand.resolve()
+                cand_res = _resolve_projected(cand)
             except OSError:
                 return cand, "unable to resolve explicit verifier audit_dir"
             if _paths_overlap(wd_res, cand) or _paths_overlap(wd_res, cand_res):
@@ -329,20 +369,20 @@ def _prepare_verifier_audit_dir(
     def_cand = ws_base / "audit"
     if wd_res is not None:
         try:
-            def_res = def_cand.resolve()
+            def_res = _resolve_projected(def_cand)
             overlaps = _paths_overlap(wd_res, def_cand) or _paths_overlap(wd_res, def_res)
         except OSError:
             overlaps = True
         if overlaps:
             fb_ws = Path(os.path.abspath(os.path.expanduser("~/.gemini/council")))
-            _init_private_workspace_root(fb_ws)
             fallback = fb_ws / "audit"
             try:
-                fb_res = fallback.resolve()
+                fb_res = _resolve_projected(fallback)
             except OSError:
                 return fallback, "unable to resolve fallback verifier audit_dir"
             if _paths_overlap(wd_res, fallback) or _paths_overlap(wd_res, fb_res):
                 return fallback, "fallback audit_dir overlaps read-only Landlock workdir"
+            _init_private_workspace_root(fb_ws)
             return fallback, ""
     _init_private_workspace_root(ws_base)
     return def_cand, ""
@@ -464,6 +504,7 @@ async def _run_agent_async(
     provider: str | None = None,
     workdir: str | None = None,
     run_state=None,
+    capture_meta: dict[str, Any] | None = None,
 ) -> tuple[str, int]:
     """Run the verifier subprocess with a hard deadline + validated audit log + Landlock RO confinement."""
     import shutil as _sh_mod
@@ -479,8 +520,6 @@ async def _run_agent_async(
         _write_running_marker,
     )
     from .watchdog import (
-        _allocate_disjoint_verifier_scratch,
-        _build_verifier_landlock_ro_preexec,
         _resolve_operator_home,
     )
 
@@ -489,66 +528,105 @@ async def _run_agent_async(
     if prov_norm in {"agy", "antigravity"}:
         exec_cmd = _resolve_live_agy_command_model(exec_cmd)
 
+    from .watchdog import _resolve_child_executable, _stage_ephemeral_live_codex_vault, _wipe_ephemeral_codex_vault
+
+    if not math.isfinite(float(timeout)) or float(timeout) <= 0:
+        raise ValueError("verifier timeout must be a positive finite number")
+
+    def _write_all_bytes(fh_obj: Any, payload_b: bytes) -> None:
+        mv = memoryview(payload_b)
+        off = 0
+        while off < len(mv):
+            nw = fh_obj.write(bytes(mv[off:]))
+            if nw is None:
+                break
+            if int(nw) <= 0:
+                raise OSError("short write to verifier audit log")
+            off += int(nw)
+
     ll_preexec = None
     scratch_dir: Path | None = None
+    cx_vault: Path | None = None
+    marker: Path | None = None
+    log_fd: int = -1
+    log_fh = None
+    proc = None
+    out_buf = bytearray()
+    err_buf = bytearray()
+    max_capture_bytes = 16 * 1024 * 1024
     sub_env = _scrubbed_cli_env(provider)
     eff_wd = str(Path(workdir or os.getcwd()).expanduser().resolve())
 
-    if prov_norm in {"codex", "codex-cli"} and _linux_bwrap_userns_restricted():
-        exe_base = os.path.basename(exec_cmd[0]).lower() if exec_cmd else ""
-        if "codex" in exe_base:
-            if "--sandbox" in exec_cmd:
-                s_i = exec_cmd.index("--sandbox")
-                del exec_cmd[s_i : min(len(exec_cmd), s_i + 2)]
-            if "--dangerously-bypass-approvals-and-sandbox" not in exec_cmd:
-                ins_i = 2 if len(exec_cmd) >= 2 and exec_cmd[1] == "exec" else 1
-                exec_cmd.insert(ins_i, "--dangerously-bypass-approvals-and-sandbox")
-        scratch_dir = _allocate_disjoint_verifier_scratch(eff_wd, provider=prov_norm)
-        if scratch_dir is None:
-            raise RuntimeError("Landlock disjoint scratch allocation failed for codex verifier")
-        ll_preexec = _build_verifier_landlock_ro_preexec(
-            eff_wd,
-            scratch_dir=scratch_dir,
-            exec_path=(exec_cmd[0] if exec_cmd else None),
-        )
-        if ll_preexec is None:
-            _sh_mod.rmtree(scratch_dir, ignore_errors=True)
-            raise RuntimeError("Linux Landlock ABI>=3 read-only confinement unavailable for codex verifier")
-        pw_h = _resolve_operator_home()
-        if (pw_h / ".rustup").is_dir():
-            sub_env.setdefault("RUSTUP_HOME", str(pw_h / ".rustup"))
-        ephem_home = scratch_dir / "home"
-        sub_env["HOME"] = str(ephem_home)
-        sub_env["TMPDIR"] = str(scratch_dir)
-        sub_env["TMUX_TMPDIR"] = str(scratch_dir)
-        sub_env["CODEX_HOME"] = str(ephem_home / ".codex")
-
-    stdin_payload: bytes | None = None
-    if exec_cmd and len(exec_cmd[-1].encode("utf-8")) > _verifier_argv_max_bytes():
-        raw_prompt = exec_cmd[-1]
-        if prov_norm in {"agy", "antigravity"} and len(exec_cmd) >= 2 and exec_cmd[-2] == "-p":
-            exec_cmd = [*exec_cmd[:-2], "--input-format", "stream-json"]
-            stdin_payload = (
-                json.dumps({"event": "user", "message": {"content": raw_prompt}}, ensure_ascii=False) + "\n"
-            ).encode("utf-8")
-        elif prov_norm in {"codex", "codex-cli"}:
-            exec_cmd = [*exec_cmd[:-1], "-"]
-            stdin_payload = raw_prompt.encode("utf-8")
-        else:
-            if scratch_dir is not None:
-                _sh_mod.rmtree(scratch_dir, ignore_errors=True)
-                if scratch_dir.exists():
-                    raise RuntimeError('Landlock scratch directory cleanup failed')
-            raise ValueError(
-                f"Verifier provider {provider!r} does not support confined stdin transport for prompts exceeding {_verifier_argv_max_bytes()} UTF-8 bytes"
-            )
-
-    run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-verifier-{uuid.uuid4().hex[:8]}"
-    log_name = f"run-{run_id}.log"
-    log_path = audit_dir / log_name
-    marker_cmd = [*exec_cmd, "<stdin>"] if stdin_payload is not None else exec_cmd
-
     try:
+        if prov_norm in {"codex", "codex-cli"} and _linux_bwrap_userns_restricted():
+            exe_base = os.path.basename(exec_cmd[0]).lower() if exec_cmd else ""
+            if "codex" in exe_base:
+                if "--sandbox" in exec_cmd:
+                    s_i = exec_cmd.index("--sandbox")
+                    del exec_cmd[s_i : min(len(exec_cmd), s_i + 2)]
+                if "--dangerously-bypass-approvals-and-sandbox" not in exec_cmd:
+                    ins_i = 2 if len(exec_cmd) >= 2 and exec_cmd[1] == "exec" else 1
+                    exec_cmd.insert(ins_i, "--dangerously-bypass-approvals-and-sandbox")
+            from . import watchdog as _wd_mod
+
+            scratch_dir = _wd_mod._allocate_disjoint_verifier_scratch(eff_wd, provider=prov_norm)
+            if scratch_dir is None:
+                raise RuntimeError("Landlock disjoint scratch allocation failed for codex verifier")
+            pw_h = _resolve_operator_home()
+            extra_bins = [str(b) for b in (pw_h / ".local" / "bin", pw_h / ".cargo" / "bin") if b.is_dir()]
+            cur_p_parts = [p for p in sub_env.get("PATH", "").split(os.pathsep) if p]
+            for eb in extra_bins:
+                if eb not in cur_p_parts:
+                    cur_p_parts.append(eb)
+            sub_env["PATH"] = os.pathsep.join(cur_p_parts)
+            if (pw_h / ".rustup").is_dir():
+                sub_env.setdefault("RUSTUP_HOME", str(pw_h / ".rustup"))
+            res_exe0 = _resolve_child_executable(
+                exec_cmd[0] if exec_cmd else None,
+                child_path_env=sub_env["PATH"],
+                child_cwd=eff_wd,
+            )
+            if res_exe0 is not None and exec_cmd:
+                exec_cmd[0] = str(res_exe0)
+            ll_preexec = _wd_mod._build_verifier_landlock_ro_preexec(
+                eff_wd,
+                scratch_dir=scratch_dir,
+                exec_path=(exec_cmd[0] if exec_cmd else None),
+                child_path_env=sub_env["PATH"],
+                child_cwd=eff_wd,
+            )
+            if ll_preexec is None:
+                raise RuntimeError("Linux Landlock ABI>=3 read-only confinement unavailable for codex verifier")
+            ephem_home = scratch_dir / "home"
+            sub_env["HOME"] = str(ephem_home)
+            sub_env["TMPDIR"] = str(scratch_dir)
+            sub_env["TMUX_TMPDIR"] = str(scratch_dir)
+            cx_vault = _stage_ephemeral_live_codex_vault(scratch_dir, res_exe0)
+            sub_env["CODEX_HOME"] = str(cx_vault if cx_vault is not None else (ephem_home / ".codex"))
+
+        stdin_payload: bytes | None = None
+        if exec_cmd and len(exec_cmd[-1].encode("utf-8")) > _verifier_argv_max_bytes():
+            raw_prompt = exec_cmd[-1]
+            if prov_norm in {"agy", "antigravity"} and len(exec_cmd) >= 2 and exec_cmd[-2] == "-p":
+                exec_cmd = [*exec_cmd[:-2], "--input-format", "stream-json"]
+                stdin_payload = (
+                    json.dumps({"event": "user", "message": {"content": raw_prompt}}, ensure_ascii=False) + "\n"
+                ).encode("utf-8")
+            elif prov_norm in {"codex", "codex-cli"}:
+                exec_cmd = [*exec_cmd[:-1], "-"]
+                stdin_payload = raw_prompt.encode("utf-8")
+            else:
+                raise ValueError(
+                    f"Verifier provider {provider!r} does not support confined stdin transport for prompts exceeding {_verifier_argv_max_bytes()} UTF-8 bytes"
+                )
+
+        run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-verifier-{uuid.uuid4().hex[:8]}"
+        log_name = f"run-{run_id}.log"
+        log_path = audit_dir / log_name
+        if capture_meta is not None:
+            capture_meta["log_path"] = str(log_path)
+        marker_cmd = [*exec_cmd, "<stdin>"] if stdin_payload is not None else exec_cmd
+
         marker = _write_running_marker(
             audit_dir,
             run_id,
@@ -559,52 +637,35 @@ async def _run_agent_async(
             os.getpid(),
             subprocess_token=sub_env.get("COUNCIL_SUBPROCESS_TOKEN", ""),
         )
-    except BaseException:
-        if scratch_dir is not None:
-            _sh_mod.rmtree(scratch_dir, ignore_errors=True)
-            if scratch_dir.exists():
-                raise RuntimeError('Landlock scratch directory cleanup failed')
-        raise
 
-    aud_fd = _open_trusted_dir_nofollow(audit_dir, os.geteuid(), repair_mode=True)
-    if aud_fd is None:
-        _unlink_running_marker(marker)
-        if scratch_dir is not None:
-            _sh_mod.rmtree(scratch_dir, ignore_errors=True)
-            if scratch_dir.exists():
-                raise RuntimeError('Landlock scratch directory cleanup failed')
-        raise PermissionError(f"Untrusted verifier audit directory: {audit_dir}")
-    try:
-        log_fd = os.open(
-            log_name,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-            0o600,
-            dir_fd=aud_fd,
+        aud_fd = _open_trusted_dir_nofollow(audit_dir, os.geteuid(), repair_mode=True)
+        if aud_fd is None:
+            raise PermissionError(f"Untrusted verifier audit directory: {audit_dir}")
+        try:
+            log_fd = os.open(
+                log_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=aud_fd,
+            )
+        finally:
+            os.close(aud_fd)
+
+        os.fchmod(log_fd, 0o600)
+        log_fh = os.fdopen(log_fd, "wb", buffering=0)
+        log_fd = -1
+
+        from .client import _redact_cmd_for_audit
+
+        cmd_summary = _redact_cmd_for_audit(
+            list(exec_cmd),
+            stream_stdin_len=(len(stdin_payload) if stdin_payload is not None else None),
         )
-    except BaseException:
-        os.close(aud_fd)
-        _unlink_running_marker(marker)
-        if scratch_dir is not None:
-            _sh_mod.rmtree(scratch_dir, ignore_errors=True)
-            if scratch_dir.exists():
-                raise RuntimeError('Landlock scratch directory cleanup failed')
-        raise
-    os.close(aud_fd)
-
-    cmd_summary = (
-        f"{' '.join(exec_cmd)} <STDIN>"
-        if stdin_payload is not None
-        else f"{' '.join(exec_cmd[:-1])} <PROMPT len={len(exec_cmd[-1]) if exec_cmd else 0}>"
-    )
-    log_fh = os.fdopen(log_fd, "wb", buffering=0)
-    proc = None
-    out = b""
-    err = b""
-    try:
-        log_fh.write(
+        _write_all_bytes(
+            log_fh,
             f"# council VERIFIER run {run_id}\n# command: {cmd_summary}\n# timeout: {timeout}s\n# ---- output ----\n".encode(
                 "utf-8", "replace"
-            )
+            ),
         )
         proc = await asyncio.create_subprocess_exec(
             *exec_cmd,
@@ -618,100 +679,203 @@ async def _run_agent_async(
         )
         if run_state is not None:
             run_state.add_child_pid(proc.pid)
-        try:
-            out, err = await asyncio.wait_for(proc.communicate(stdin_payload), timeout=timeout)
-        except asyncio.TimeoutError:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                proc.kill()
-            try:
-                await proc.wait()
-            except Exception as wait_exc:
-                logger.debug("verifier proc.wait failed: %s", wait_exc)
-            log_fh.write(f"\n# ---- TIMEOUT after {timeout}s ----\n".encode("utf-8"))
-            log_fh.close()
-            return "", 124
 
-        if out:
-            log_fh.write(out)
-        if err:
-            log_fh.write(b"\n# ---- stderr ----\n" + err)
-        log_fh.close()
-    finally:
-        if proc is not None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                if proc.returncode is None:
+        async def _read_bounded(stream: Any, buf: bytearray, wipe_on_start: bool = False) -> None:
+            nonlocal cx_vault
+            if stream is None:
+                return
+            while True:
+                chunk = await stream.read(16384)
+                if not chunk:
+                    break
+                if wipe_on_start and cx_vault is not None and b"thread.started" in chunk:
+                    _wipe_ephemeral_codex_vault(cx_vault)
+                    cx_vault = None
+                rem = max_capture_bytes - len(buf)
+                if rem > 0:
+                    buf.extend(chunk[:rem])
+
+        async def _feed_and_wait() -> None:
+            assert proc is not None
+            if getattr(proc, "stdout", None) is None and hasattr(proc, "communicate"):
+                c_out, c_err = await proc.communicate(stdin_payload)
+                if c_out:
+                    out_buf.extend(c_out[:max_capture_bytes])
+                if c_err:
+                    err_buf.extend(c_err[:max_capture_bytes])
+                return
+            p_stdin = getattr(proc, "stdin", None)
+            if stdin_payload is not None and p_stdin is not None:
+                try:
+                    p_stdin.write(stdin_payload)
+                    await p_stdin.drain()
+                except (BrokenPipeError, ConnectionResetError, OSError) as _va_exc:
+                    logger.debug("verifier handled non-fatal exception: %s", _va_exc)
+                finally:
                     try:
-                        proc.kill()
-                    except OSError as _pk_exc:
-                        logger.debug("proc.kill skipped: %s", _pk_exc)
+                        p_stdin.close()
+                    except OSError as _va_exc:
+                        logger.debug("verifier handled non-fatal exception: %s", _va_exc)
+            await asyncio.gather(
+                _read_bounded(proc.stdout, out_buf, wipe_on_start=True),
+                _read_bounded(proc.stderr, err_buf, wipe_on_start=False),
+            )
+            await proc.wait()
+
+        timed_out = False
+        try:
+            await asyncio.wait_for(_feed_and_wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            timed_out = True
             if proc.returncode is None:
                 try:
-                    os.waitpid(proc.pid, 0)
-                except OSError:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
                     try:
-                        await proc.wait()
-                    except BaseException as _pw_exc:
-                        logger.debug("proc.wait skipped: %s", _pw_exc)
+                        proc.kill()
+                    except OSError as _va_exc:
+                        logger.debug("verifier handled non-fatal exception: %s", _va_exc)
+                try:
+                    await proc.wait()
+                except Exception as wait_exc:
+                    logger.debug("verifier proc.wait failed: %s", wait_exc)
+
+        if out_buf:
+            _write_all_bytes(log_fh, bytes(out_buf))
+        if err_buf:
+            _write_all_bytes(log_fh, b"\n# ---- stderr ----\n" + bytes(err_buf))
+        if timed_out:
+            _write_all_bytes(log_fh, f"\n# ---- TIMEOUT after {timeout}s ----\n".encode("utf-8"))
+        log_fh.close()
+        raw_out_s = bytes(out_buf).decode("utf-8", "replace")
+        raw_err_s = bytes(err_buf).decode("utf-8", "replace")
+        if capture_meta is not None:
+            capture_meta["raw_stdout"] = raw_out_s
+            capture_meta["raw_stderr"] = raw_err_s
+        if timed_out:
+            return raw_out_s, 124
+    finally:
+        _wipe_ephemeral_codex_vault(cx_vault)
+        if proc is not None and proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.kill()
+                except OSError as _pk_exc:
+                    logger.debug("proc.kill skipped: %s", _pk_exc)
+            try:
+                await proc.wait()
+            except BaseException:
+                try:
+                    os.waitpid(proc.pid, 0)
+                except OSError as _pw_exc:
+                    logger.debug("proc.wait skipped: %s", _pw_exc)
         try:
             if proc is not None and run_state is not None:
                 run_state.discard_child_pid(proc.pid)
         finally:
-            if not log_fh.closed:
+            if log_fd >= 0:
+                try:
+                    os.close(log_fd)
+                except OSError as _va_exc:
+                    logger.debug("verifier handled non-fatal exception: %s", _va_exc)
+            if log_fh is not None and not log_fh.closed:
                 try:
                     log_fh.close()
                 except OSError as _lfc_exc:
                     logger.debug("verifier log_fh fallback close warning: %s", _lfc_exc)
-            _unlink_running_marker(marker)
+            if marker is not None:
+                _unlink_running_marker(marker)
             if scratch_dir is not None:
                 _sh_mod.rmtree(scratch_dir, ignore_errors=True)
                 if scratch_dir.exists():
-                    raise RuntimeError('Landlock scratch directory cleanup failed')
+                    raise RuntimeError("Landlock scratch directory cleanup failed")
 
-    text = (out or b"").decode("utf-8", "replace")
+    text = bytes(out_buf).decode("utf-8", "replace")
     if prov_norm in {"agy", "antigravity"} and not _is_truthy_env("COUNCIL_KEEP_AGY_SESSIONS"):
         _, ephem_cid = _extract_agy_json_response(text)
         if ephem_cid:
             await asyncio.to_thread(_delete_ephemeral_agy_conversation, ephem_cid, command[0] if command else "")
     return text, proc.returncode if proc.returncode is not None else 0
 
+
+def _coerce_finding_list(data: Any) -> list[dict[str, Any]]:
+    if not isinstance(data, list):
+        return []
+    out: list[dict[str, Any]] = []
+    allowed_st = {"pass", "fail", "unverified"}
+    for it in data:
+        if not isinstance(it, dict):
+            return []
+        if not (it.get("label") or it.get("detail")):
+            return []
+        st_v = str(it.get("status", "unverified")).strip().lower()[:20]
+        if "status" in it and st_v not in allowed_st:
+            return []
+        out.append({
+            "label": _redact_sensitive_excerpt(str(it.get("label", "")), 200),
+            "status": st_v if st_v in allowed_st else "unverified",
+            "detail": _redact_sensitive_excerpt(str(it.get("detail", "")), 1500),
+            "command": _redact_sensitive_excerpt(it["command"], 400) if isinstance(it.get("command"), str) else "",
+        })
+    return out
+
+
 def _parse_findings(text: str) -> list[dict[str, Any]]:
-    """Extract the JSON findings array from the verifier's output (tolerant)."""
+    """Extract a single unambiguous JSON findings array using json.JSONDecoder (safe on brackets in strings)."""
     if not text:
         return []
-    # Find the first '[' ... matching ']' that parses as a list of dicts.
-    start = text.find("[")
-    while start != -1:
-        depth = 0
-        for i in range(start, len(text)):
-            c = text[i]
-            if c == "[":
-                depth += 1
-            elif c == "]":
-                depth -= 1
-                if depth == 0:
-                    chunk = text[start:i + 1]
-                    try:
-                        data = json.loads(chunk)
-                        if isinstance(data, list):
-                            out = []
-                            for it in data:
-                                if isinstance(it, dict) and (it.get("label") or it.get("detail")):
-                                    out.append({
-                                        "label": str(it.get("label", ""))[:200],
-                                        "status": str(it.get("status", "unverified")).strip().lower()[:20],
-                                        "detail": str(it.get("detail", ""))[:1500],
-                                        "command": str(it.get("command", ""))[:400],
-                                    })
-                            if out:
-                                return out
-                    except Exception:
-                        pass
-                    break
-        start = text.find("[", start + 1)
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        stripped = re.sub(r"^```[A-Za-z0-9_-]*\n?", "", stripped)
+        stripped = re.sub(r"\n?```\s*$", "", stripped).strip()
+    try:
+        direct = json.loads(stripped)
+        coerced_direct = _coerce_finding_list(direct)
+        if coerced_direct:
+            return coerced_direct
+        if isinstance(direct, dict) and isinstance(direct.get("findings"), list):
+            coerced_obj = _coerce_finding_list(direct["findings"])
+            if coerced_obj:
+                return coerced_obj
+    except (ValueError, TypeError) as _va_exc:
+        logger.debug("verifier handled non-fatal exception: %s", _va_exc)
+
+    decoder = json.JSONDecoder()
+    candidates: list[list[dict[str, Any]]] = []
+    in_str = False
+    esc = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "[":
+            try:
+                parsed, end_idx = decoder.raw_decode(text, i)
+                coerced = _coerce_finding_list(parsed)
+                if coerced:
+                    candidates.append(coerced)
+                    i = end_idx
+                    continue
+            except (ValueError, TypeError) as _va_exc:
+                logger.debug("verifier handled non-fatal exception: %s", _va_exc)
+        i += 1
+    if len(candidates) == 1:
+        return candidates[0]
     return []
 
 
@@ -1246,13 +1410,27 @@ def run_verification(
         _attribute_findings(out, attributed)
         return out
 
-    command = _agent_command(provider, model, _verifier_prompt(question, brief, context))
+    short_expected_ids: list[str] = []
+    prompt_brief: list[str] = []
+    for a_entry in attributed:
+        raw_r = str(a_entry.get("request_id") or "").strip()
+        r_list = [str(x).strip() for x in (a_entry.get("request_ids") or []) if str(x).strip()]
+        if raw_r or r_list or "verification_request" in (a_entry.get("kinds") or []):
+            eid = raw_r or (r_list[0] if r_list else "")
+            if eid and eid not in short_expected_ids:
+                short_expected_ids.append(eid)
+            prompt_brief.append(f"[{eid}] {a_entry['item']}" if eid else a_entry["item"])
+        else:
+            prompt_brief.append(a_entry["item"])
+    if short_expected_ids:
+        result["expected_request_ids"] = list(short_expected_ids)
+
+    command = _agent_command(provider, model, _verifier_prompt(question, prompt_brief, context))
     if not command or not shutil.which(command[0]):
         if workdir and os.path.isdir(workdir):
             result["strategy"] = "local_readonly"
             out = _run_local_readonly_verification(question, brief, context, workdir, result)
         else:
-            # Fall back to universal web-search verification rather than skip.
             result["strategy"] = "search"
             out = _run_search_verification(question, brief, result)
         _attribute_findings(out, attributed)
@@ -1269,7 +1447,7 @@ def run_verification(
         result["error"] = overlap_err
         result["verification_incomplete"] = True
         return result
-    from .client import _open_trusted_dir_nofollow
+    from .client import _detect_agy_envelope_truncation, _open_trusted_dir_nofollow
 
     t_fd = _open_trusted_dir_nofollow(eff_audit_dir / "_running", os.geteuid(), repair_mode=True)
     if t_fd is None:
@@ -1281,6 +1459,7 @@ def run_verification(
 
     timeout = _verifier_timeout()
     active_run = current_run()
+    cap_meta: dict[str, Any] = {}
     try:
         def _fn() -> tuple[str, int]:
             return asyncio.run(
@@ -1291,6 +1470,7 @@ def run_verification(
                     provider=provider,
                     workdir=eff_workdir_1,
                     run_state=active_run,
+                    capture_meta=cap_meta,
                 )
             )
         text, rc = _run_in_thread(_fn, cancel_check=cancel_check) if cancel_check is not None else _run_in_thread(_fn)
@@ -1301,13 +1481,70 @@ def run_verification(
         result["verification_incomplete"] = True
         result["receipts"] = [{
             "criterion_id": "verifier_agent",
-            "command": " ".join(command[:3]),
+            "command": _redact_sensitive_excerpt(" ".join(command[:3]), 200),
             "status": "error",
             "exit_code": 1,
             "stderr_tail": result["error"],
         }]
         return result
-    if provider.strip().lower() in {"agy", "antigravity"}:
+
+    raw_stream_out = str(cap_meta.get("raw_stdout") if "raw_stdout" in cap_meta else (text or ""))
+    raw_stream_err = str(cap_meta.get("raw_stderr") or "")
+    if cap_meta.get("log_path"):
+        result["log_path"] = cap_meta["log_path"]
+
+    prov_low_s = provider.strip().lower()
+    saw_structured_stream = False
+    observed_tool_runs: list[tuple[str, int | None]] = []
+    if prov_low_s in {"codex", "codex-cli"}:
+        for sln in raw_stream_out.splitlines():
+            ss = sln.strip()
+            if not ss.startswith("{"):
+                continue
+            try:
+                sobj = json.loads(ss)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(sobj, dict):
+                continue
+            sev = str(sobj.get("type") or "")
+            if sev in {"thread.started", "turn.started", "turn.completed", "item.started", "item.completed", "error"}:
+                saw_structured_stream = True
+            if sev == "item.completed" and isinstance(sobj.get("item"), dict):
+                sit = sobj["item"]
+                if str(sit.get("type") or "") in {"command_execution", "mcp_tool_call"}:
+                    scmd = str(sit.get("command") or sit.get("name") or "").strip()
+                    raw_ec = sit.get("exit_code")
+                    obs_ec = raw_ec if type(raw_ec) is int else None
+                    observed_tool_runs.append((scmd, obs_ec))
+    elif prov_low_s in {"agy", "antigravity"}:
+        for sln in raw_stream_out.splitlines():
+            ss = sln.strip()
+            if not ss.startswith("{"):
+                continue
+            try:
+                sobj = json.loads(ss)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(sobj, dict):
+                continue
+            if sobj.get("event") in {"init", "step_update", "result", "done"}:
+                saw_structured_stream = True
+            if sobj.get("event") == "step_update" and isinstance(sobj.get("step_update"), dict):
+                su = sobj["step_update"]
+                if str(su.get("step_type") or "") == "tool":
+                    st_u = str(su.get("state") or "").strip().upper()
+                    if st_u in {"COMPLETED", "DONE", "SUCCESS", "SUCCEEDED", "FINISHED", "OK", "ERROR", "FAILED"}:
+                        ti = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+                        raw_ti_cmd = str(ti.get("command") or "").strip()
+                        scmd = raw_ti_cmd if raw_ti_cmd else f"__agy_tool__:{str(su.get('tool_name') or 'tool').strip()}"
+                        raw_ec = ti.get("exit_code")
+                        obs_ec = raw_ec if type(raw_ec) is int else (0 if st_u not in {"ERROR", "FAILED"} else 1)
+                        observed_tool_runs.append((scmd, obs_ec))
+
+    stream_truncated = _detect_agy_envelope_truncation(raw_stream_out, raw_stream_err, stream_json=saw_structured_stream)
+
+    if prov_low_s in {"agy", "antigravity"}:
         from .client import (
             _delete_ephemeral_agy_conversation,
             _extract_agy_json_response,
@@ -1318,76 +1555,166 @@ def run_verification(
         if ephem_cid and not _is_truthy_env("COUNCIL_KEEP_AGY_SESSIONS"):
             _delete_ephemeral_agy_conversation(ephem_cid, command[0])
         text = extracted_text
-    elif provider.strip().lower() in {"codex", "codex-cli"}:
+    elif prov_low_s in {"codex", "codex-cli"}:
         text = _extract_codex_json_response(text)
 
     if rc == 124:
+        diag_to = _redact_sensitive_excerpt(raw_stream_err or text or f"verifier timed out after {timeout:.0f}s", 500)
         result["error"] = f"verifier timed out after {timeout:.0f}s"
         result["verification_incomplete"] = True
         result["receipts"] = [{
             "criterion_id": "verifier_agent",
-            "command": " ".join(command[:3]),
+            "command": _redact_sensitive_excerpt(" ".join(command[:3]), 200),
             "status": "timeout",
             "exit_code": 124,
-            "stderr_tail": result["error"],
+            "stderr_tail": diag_to,
         }]
         return result
     if rc != 0:
-        result["error"] = f"verifier exited with code {rc}"
+        diag_err = _redact_sensitive_excerpt((raw_stream_err + "\n" + (text or "")).strip() or f"verifier exited with code {rc}", 500)
+        result["error"] = _redact_sensitive_excerpt(f"verifier exited with code {rc}: {diag_err}", 300)
         result["verification_incomplete"] = True
         result["ran"] = False
         result["receipts"] = [{
             "criterion_id": "verifier_agent",
-            "command": " ".join(command[:3]),
+            "command": _redact_sensitive_excerpt(" ".join(command[:3]), 200),
             "status": "error",
             "exit_code": rc,
-            "stderr_tail": _redact_sensitive_excerpt(text or str(result["error"]), 500),
+            "stderr_tail": diag_err,
         }]
         return result
+
+    if stream_truncated:
+        result["verification_incomplete"] = True
+        result["error"] = "Verifier output contains binary <truncated N bytes> transport truncation marker"
+
     findings = _parse_findings(text)
     if not findings:
-        result["error"] = "verifier returned no parseable findings"
+        result["error"] = result.get("error") or "verifier returned no parseable findings"
         result["verification_incomplete"] = True
         result["ran"] = False
         result["receipts"] = [{
             "criterion_id": "verifier_agent",
-            "command": " ".join(command[:3]),
+            "command": _redact_sensitive_excerpt(" ".join(command[:3]), 200),
             "status": "error",
             "exit_code": 1,
-            "stderr_tail": _redact_sensitive_excerpt(text or str(result["error"]), 500),
+            "stderr_tail": _redact_sensitive_excerpt((raw_stream_err + "\n" + (text or "")).strip() or str(result["error"]), 500),
         }]
         return result
     if len(findings) < len(attributed):
         result["verification_incomplete"] = True
-        result["error"] = f"verifier returned {len(findings)} finding(s) for {len(attributed)} requested check(s)"
+        if not result.get("error"):
+            result["error"] = f"verifier returned {len(findings)} finding(s) for {len(attributed)} requested check(s)"
+
     receipts = []
     saw_command_backed = False
-    for f in findings:
+    seen_labels: set[str] = set()
+    used_obs_indices: set[int] = set()
+    credited_expected: set[str] = set()
+    item_to_eid: dict[str, str] = {}
+    for a_ent in attributed:
+        r0 = str(a_ent.get("request_id") or ((a_ent.get("request_ids") or [""])[0])).strip()
+        if r0:
+            item_to_eid[a_ent["item"].strip().lower()[:80]] = r0
+            item_to_eid[r0.lower()] = r0
+
+    for idx_f, f in enumerate(findings):
+        raw_lbl = _redact_sensitive_excerpt(str(f.get("label", "")).strip(), 200)
+        f["label"] = raw_lbl
+        mapped_id = ""
+        lbl_low = raw_lbl.lower()
+        if lbl_low.startswith("[") and "]" in lbl_low:
+            tag_cand = raw_lbl[1 : raw_lbl.index("]")].strip()
+            if tag_cand in short_expected_ids:
+                mapped_id = tag_cand
+        if not mapped_id and raw_lbl in short_expected_ids:
+            mapped_id = raw_lbl
+        if not mapped_id:
+            for k_it, v_eid in item_to_eid.items():
+                if k_it and (lbl_low == k_it or k_it in lbl_low or lbl_low in k_it):
+                    mapped_id = v_eid
+                    break
+        if not mapped_id and len(short_expected_ids) == 1 and len(findings) == 1:
+            mapped_id = short_expected_ids[0]
+
+        crit_id = mapped_id or raw_lbl or f"check_{idx_f + 1}"
+        if crit_id in seen_labels:
+            result["verification_incomplete"] = True
+            if not result.get("error"):
+                result["error"] = f"verifier returned duplicate check disposition for {crit_id}"
+        seen_labels.add(crit_id)
+
         st = str(f.get("status", "unverified")).strip().lower()
-        cmd_s = str(f.get("command", "")).strip()
-        if st == "pass" and not cmd_s:
-            st = "unverified"
-            f["status"] = "unverified"
-        if cmd_s:
-            saw_command_backed = True
+        cmd_s = _redact_sensitive_excerpt(str(f.get("command", "")).strip(), 400)
+        f["command"] = cmd_s
+        rec_exit: int | None = None
+
+        if not isinstance(cmd_s, str) or not cmd_s:
+            if st in {"pass", "fail"}:
+                st = "unverified"
+                f["status"] = "unverified"
+        elif saw_structured_stream:
+            # Bind execution fields strictly to engine-observed completed command executions
+            matched_run: tuple[str, int | None] | None = None
+            for idx_obs, (o_cmd, o_ec) in enumerate(observed_tool_runs):
+                if idx_obs in used_obs_indices or not o_cmd:
+                    continue
+                if cmd_s == o_cmd or cmd_s in o_cmd or o_cmd.startswith("__agy_tool__:"):
+                    matched_run = (o_cmd, o_ec)
+                    used_obs_indices.add(idx_obs)
+                    break
+            if matched_run is None or matched_run[1] is None:
+                st = "unverified"
+                f["status"] = "unverified"
+                rec_exit = None
+                result["verification_incomplete"] = True
+            else:
+                rec_exit = matched_run[1]
+                saw_command_backed = True
+                if rec_exit != 0:
+                    st = "fail"
+                    f["status"] = "fail"
+                elif st not in {"pass", "fail"}:
+                    st = "unverified"
+        else:
+            if cmd_s:
+                saw_command_backed = True
+                rec_exit = 0 if st == "pass" else (1 if st == "fail" else None)
+
+        if st in {"pass", "fail"} and rec_exit is not None and mapped_id:
+            if st == "pass" and rec_exit == 0:
+                credited_expected.add(mapped_id)
+            elif st == "fail":
+                credited_expected.add(mapped_id)
+
         detail = _redact_sensitive_excerpt(str(f.get("detail", "")), 500)
-        rec = {
-            "criterion_id": str(f.get("label", ""))[:80] or "check",
+        f["detail"] = detail
+        rec: dict[str, Any] = {
+            "criterion_id": crit_id,
             "command": cmd_s,
             "status": st,
-            "exit_code": 0 if st == "pass" else (1 if st == "fail" else None),
+            "exit_code": rec_exit,
         }
         if st == "pass":
             rec["stdout_tail"] = detail
         else:
             rec["stderr_tail"] = detail
         receipts.append(rec)
+
+    if short_expected_ids:
+        missing_short = [eid for eid in short_expected_ids if eid not in credited_expected]
+        result["missing_request_ids"] = missing_short
+        if missing_short:
+            result["verification_incomplete"] = True
+            if not result.get("error"):
+                result["error"] = f"Verifier omitted validated execution for request ID(s): {', '.join(missing_short)}"
+
     if not saw_command_backed:
         result["verification_incomplete"] = True
         if not result.get("error"):
             result["error"] = "verifier returned findings without executed evidence commands"
     result["findings"] = findings
-    result["ran"] = bool(findings) and saw_command_backed
+    result["ran"] = bool(findings) and saw_command_backed and not stream_truncated
     result["receipts"] = receipts
     _attribute_findings(result, attributed)
     return result
@@ -1581,11 +1908,17 @@ def run_deep_verifier_tmux(
     )
     from .watchdog import run_with_watchdog
 
+    raw_wall_env = os.environ.get("COUNCIL_VERIFIER_MAX_WALL_S", "1200.0").strip()
     try:
-        raw_max_wall = float(os.environ.get("COUNCIL_VERIFIER_MAX_WALL_S", "1200.0"))
+        raw_max_wall = float(raw_wall_env)
     except (TypeError, ValueError):
         raw_max_wall = 1200.0
-    if raw_max_wall <= 0 and os.environ.get("COUNCIL_ALLOW_UNBOUNDED", "").strip().lower() not in {"1", "true", "yes"}:
+    allow_unb_env = os.environ.get("COUNCIL_ALLOW_UNBOUNDED", "").strip().lower() in {"1", "true", "yes"}
+    if math.isnan(raw_max_wall):
+        raise ValueError("COUNCIL_VERIFIER_MAX_WALL_S cannot be NaN")
+    if math.isinf(raw_max_wall) and not allow_unb_env:
+        raise ValueError("COUNCIL_VERIFIER_MAX_WALL_S must be finite unless COUNCIL_ALLOW_UNBOUNDED=1")
+    if raw_max_wall <= 0 and not allow_unb_env:
         raise ValueError("COUNCIL_VERIFIER_MAX_WALL_S must be > 0 unless COUNCIL_ALLOW_UNBOUNDED=1")
 
     out = result if result is not None else {
@@ -1715,33 +2048,29 @@ def run_deep_verifier_tmux(
     audit_dir = eff_audit_dir
     log_path = audit_dir / f"verifier-{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}.log"
 
+    out["expected_request_ids"] = list(expected_ids)
+
     def _env_float(name: str, default: float) -> float:
+        raw_v = os.environ.get(name)
+        if raw_v is None:
+            return default
         try:
-            return max(0.05, float(os.environ.get(name, str(default))))
+            val_f = float(raw_v)
         except (TypeError, ValueError):
             return default
+        if not math.isfinite(val_f) or val_f <= 0:
+            raise ValueError(f"{name} must be a positive finite number")
+        return max(0.05, val_f)
 
-
-    from .client import _unlink_running_marker, _write_running_marker
-    from .watchdog import _build_verifier_landlock_ro_preexec
+    from .client import _detect_agy_envelope_truncation, _unlink_running_marker, _write_running_marker
+    from .watchdog import _allocate_disjoint_verifier_scratch, _build_verifier_landlock_ro_preexec
 
     sub_env = _scrubbed_cli_env(eff_provider)
     exec_cmd = list(command)
     stdin_payload: bytes | None = None
     ro_sandbox_wd: str | None = None
-    if eff_provider in {"codex", "codex-cli"} and _linux_bwrap_userns_restricted():
-        # Fail-closed: if Linux bwrap userns is restricted, require kernel Landlock ABI>=3 RO confinement or refuse launch.
-        if _build_verifier_landlock_ro_preexec(wd, exec_path=(exec_cmd[0] if exec_cmd else None)) is None:
-            out["error"] = "Linux userns restricted and kernel Landlock ABI>=3 read-only confinement is unavailable"
-            out["verification_incomplete"] = True
-            return out
-        if "--sandbox" in exec_cmd:
-            sbx_idx = exec_cmd.index("--sandbox")
-            del exec_cmd[sbx_idx : min(len(exec_cmd), sbx_idx + 2)]
-        if "--dangerously-bypass-approvals-and-sandbox" not in exec_cmd:
-            ins_at = 2 if len(exec_cmd) >= 2 and exec_cmd[1] == "exec" else 1
-            exec_cmd.insert(ins_at, "--dangerously-bypass-approvals-and-sandbox")
-        ro_sandbox_wd = wd
+    deep_scratch: Path | None = None
+
     if len(prompt.encode("utf-8")) > _verifier_argv_max_bytes():
         if eff_provider in {"agy", "antigravity"} and len(exec_cmd) >= 2 and exec_cmd[-2] == "-p":
             exec_cmd = [*exec_cmd[:-2], "--input-format", "stream-json"]
@@ -1758,19 +2087,46 @@ def run_deep_verifier_tmux(
             )
             out["verification_incomplete"] = True
             return out
-    v_run_id = log_path.stem
-    marker_cmd = [*exec_cmd, "<stdin>"] if stdin_payload is not None else exec_cmd
-    v_marker = _write_running_marker(
-        audit_dir,
-        v_run_id,
-        eff_provider,
-        model or "verifier",
-        log_path,
-        marker_cmd,
-        os.getpid(),
-        subprocess_token=sub_env.get("COUNCIL_SUBPROCESS_TOKEN", ""),
-    )
+
+    if eff_provider in {"codex", "codex-cli"} and _linux_bwrap_userns_restricted():
+        deep_scratch = _allocate_disjoint_verifier_scratch(wd, provider=eff_provider)
+        if deep_scratch is None:
+            out["error"] = "Landlock disjoint scratch allocation failed for codex verifier"
+            out["verification_incomplete"] = True
+            return out
+
+    v_marker: Path | None = None
     try:
+        if ro_sandbox_wd is None and deep_scratch is not None:
+            if _build_verifier_landlock_ro_preexec(
+                wd,
+                scratch_dir=deep_scratch,
+                exec_path=(exec_cmd[0] if exec_cmd else None),
+                child_cwd=wd,
+            ) is None:
+                out["error"] = "Linux userns restricted and kernel Landlock ABI>=3 read-only confinement is unavailable"
+                out["verification_incomplete"] = True
+                return out
+            if "--sandbox" in exec_cmd:
+                sbx_idx = exec_cmd.index("--sandbox")
+                del exec_cmd[sbx_idx : min(len(exec_cmd), sbx_idx + 2)]
+            if "--dangerously-bypass-approvals-and-sandbox" not in exec_cmd:
+                ins_at = 2 if len(exec_cmd) >= 2 and exec_cmd[1] == "exec" else 1
+                exec_cmd.insert(ins_at, "--dangerously-bypass-approvals-and-sandbox")
+            ro_sandbox_wd = wd
+
+        v_run_id = log_path.stem
+        marker_cmd = [*exec_cmd, "<stdin>"] if stdin_payload is not None else exec_cmd
+        v_marker = _write_running_marker(
+            audit_dir,
+            v_run_id,
+            eff_provider,
+            model or "verifier",
+            log_path,
+            marker_cmd,
+            os.getpid(),
+            subprocess_token=sub_env.get("COUNCIL_SUBPROCESS_TOKEN", ""),
+        )
         wres = run_with_watchdog(
             exec_cmd,
             workdir=wd,
@@ -1783,109 +2139,194 @@ def run_deep_verifier_tmux(
             stdin_data=stdin_payload,
             landlock_ro_workdir=ro_sandbox_wd,
             landlock_provider=eff_provider,
+            preallocated_scratch_dir=deep_scratch,
         )
-    finally:
-        _unlink_running_marker(v_marker)
-    out["log_path"] = wres.log_path
-    out["watchdog"] = {
-        "status": wres.status,
-        "runner": wres.runner,
-        "duration_s": wres.duration_s,
-        "heartbeats": wres.heartbeats,
-        "stall_reason": _redact_sensitive_excerpt(wres.stall_reason, 300),
-    }
-    raw_text = ""
-    if wres.log_path:
-        lp = Path(wres.log_path)
-        if lp.is_file():
-            raw_text = _read_log_bounded(lp, provider=eff_provider)
-    else:
-        raw_text = wres.stdout
-    if eff_provider in {"agy", "antigravity"}:
-        extracted_text, ephem_cid = _extract_agy_json_response(raw_text, strict_stream_result=True)
-        if ephem_cid and not _is_truthy_env("COUNCIL_KEEP_AGY_SESSIONS"):
-            _delete_ephemeral_agy_conversation(ephem_cid, command[0])
-        raw_text = extracted_text
-    elif eff_provider in {"codex", "codex-cli"}:
-        raw_text = _extract_codex_json_response(raw_text)
+        out["log_path"] = wres.log_path
+        red_stall = _redact_sensitive_excerpt(wres.stall_reason, 300)
+        red_pane = _redact_sensitive_excerpt(wres.pane_tail, 500)
+        out["watchdog"] = {
+            "status": wres.status,
+            "runner": wres.runner,
+            "duration_s": wres.duration_s,
+            "heartbeats": wres.heartbeats,
+            "stall_reason": red_stall,
+        }
+        raw_text = ""
+        log_truncated = False
+        if wres.log_path:
+            lp = Path(wres.log_path)
+            if lp.is_file():
+                raw_text = _read_log_bounded(lp, provider=eff_provider)
+                try:
+                    full_ltxt = lp.read_text(encoding="utf-8", errors="replace")
+                    log_truncated = _detect_agy_envelope_truncation(full_ltxt, "", stream_json=True)
+                except OSError:
+                    log_truncated = False
+        else:
+            raw_text = wres.stdout
+            log_truncated = _detect_agy_envelope_truncation(raw_text, "", stream_json=True)
 
-    if wres.status in ("VERIFIER_STALLED", "VERIFIER_LOOPING", "max_wall_exceeded", "error"):
+        if eff_provider in {"agy", "antigravity"}:
+            extracted_text, ephem_cid = _extract_agy_json_response(raw_text, strict_stream_result=True)
+            if ephem_cid and not _is_truthy_env("COUNCIL_KEEP_AGY_SESSIONS"):
+                _delete_ephemeral_agy_conversation(ephem_cid, command[0])
+            raw_text = extracted_text
+        elif eff_provider in {"codex", "codex-cli"}:
+            raw_text = _extract_codex_json_response(raw_text)
+
         manifest, independent, missing_ids = parse_verification_manifest(raw_text, expected_request_ids=expected_ids)
+
+        # Safely archive regular non-symlink verifier artifacts from deep_scratch into audit_dir before scratch teardown
+        if deep_scratch is not None and manifest:
+            sc_res = deep_scratch.resolve()
+            art_archive_root = audit_dir / f"{v_run_id}-artifacts"
+            for m_idx, m_ent in enumerate(manifest):
+                raw_aps = m_ent.get("artifact_paths")
+                if not isinstance(raw_aps, list) or not raw_aps:
+                    continue
+                rewritten_aps: list[Any] = []
+                for idx_ap, ap_val in enumerate(raw_aps):
+                    if not isinstance(ap_val, str) or not ap_val.strip():
+                        rewritten_aps.append(ap_val)
+                        continue
+                    ap_p = Path(ap_val.strip())
+                    try:
+                        if ap_p.is_absolute() and not os.path.islink(str(ap_p)):
+                            ap_res = ap_p.resolve()
+                            if ap_res.is_relative_to(sc_res):
+                                rel_sub = ap_res.relative_to(sc_res)
+                                has_sym = any(
+                                    os.path.islink(str(sc_res / Path(*rel_sub.parts[:k])))
+                                    for k in range(1, len(rel_sub.parts) + 1)
+                                )
+                                if not has_sym and ap_res.is_file() and ap_res.stat().st_size <= 8 * 1024 * 1024:
+                                    dst_ap = art_archive_root / f"m{m_idx}_{idx_ap}_{rel_sub.name}"
+                                    dst_ap.parent.mkdir(parents=True, exist_ok=True)
+                                    os.chmod(dst_ap.parent, 0o700)
+                                    shutil.copyfile(ap_res, dst_ap)
+                                    os.chmod(dst_ap, 0o600)
+                                    rewritten_aps.append(str(dst_ap))
+                                    continue
+                                if not has_sym and ap_res.is_dir():
+                                    dst_dir = art_archive_root / f"m{m_idx}_{idx_ap}_{rel_sub.name or 'scratch'}"
+                                    dst_dir.mkdir(parents=True, exist_ok=True)
+                                    os.chmod(dst_dir.parent, 0o700)
+                                    os.chmod(dst_dir, 0o700)
+                                    rewritten_aps.append(str(dst_dir))
+                                    continue
+                    except OSError as _va_exc:
+                        logger.debug("verifier handled non-fatal exception: %s", _va_exc)
+                    rewritten_aps.append(ap_val)
+                m_ent["artifact_paths"] = rewritten_aps
+
         out["manifest"] = manifest
         out["independent_findings"] = independent
         out["missing_request_ids"] = missing_ids
-        out["stall_status"] = wres.status
-        out["stall_reason"] = _redact_sensitive_excerpt(wres.stall_reason, 300)
-        out["verification_incomplete"] = True
-        out["error"] = _redact_sensitive_excerpt(wres.stall_reason or wres.status, 300)
-        out["receipts"] = [{
-            "criterion_id": "verifier_watchdog",
-            "command": " ".join(command[:4]),
-            "status": "timeout" if wres.status in ("VERIFIER_STALLED", "VERIFIER_LOOPING", "max_wall_exceeded") else "error",
-            "exit_code": wres.exit_code,
-            "stderr_tail": (wres.stall_reason + "\n" + _redact_sensitive_excerpt(wres.pane_tail, 500)).strip(),
-        }]
-        return out
 
-    manifest, independent, missing_ids = parse_verification_manifest(raw_text, expected_request_ids=expected_ids)
-    out["manifest"] = manifest
-    out["independent_findings"] = independent
-    out["missing_request_ids"] = missing_ids
-    if wres.status == "failed":
-        err_msg = _redact_sensitive_excerpt(wres.stall_reason or f"verifier exited with code {wres.exit_code}", 300)
-        out["verification_incomplete"] = True
-        out["error"] = err_msg
-        out["receipts"] = [{
-            "criterion_id": "verifier_watchdog",
-            "command": " ".join(command[:4]),
-            "status": "error",
-            "exit_code": wres.exit_code,
-            "stderr_tail": (err_msg + "\n" + _redact_sensitive_excerpt(wres.pane_tail, 500)).strip(),
-        }]
-        return out
-    findings: list[dict[str, Any]] = []
-    receipts: list[dict[str, Any]] = []
-    for m in manifest:
-        st_m = m["status"]
-        r_st = "pass" if st_m == "CONFIRMED_PASS" else ("fail" if st_m == "CONFIRMED_DEFECT" else "unverified")
-        findings.append({
-            "label": m["request_id"],
-            "status": r_st,
-            "detail": m["observed_excerpt"],
-            "command": m["evidence_command"],
-        })
-        rec = {
-            "criterion_id": m["request_id"][:80] or "verifier",
-            "command": m["evidence_command"],
-            "status": r_st,
-            "exit_code": 0 if r_st == "pass" else (1 if r_st == "fail" else None),
-            ("stdout_tail" if r_st == "pass" else "stderr_tail"): m["observed_excerpt"],
-        }
-        receipts.append(rec)
-    for ind in independent:
-        findings.append({
-            "label": str(ind.get("label") or "independent_check")[:200],
-            "status": str(ind.get("status") or "unverified").lower(),
-            "detail": str(ind.get("detail") or "")[:1500],
-            "command": str(ind.get("command") or "")[:400],
-        })
-    out["findings"] = findings
-    out["receipts"] = receipts
-    out["ran"] = bool(manifest or independent)
-    if not manifest and not independent:
-        out["verification_incomplete"] = True
-        out["ran"] = False
-        err_msg = str(out.get("error") or "Verifier completed with empty or unparseable manifest output")
-        out["error"] = err_msg
-        if not out["receipts"]:
+        safe_cmd_head = _redact_sensitive_excerpt(" ".join(command[:4]), 200)
+        if wres.status in ("VERIFIER_STALLED", "VERIFIER_LOOPING", "max_wall_exceeded", "error"):
+            out["stall_status"] = wres.status
+            out["stall_reason"] = red_stall
+            out["verification_incomplete"] = True
+            out["error"] = red_stall or wres.status
             out["receipts"] = [{
-                "criterion_id": "verifier_output",
-                "command": " ".join(command[:4]),
-                "status": "error",
-                "exit_code": wres.exit_code if wres.exit_code is not None else 1,
-                "stderr_tail": (raw_text or wres.pane_tail or err_msg)[-500:],
+                "criterion_id": "verifier_watchdog",
+                "command": safe_cmd_head,
+                "status": "timeout" if wres.status in ("VERIFIER_STALLED", "VERIFIER_LOOPING", "max_wall_exceeded") else "error",
+                "exit_code": wres.exit_code,
+                "stderr_tail": (red_stall + "\n" + red_pane).strip(),
             }]
-    elif missing_ids:
-        out["verification_incomplete"] = True
-        out["error"] = f"Verifier omitted request ID(s): {', '.join(missing_ids)}"
-    return out
+            return out
+
+        if wres.status == "failed":
+            base_fail = red_stall or f"verifier exited with code {wres.exit_code}"
+            if red_pane and red_pane not in base_fail:
+                base_fail = f"{base_fail}: {red_pane}"
+            err_msg = _redact_sensitive_excerpt(base_fail, 300)
+            out["stall_status"] = "failed"
+            out["stall_reason"] = err_msg
+            _wd_meta = out.get("watchdog")
+            if isinstance(_wd_meta, dict):
+                _wd_meta["stall_reason"] = err_msg
+            out["verification_incomplete"] = True
+            out["error"] = err_msg
+            out["receipts"] = [{
+                "criterion_id": "verifier_watchdog",
+                "command": safe_cmd_head,
+                "status": "error",
+                "exit_code": wres.exit_code,
+                "stderr_tail": (err_msg + "\n" + red_pane).strip(),
+            }]
+            return out
+
+        if log_truncated:
+            out["verification_incomplete"] = True
+            out["error"] = "Verifier log contains binary <truncated N bytes> marker"
+
+        findings: list[dict[str, Any]] = []
+        receipts: list[dict[str, Any]] = []
+        for m in manifest:
+            st_m = m["status"]
+            r_st = "pass" if st_m == "CONFIRMED_PASS" else ("fail" if st_m == "CONFIRMED_DEFECT" else "unverified")
+            safe_rid = _redact_sensitive_excerpt(str(m["request_id"]), 200)
+            safe_exc = _redact_sensitive_excerpt(str(m["observed_excerpt"]), 1500)
+            safe_ecmd = _redact_sensitive_excerpt(str(m["evidence_command"]), 400)
+            findings.append({
+                "label": safe_rid,
+                "status": r_st,
+                "detail": safe_exc,
+                "command": safe_ecmd,
+            })
+            rec = {
+                "criterion_id": str(m["request_id"]) or "verifier",
+                "command": safe_ecmd,
+                "status": r_st,
+                "exit_code": 0 if r_st == "pass" else (1 if r_st == "fail" else None),
+                ("stdout_tail" if r_st == "pass" else "stderr_tail"): str(m["observed_excerpt"]),
+            }
+            receipts.append(rec)
+        for ind in independent:
+            ind_lbl = _redact_sensitive_excerpt(str(ind.get("label") or "independent_check"), 200)
+            ind_det = _redact_sensitive_excerpt(str(ind.get("detail") or ""), 1500)
+            ind_cmd = _redact_sensitive_excerpt(str(ind.get("command") or ""), 400)
+            ind["label"] = ind_lbl
+            ind["detail"] = ind_det
+            ind["command"] = ind_cmd
+            findings.append({
+                "label": ind_lbl,
+                "status": str(ind.get("status") or "unverified").lower(),
+                "detail": ind_det,
+                "command": ind_cmd,
+            })
+        out["findings"] = findings
+        out["receipts"] = receipts
+        out["ran"] = bool(manifest or independent) and not log_truncated
+        if not manifest and not independent:
+            out["verification_incomplete"] = True
+            out["ran"] = False
+            err_msg = _redact_sensitive_excerpt(
+                str(out.get("error") or "Verifier completed with empty or unparseable manifest output"),
+                300,
+            )
+            out["error"] = err_msg
+            if not out["receipts"]:
+                out["receipts"] = [{
+                    "criterion_id": "verifier_output",
+                    "command": safe_cmd_head,
+                    "status": "error",
+                    "exit_code": wres.exit_code if wres.exit_code is not None else 1,
+                    "stderr_tail": _redact_sensitive_excerpt((raw_text or red_pane or err_msg), 500),
+                }]
+        elif missing_ids:
+            out["verification_incomplete"] = True
+            if not out.get("error"):
+                out["error"] = f"Verifier omitted request ID(s): {', '.join(missing_ids)}"
+        return out
+    finally:
+        if v_marker is not None:
+            _unlink_running_marker(v_marker)
+        if deep_scratch is not None:
+            shutil.rmtree(deep_scratch, ignore_errors=True)
+            if deep_scratch.exists():
+                out["verification_incomplete"] = True
+                out["error"] = "Landlock scratch directory cleanup failed"

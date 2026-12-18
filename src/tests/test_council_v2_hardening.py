@@ -2633,3 +2633,225 @@ def test_wave4_verifier_isolation_and_redelib_invariants(tmp_path: Path, monkeyp
         if lp_f or st_f:
             seen_term = True
     assert seen_term is True
+
+
+def test_wave10_decisions_1_through_26_non_vacuous_sensitivity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-vacuous sensitivity regressions for Wave 10 Decisions [1]..[26]."""
+    import asyncio
+    import importlib.util
+
+    from council import client, forensics, parsing, verifier_agent, watchdog
+
+    # 1. Single-record ordered excerpt & authenticated receipt corpus (Decisions [1], [2], [4])
+    wd = tmp_path / "checkout"
+    wd.mkdir(mode=0o700)
+    aud = tmp_path / "ws" / "audit"
+    aud.mkdir(parents=True, mode=0o700)
+    os.chmod(tmp_path / "ws", 0o700)
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(tmp_path / "ws"))
+
+    rec_a = "Alpha output from record one"
+    rec_b = "Beta output from record one"
+    rec_c = "Gamma output from record two"
+    vlog = aud / "v10.log"
+    vlog.write_text(
+        "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "t-w10"}),
+            json.dumps({"type": "item.completed", "item": {"type": "command_execution", "aggregated_output": f"{rec_a}\n{rec_b}", "exit_code": 0}}),
+            json.dumps({"type": "item.completed", "item": {"type": "command_execution", "aggregated_output": rec_c, "exit_code": 0}}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    vlog.chmod(0o600)
+
+    def _audit_case(exc: str, rc_id: str, rc_tail: str, quote: str, count_n: int) -> dict[str, Any]:
+        vres = {
+            "ran": True,
+            "strategy": "deep_tmux",
+            "provider": "codex",
+            "log_path": str(vlog),
+            "expected_request_ids": ["R"],
+            "manifest": [{"request_id": "R", "status": "CONFIRMED_PASS", "evidence_command": "pytest", "observed_excerpt": exc}],
+            "receipts": [{"criterion_id": rc_id, "stdout_tail": rc_tail}],
+        }
+        crit = {
+            "persona": "security_investigator",
+            "claim": f"{count_n} passed",
+            "findings": [{"id": "F1", "severity": "blocker", "receipt_id": rc_id, "evidence_quote": quote}],
+        }
+        return forensics.audit_critics_and_verifier(
+            repo_root=wd,
+            audit_root=aud,
+            verifier_log_path=vlog,
+            verifier_result=vres,
+            deliberations=[crit],
+            stage0_report={"receipts": [{"id": "stage0_test", "command": "pytest", "stdout_tail": "7 passed", "trusted": True}]},
+        )
+
+    ok_ord = _audit_case(f"{rec_a}\n{rec_b}", "R", f"{rec_a}\n{rec_b}", f"{rec_a}\n{rec_b}", 7)
+    assert ok_ord["verifier_audit"]["ok"] is True and ok_ord["critic_session_audits"][0]["status"] == "CLEAN"
+    assert _audit_case(f"{rec_b}\n{rec_a}", "R", f"{rec_b}\n{rec_a}", rec_a, 7)["verifier_audit"]["ok"] is False
+    assert _audit_case(f"{rec_a}\n{rec_a}", "R", f"{rec_a}\n{rec_a}", rec_a, 7)["verifier_audit"]["ok"] is False
+    assert _audit_case(f"{rec_a}\n{rec_c}", "R", f"{rec_a}\n{rec_c}", rec_a, 7)["verifier_audit"]["ok"] is False
+    bad_tail = _audit_case(rec_a, "R", f"{rec_c} forged", f"{rec_c} forged", 7)
+    assert bad_tail["verifier_audit"]["ok"] is False and bad_tail["critic_session_audits"][0]["status"] == "FABRICATED_CITATION"
+    unrel = _audit_case(rec_a, "UNRELATED", f"{rec_c} forged", f"{rec_c} forged", 7)
+    assert unrel["verifier_audit"]["ok"] is False and unrel["critic_session_audits"][0]["status"] == "FABRICATED_CITATION"
+    assert _audit_case(rec_a, "R", rec_a, "narration only", 7)["critic_session_audits"][0]["status"] == "FABRICATED_CITATION"
+    assert _audit_case(rec_a, "R", rec_a, rec_a, 99)["critic_session_audits"][0]["status"] == "FABRICATED_CITATION"
+
+    # 2. Canonicalization preserves distinct explicit request IDs & falsifies (Decision [4])
+    canon = parsing.canonicalize_verification_requests([
+        {
+            "persona": "security_investigator",
+            "verification_requests": [
+                {"id": "A", "instruction": "Verify check", "target": "app.py", "check_type": "runtime", "falsifies": "count wrong"},
+                {"id": "B", "instruction": "Verify check", "target": "app.py", "check_type": "runtime", "falsifies": "quote wrong"},
+            ],
+        }
+    ])
+    assert [c["request_id"] for c in canon] == ["A", "B"]
+
+    # 3. First-run umask 000 0700 creation, 4098 marker churn, oversized PID, and starttime binding (Decisions [5], [6], [7])
+    stop_p = Path(__file__).resolve().parents[1] / "integrations/agy/plugin/scripts/stop_stage0.py"
+    sp_spec = importlib.util.spec_from_file_location("stop_stage0_w10", stop_p)
+    assert sp_spec is not None and sp_spec.loader is not None
+    stop_mod = importlib.util.module_from_spec(sp_spec)
+    sp_spec.loader.exec_module(stop_mod)
+
+    fresh_ws = tmp_path / "fresh_umask_ws"
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(fresh_ws))
+    monkeypatch.setenv("COUNCIL_SUBPROCESS", "1")
+    monkeypatch.setenv("COUNCIL_SUBPROCESS_TOKEN", "w10_tok_secret")
+    old_um = os.umask(0)
+    try:
+        ar = client._audit_root()
+        primary_aud = tmp_path / "primary_aud"
+        mk0 = client._write_running_marker(
+            primary_aud,
+            "live0",
+            "codex",
+            "default",
+            ar / "r.log",
+            ["codex", "-p", "secret_prompt"],
+            os.getpid(),
+            subprocess_token="w10_tok_secret",
+        )
+        assert (fresh_ws.stat().st_mode & 0o777) == 0o700
+        assert (ar.stat().st_mode & 0o777) == 0o700
+        assert ((ar / "_running").stat().st_mode & 0o777) == 0o700
+        assert (mk0.stat().st_mode & 0o777) == 0o600
+        assert stop_mod._is_verified_council_subprocess() is True
+    finally:
+        os.umask(old_um)
+
+    for idx_c in range(1, 4099):
+        client._unlink_running_marker(
+            client._write_running_marker(primary_aud, f"c{idx_c}", "codex", "m", ar / "r.log", ["c", "p"], os.getpid())
+        )
+    mirror_mk0 = ar / "_running" / mk0.name
+    assert mk0.exists() and mirror_mk0.exists()
+    client._unlink_running_marker(mk0)
+    assert not mk0.exists() and not mirror_mk0.exists()
+    assert stop_mod._is_verified_council_subprocess() is False
+    assert stop_mod._pid_alive_same_uid(10**50, os.getuid()) is False
+
+    # 4. Short-verifier completion binding, JSONDecoder brackets/multi-array, and secret redaction (Decisions [3], [16], [24])
+    assert verifier_agent._parse_findings(json.dumps([{"label": "A", "status": "pass", "detail": "closing ] in str", "command": "pytest"}])) != []
+    ambig_two = json.dumps([{"label": "A", "status": "pass", "detail": "d1", "command": "c1"}]) + "\n" + json.dumps([{"label": "B", "status": "fail", "detail": "d2", "command": "c2"}])
+    assert verifier_agent._parse_findings(ambig_two) == []
+
+    fake_cx = tmp_path / "fake_cx_exit5.py"
+    fake_cx.write_text(
+        "\n".join([
+            f"#!{sys.executable}",
+            "import json",
+            "print(json.dumps({'type': 'thread.started', 'thread_id': 't-5'}))",
+            "print(json.dumps({'type': 'item.completed', 'item': {'type': 'command_execution', 'command': 'pytest -k none', 'exit_code': 5, 'aggregated_output': 'no tests ran'}}))",
+            "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': json.dumps([{'label': 'VR-E5', 'status': 'pass', 'detail': 'TOKEN=supersecret123', 'command': 'pytest -k none'}])}}))",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    fake_cx.chmod(0o700)
+    monkeypatch.setenv("CODEX_CLI", str(fake_cx))
+    monkeypatch.setenv("COUNCIL_VERIFIER_STRATEGY", "agent")
+    monkeypatch.setattr(verifier_agent, "_linux_bwrap_userns_restricted", lambda: False)
+    rv5 = verifier_agent.run_verification(
+        "check tests",
+        [{"persona": "security_investigator", "verification_requests": [{"id": "VR-E5", "instruction": "Run pytest", "target": "t.py"}]}],
+        provider="codex",
+        model="default",
+        workdir=str(wd),
+        audit_dir=aud,
+    )
+    assert rv5["receipts"][0]["status"] == "fail" and rv5["receipts"][0]["exit_code"] == 5
+    assert "supersecret123" not in json.dumps(rv5)
+
+    # 5. ProgressTracker footer/heartbeat filtering & quota+401 conflict disqualification (Decisions [18], [19])
+    pt = watchdog._ProgressTracker(started=0.0, stall_s=3.0, max_wall_s=300.0, repeat_max=3)
+    stalled_seen = False
+    for step_t in range(1, 9):
+        looped, stalled, _ = pt.observe(
+            raw_sample=f"Step 1 of 10\nHeartbeat {step_t}\nFooter: {step_t}",
+            log_size=100 + step_t,
+            cpu=1,
+            now=float(step_t),
+            stall_s=3.0,
+        )
+        if looped or stalled:
+            stalled_seen = True
+    assert stalled_seen is True
+
+    fake_mixed_q = tmp_path / "fake_mixed_quota.py"
+    fake_mixed_q.write_text(
+        "\n".join([
+            f"#!{sys.executable}",
+            "import json, sys",
+            "print(json.dumps({'error': {'code': 429, 'status': 'RESOURCE_EXHAUSTED', 'message': 'HTTP 429'}}))",
+            "sys.stderr.write('Error: HTTP 401 Unauthorized\n')",
+            "sys.exit(1)",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    fake_mixed_q.chmod(0o700)
+    monkeypatch.setenv("CODEX_CLI", str(fake_mixed_q))
+    with pytest.raises(RuntimeError) as exc_info:
+        asyncio.run(client.cli_call("sys", "prompt", provider="codex", model="default"))
+    assert not isinstance(exc_info.value, client.CouncilQuotaExhaustedError)
+
+    # 6. Landlock + SECCOMP_RET_USER_NOTIF checkout metadata immutability on Linux (Decision [12])
+    if sys.platform == "linux":
+        ro_repo = tmp_path / "ro_meta_repo"
+        ro_repo.mkdir(mode=0o755)
+        ro_file = ro_repo / "tracked.txt"
+        ro_file.write_text("immutable\n", encoding="utf-8")
+        ro_file.chmod(0o600)
+        before_mode = ro_file.stat().st_mode & 0o777
+        probe_res = watchdog.run_with_watchdog(
+            [
+                sys.executable,
+                "-c",
+                "import os, sys\n"
+                f"p = {str(ro_file)!r}\n"
+                "res = []\n"
+                "for fn in (lambda: os.chmod(p, 0o644), lambda: os.utime(p, (1, 1))):\n"
+                "    try:\n"
+                "        fn(); res.append('ALLOWED')\n"
+                "    except PermissionError:\n"
+                "        res.append('DENIED')\n"
+                "print(','.join(res))\n",
+            ],
+            workdir=ro_repo,
+            log_path=aud / "seccomp_meta.log",
+            runner="subprocess",
+            heartbeat_s=0.05,
+            stall_s=2.0,
+            max_wall_s=5.0,
+            landlock_ro_workdir=ro_repo,
+            landlock_provider="codex",
+        )
+        assert probe_res.exit_code == 0
+        assert "DENIED,DENIED" in probe_res.stdout
+        assert (ro_file.stat().st_mode & 0o777) == before_mode

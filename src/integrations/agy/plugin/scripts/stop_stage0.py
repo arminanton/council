@@ -506,19 +506,37 @@ def _is_trusted_marker_registry(run_dir: Path, uid: int) -> bool:
     return True
 
 
-def _pid_alive_same_uid(pid: int, uid: int) -> bool:
-    if pid <= 1:
+def _proc_starttime_ticks(pid: int) -> int | None:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rp = raw.rfind(")")
+        if rp == -1:
+            return None
+        fields = raw[rp + 2 :].split()
+        return int(fields[19]) if len(fields) > 19 else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _pid_alive_same_uid(pid: int, uid: int, exp_starttime: int | None = None) -> bool:
+    if pid <= 1 or pid > 2147483647:
         return False
     try:
         os.kill(pid, 0)
-    except OSError:
+    except (OSError, OverflowError):
         return False
     if sys.platform == "linux":
         try:
             st = os.stat(f"/proc/{pid}")
         except OSError:
             return False
-        return st.st_uid == uid
+        if st.st_uid != uid:
+            return False
+        if exp_starttime is not None:
+            cur_st = _proc_starttime_ticks(pid)
+            if cur_st is None or cur_st != exp_starttime:
+                return False
+        return True
     proc_dir = Path(f"/proc/{pid}")
     if proc_dir.exists():
         try:
@@ -583,7 +601,7 @@ def _is_verified_council_subprocess() -> bool:
                         if os.environ.get("COUNCIL_DEBUG_HOOK"):
                             sys.stderr.write(f"stop_stage0 scan_fd close warning: {_sc_exc}\n")
             candidates.sort(key=lambda item: item[0], reverse=True)
-            for _mtime, mname in candidates[:4096]:
+            for _mtime, mname in candidates:
                 try:
                     rfd = os.open(mname, open_flags, dir_fd=reg_fd)
                 except OSError:
@@ -608,6 +626,7 @@ def _is_verified_council_subprocess() -> bool:
                             sys.stderr.write(f"stop_stage0 close warning: {close_exc}\n")
                 m_tok: str | None = None
                 m_pid: int | None = None
+                m_start: int | None = None
                 malformed = False
                 for line in txt.splitlines():
                     if line.strip() == "---":
@@ -626,10 +645,22 @@ def _is_verified_council_subprocess() -> bool:
                         except ValueError:
                             malformed = True
                             break
+                        if m_pid <= 1 or m_pid > 2147483647:
+                            malformed = True
+                            break
+                    elif line.startswith("starttime:"):
+                        if m_start is not None:
+                            malformed = True
+                            break
+                        try:
+                            m_start = int(line.split(":", 1)[1].strip())
+                        except ValueError:
+                            malformed = True
+                            break
                 if malformed or not m_tok or m_pid is None:
                     continue
                 m_tok_bytes = m_tok.encode("utf-8", errors="surrogatepass")
-                if hmac.compare_digest(m_tok_bytes, tok_bytes) and _pid_alive_same_uid(m_pid, uid):
+                if hmac.compare_digest(m_tok_bytes, tok_bytes) and _pid_alive_same_uid(m_pid, uid, exp_starttime=m_start):
                     return True
         finally:
             try:

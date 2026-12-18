@@ -25,7 +25,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PosixPath, WindowsPath
 from typing import Any
 
 _STATELESS_MODE: contextvars.ContextVar[bool] = contextvars.ContextVar("council_stateless_mode", default=False)
@@ -709,17 +709,9 @@ def _audit_root() -> Path:
     from .paths import get_paths
 
     p = get_paths().audit_dir
-    p.mkdir(parents=True, exist_ok=True)
-    run_p = p / "_running"
-    run_p.mkdir(parents=True, exist_ok=True)
-    uid = os.geteuid()
-    for _d in (p, run_p):
-        try:
-            _st = os.lstat(str(_d))
-            if not os.path.islink(str(_d)) and _st.st_uid == uid and (_st.st_mode & 0o077) != 0:
-                os.chmod(str(_d), 0o700)
-        except OSError as _chmod_exc:
-            logger.debug("audit dir chmod skipped (%s): %s", _d, _chmod_exc)
+    fd = _open_trusted_dir_nofollow(p / "_running", os.geteuid(), repair_mode=True)
+    if fd is not None:
+        os.close(fd)
     return p
 
 
@@ -738,17 +730,33 @@ def _open_trusted_dir_nofollow(target_dir: Path, uid: int, *, repair_mode: bool 
     except OSError:
         return None
     total = len(parts)
+    ws_idx = max(0, total - 3) if parts[-1] == "_running" else max(0, total - 2)
+    audit_idx = ws_idx + 1
     st = None
     for idx, part in enumerate(parts):
+        created_here = False
         try:
             nxt_fd = os.open(part, walk_flags, dir_fd=cur_fd)
         except FileNotFoundError:
-            if not repair_mode or idx < total - 2:
+            if not repair_mode or idx < ws_idx:
+                os.close(cur_fd)
+                return None
+            # Before creating any directory, verify cur_fd (existing parent) is owned and non-writable (or sticky /tmp)
+            try:
+                pst = os.fstat(cur_fd)
+            except OSError:
+                os.close(cur_fd)
+                return None
+            if pst.st_uid not in (uid, 0):
+                os.close(cur_fd)
+                return None
+            if (pst.st_mode & 0o022) != 0 and not (idx == ws_idx and (pst.st_mode & stat.S_ISVTX) != 0):
                 os.close(cur_fd)
                 return None
             try:
                 os.mkdir(part, 0o700, dir_fd=cur_fd)
                 nxt_fd = os.open(part, walk_flags, dir_fd=cur_fd)
+                created_here = True
             except OSError:
                 os.close(cur_fd)
                 return None
@@ -765,16 +773,28 @@ def _open_trusted_dir_nofollow(target_dir: Path, uid: int, *, repair_mode: bool 
         if not stat.S_ISDIR(st.st_mode):
             os.close(cur_fd)
             return None
-        if idx >= total - 3:
+        if created_here:
+            fix_c = -1
+            try:
+                fix_c = os.open(".", dir_flags, dir_fd=cur_fd)
+                os.fchmod(fix_c, 0o700)
+                st = os.fstat(fix_c)
+            except OSError:
+                os.close(cur_fd)
+                return None
+            finally:
+                if fix_c >= 0:
+                    os.close(fix_c)
+        if idx >= ws_idx:
             if st.st_uid not in (uid, 0):
                 os.close(cur_fd)
                 return None
             if (st.st_mode & 0o022) != 0:
-                if repair_mode and st.st_uid == uid and idx >= total - 2:
+                if repair_mode and st.st_uid == uid and idx >= audit_idx:
                     fix_fd = -1
                     try:
                         fix_fd = os.open(".", dir_flags, dir_fd=cur_fd)
-                        os.fchmod(fix_fd, st.st_mode & ~0o022)
+                        os.fchmod(fix_fd, 0o700)
                         st = os.fstat(fix_fd)
                     except OSError:
                         os.close(cur_fd)
@@ -800,6 +820,38 @@ def _open_trusted_dir_nofollow(target_dir: Path, uid: int, *, repair_mode: bool 
         os.close(leaf_fd)
         return None
     return leaf_fd
+
+class _PinnedPosixMarkerPath(PosixPath):
+    _pinned_records: list[tuple[Path, int, int]]
+
+
+class _PinnedWindowsMarkerPath(WindowsPath):
+    _pinned_records: list[tuple[Path, int, int]]
+
+
+def _make_pinned_marker_path(raw_path: str, records: list[tuple[Path, int, int]]) -> Path:
+    if sys.platform == "win32":
+        wp = _PinnedWindowsMarkerPath(raw_path)
+        wp._pinned_records = records
+        return wp
+    pp = _PinnedPosixMarkerPath(raw_path)
+    pp._pinned_records = records
+    return pp
+
+
+def _proc_starttime_for_marker(pid: int) -> int | None:
+    if sys.platform != "linux":
+        return None
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rp = raw.rfind(")")
+        if rp == -1:
+            return None
+        fields = raw[rp + 2 :].split()
+        return int(fields[19]) if len(fields) > 19 else None
+    except (OSError, ValueError, IndexError):
+        return None
+
 
 _PINNED_MARKER_INODES: dict[str, list[tuple[Path, int, int]]] = {}
 
@@ -853,10 +905,13 @@ def _unlink_pinned_entry(reg_dir: Path, filename: str, exp_dev: int, exp_ino: in
 def _unlink_running_marker(marker: Path) -> None:
     """Unlink only the exact pinned run marker inode(s) created by _write_running_marker."""
     key = os.path.abspath(str(marker))
-    pinned = _PINNED_MARKER_INODES.get(key)
+    owned = getattr(marker, "_pinned_records", None)
+    pinned = owned if isinstance(owned, list) else _PINNED_MARKER_INODES.get(key)
     if pinned is not None:
         for reg_dir, exp_dev, exp_ino in pinned:
             _unlink_pinned_entry(reg_dir, marker.name, exp_dev, exp_ino)
+        if _PINNED_MARKER_INODES.get(key) is pinned:
+            _PINNED_MARKER_INODES.pop(key, None)
         return
     dfd = _open_trusted_dir_nofollow(marker.parent, os.geteuid(), repair_mode=False)
     if dfd is not None:
@@ -929,6 +984,9 @@ def _write_running_marker(
         f"run_id: {clean_run_id}",
         f"pid: {int(pid)}",
     ]
+    p_start = _proc_starttime_for_marker(int(pid))
+    if p_start is not None:
+        lines.append(f"starttime: {p_start}")
     if subprocess_token:
         clean_tok = _sanitize_marker_val(subprocess_token, 256)
         lines.append(f"token: {clean_tok}")
@@ -966,10 +1024,9 @@ def _write_running_marker(
                     os.close(mirror_fd)
                 except OSError as _mclose_exc:
                     logger.debug("mirror_fd close skipped: %s", _mclose_exc)
-    if len(_PINNED_MARKER_INODES) > 4096:
-        _PINNED_MARKER_INODES.pop(next(iter(_PINNED_MARKER_INODES)), None)
+    pinned_marker = _make_pinned_marker_path(str(marker), pinned_records)
     _PINNED_MARKER_INODES[os.path.abspath(str(marker))] = pinned_records
-    return marker
+    return pinned_marker
 
 
 _SAFE_CLI_ENV_KEYS = (
@@ -1538,7 +1595,7 @@ def _strip_model_and_tool_payloads(obj: dict[str, Any]) -> dict[str, Any] | None
             or bool(icopy.get("errors"))
         )
         if not item_is_err:
-            for payload_k in ("text", "aggregated_output", "output", "content", "result", "patch", "changes", "message"):
+            for payload_k in ("text", "aggregated_output", "output", "content", "result", "patch", "changes", "message", "command", "arguments", "input"):
                 icopy.pop(payload_k, None)
         rm_cx["item"] = icopy
         return rm_cx
@@ -1795,9 +1852,26 @@ async def cli_call(
         # Live-attach observability: per-run log with header + tee of stdout/stderr.
         audit_dir = _audit_root()
         run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{provider}-{uuid.uuid4().hex[:8]}"
-        log_path = audit_dir / f"run-{run_id}.log"
-        log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        log_fh = os.fdopen(log_fd, "wb", buffering=0)
+        log_name = f"run-{run_id}.log"
+        log_path = audit_dir / log_name
+        aud_dfd = _open_trusted_dir_nofollow(audit_dir, os.geteuid(), repair_mode=True)
+        if aud_dfd is None:
+            raise PermissionError(f"Untrusted audit directory: {audit_dir}")
+        try:
+            log_fd = os.open(
+                log_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=aud_dfd,
+            )
+        finally:
+            os.close(aud_dfd)
+        try:
+            os.fchmod(log_fd, 0o600)
+            log_fh = os.fdopen(log_fd, "wb", buffering=0)
+        except BaseException:
+            os.close(log_fd)
+            raise
         cmd_desc = _redact_cmd_for_audit(
             list(command),
             stream_stdin_len=(len(full_prompt) if used_stream_json else None),
@@ -1972,8 +2046,10 @@ async def cli_call(
                     )
             err_dec = bytes(stderr_buf).decode(errors="replace")
             out_dec = bytes(stdout_buf).decode(errors="replace")
-            # Classify error using ONLY structured JSON error envelopes or anchored CLI status headers.
+            # Classify error using ONLY structured JSON error envelopes or anchored CLI status headers,
+            # disqualifying any slot that ALSO emitted a non-quota / permanent error on either stream in any order.
             json_quota_hit = False
+            has_non_quota_conflict = False
             for stream_txt in (out_dec, err_dec):
                 for jln in stream_txt.splitlines():
                     js = jln.strip()
@@ -1993,25 +2069,42 @@ async def cli_call(
                     estat = str(err_node.get("status") or jobj.get("status") or "").strip().upper()
                     etype = str(err_node.get("type") or "").strip().lower()
                     emsg = str(err_node.get("message") or "")
-                    if not explicit_non_429_http and (
+                    ev_is_quota = not explicit_non_429_http and (
                         ecode == 429
                         or ecode_s == "429"
                         or estat in {"RESOURCE_EXHAUSTED", "QUOTA_EXHAUSTED"}
                         or etype in {"insufficient_quota", "rate_limit_error", "quota_exhausted", "resource_exhausted"}
                         or bool(re.search(r"\b(?:RESOURCE_EXHAUSTED|Individual quota reached|QUOTA_EXHAUSTED|HTTP\s+429|status\s+429)\b", emsg))
+                    )
+                    if ev_is_quota and not re.search(
+                        r"\b(?:401|403|400|404|unauthorized|forbidden|invalid_api_key|authentication_error|permission_denied)\b",
+                        f"{estat} {etype} {emsg}",
+                        re.IGNORECASE,
                     ):
                         json_quota_hit = True
-                        break
+                    else:
+                        has_non_quota_conflict = True
             unquoted_lines: list[str] = []
-            for raw_ln in err_dec.splitlines():
-                s_ln = raw_ln.strip()
-                if not s_ln or s_ln.startswith("[omniglyph]") or s_ln.startswith("{") or s_ln.startswith(">"):
-                    continue
-                unquoted_lines.append(re.sub(r'"[^"]*"|\x27[^\x27]*\x27', " ", s_ln))
+            for stream_txt in (out_dec, err_dec):
+                for raw_ln in stream_txt.splitlines():
+                    s_ln = raw_ln.strip()
+                    if not s_ln or s_ln.startswith("[omniglyph]") or s_ln.startswith("{") or s_ln.startswith(">"):
+                        continue
+                    unquoted_lines.append(re.sub(r'"[^"]*"|\x27[^\x27]*\x27', " ", s_ln))
             clean_err = "\n".join(unquoted_lines)
             clean_low = clean_err.lower()
             has_perm_cli = any(m in clean_low for m in _NON_TRANSIENT_CLI_MARKERS) or any(
                 k in clean_low for k in ("x509", "certificate verify failed", "unknown_ca", "unable to get local issuer")
+            )
+            anchored_cli_non_quota = any(
+                bool(
+                    re.search(
+                        r"(?:error code:\s*(?:400|401|403|404|422)|http[/\s]*[0-9.]*\s*(?:400|401|403|404|422)|\bstatus[:=\s]+(?:400|401|403|404|422)\b|\b(?:unauthorized|forbidden|invalid[ _-]api[ _-]key|authentication[ _-]error|permission[ _-]denied)\b)",
+                        ln,
+                        re.IGNORECASE,
+                    )
+                )
+                for ln in unquoted_lines
             )
             anchored_cli_quota = any(
                 bool(
@@ -2028,7 +2121,12 @@ async def cli_call(
                 )
                 for ln in unquoted_lines
             )
-            is_genuine_quota = (not has_perm_cli) and (json_quota_hit or anchored_cli_quota)
+            is_genuine_quota = (
+                (not has_perm_cli)
+                and (not has_non_quota_conflict)
+                and (not anchored_cli_non_quota)
+                and (json_quota_hit or anchored_cli_quota)
+            )
             if is_genuine_quota:
                 raise CouncilQuotaExhaustedError(
                     f"Council provider {provider} failed with code {rc} "

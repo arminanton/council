@@ -601,7 +601,7 @@ def _extract_searchable_from_lines(
                     "mcp_tool_call",
                     "file_change",
                 }:
-                    _collect_tool_output_fields(item, extracted)
+                    _collect_tool_output_fields({k: v for k, v in item.items() if k != "result"}, extracted)
                     res_obj = item.get("result")
                     if isinstance(res_obj, dict):
                         _collect_tool_output_fields(res_obj, extracted)
@@ -612,11 +612,11 @@ def _extract_searchable_from_lines(
                     if isinstance(blk, dict) and str(blk.get("type") or "") == "tool_result":
                         _collect_tool_output_fields(blk, extracted)
 
-        for added in extracted:
-            if not added:
-                continue
-            tool_parts.append(added)
-            total_chars += len(added)
+        dedup_record_parts = list(dict.fromkeys(a for a in extracted if a))
+        if dedup_record_parts:
+            rec_joined = "\n".join(dedup_record_parts)
+            tool_parts.append(rec_joined)
+            total_chars += len(rec_joined)
         while len(tool_parts) > 1 and total_chars - len(tool_parts[0]) >= max_chars:
             total_chars -= len(tool_parts.popleft())
         if tool_parts and total_chars > max_chars:
@@ -624,7 +624,7 @@ def _extract_searchable_from_lines(
             tool_parts[0] = tool_parts[0][overflow:]
             total_chars = max_chars
 
-    return "\n".join(tool_parts)
+    return "\n\x00RECORD_BOUNDARY\x00\n".join(tool_parts)
 
 
 def _extract_searchable_from_file(
@@ -811,7 +811,12 @@ def audit_verifier_manifest(
     issues: list[str] = []
     verified = 0
     verified_expected = 0
-    expected_set = set(expected_request_ids or [])
+    eff_expected: list[str] = (
+        [str(x).strip() for x in expected_request_ids if str(x).strip()]
+        if expected_request_ids is not None
+        else [str(x).strip() for x in (verifier_result.get("expected_request_ids") or []) if str(x).strip()]
+    )
+    expected_set = set(eff_expected)
     err_str = str(verifier_result.get("error") or "").strip()
     if verifier_result.get("verification_incomplete"):
         issues.append(err_str or "Verifier marked verification_incomplete")
@@ -868,7 +873,7 @@ def audit_verifier_manifest(
         lp = None
 
     provider = str(verifier_result.get("provider") or "")
-    searchable_log = ""
+    tool_records_norm: list[str] = []
     has_valid_header = False
     eff_reject_root = (
         None
@@ -880,7 +885,12 @@ def audit_verifier_manifest(
             issues.append("Verifier log_path outside trusted audit root")
         elif lp.is_file():
             has_valid_header, extracted = _inspect_private_log(lp, provider=provider)
-            searchable_log = _normalize_ws(extracted) if extracted else ""
+            if extracted:
+                tool_records_norm = [
+                    _normalize_ws(seg)
+                    for seg in extracted.split("\n\x00RECORD_BOUNDARY\x00\n")
+                    if _normalize_ws(seg)
+                ]
             try:
                 from .client import _detect_agy_envelope_truncation
 
@@ -912,7 +922,7 @@ def audit_verifier_manifest(
     raw_brief = verifier_result.get("brief")
     is_intentional_noop = (
         strategy in {"", "none"}
-        and not expected_request_ids
+        and not eff_expected
         and not manifest
         and not receipts_list
         and not (verifier_result.get("attributed") or [])
@@ -926,42 +936,61 @@ def audit_verifier_manifest(
     )
 
     if not manifest:
-        if expected_request_ids:
+        if eff_expected and strategy not in {"local_readonly", "search", "agent"}:
             issues.append(
-                f"Verifier manifest omitted expected request_ids: {', '.join(expected_request_ids)}"
+                f"Verifier manifest omitted expected request_ids: {', '.join(eff_expected)}"
             )
         elif is_intentional_noop:
             pass
         elif strategy in {"local_readonly", "search", "agent"}:
-            valid_fallback_receipts = [
-                r for r in receipts_list
-                if isinstance(r, dict)
-                and str(r.get("criterion_id") or "").strip()
-                and str(r.get("command") or "").strip()
-                and str(r.get("status") or "").lower() in {"pass", "fail"}
-                and (
-                    (
-                        str(r.get("status") or "").lower() == "pass"
-                        and type(r.get("exit_code")) is int
-                        and r.get("exit_code") == 0
+            seen_fb_ids: set[str] = set()
+            dup_fb_ids: list[str] = []
+            valid_fallback_receipts: list[dict[str, Any]] = []
+            for r in receipts_list:
+                if not isinstance(r, dict):
+                    continue
+                fb_id = str(r.get("criterion_id") or "").strip()
+                fb_cmd = str(r.get("command") or "").strip()
+                fb_st = str(r.get("status") or "").lower()
+                if not fb_id:
+                    continue
+                if fb_id in seen_fb_ids and fb_id not in dup_fb_ids:
+                    dup_fb_ids.append(fb_id)
+                seen_fb_ids.add(fb_id)
+                if (
+                    fb_cmd
+                    and fb_st in {"pass", "fail"}
+                    and (
+                        (fb_st == "pass" and type(r.get("exit_code")) is int and r.get("exit_code") == 0)
+                        or (
+                            fb_st == "fail"
+                            and bool(str(r.get("stdout_tail") or "").strip() or str(r.get("stderr_tail") or "").strip())
+                        )
                     )
-                    or (
-                        str(r.get("status") or "").lower() == "fail"
-                        and bool(str(r.get("stdout_tail") or "").strip() or str(r.get("stderr_tail") or "").strip())
-                    )
-                )
-            ]
+                ):
+                    valid_fallback_receipts.append(r)
+            if dup_fb_ids:
+                issues.append(f"Verifier {strategy} receipts duplicate criterion_id: {', '.join(dup_fb_ids)}")
+            if eff_expected:
+                valid_fb_ids = {str(r.get("criterion_id") or "").strip() for r in valid_fallback_receipts}
+                uncov_fb = [eid for eid in eff_expected if eid not in valid_fb_ids]
+                if uncov_fb:
+                    issues.append(f"Verifier manifest omitted expected request_ids: {', '.join(uncov_fb)}")
             if verifier_result.get("ran") is not True or not valid_fallback_receipts:
                 issues.append(f"Verifier {strategy} fallback produced no verified receipts (ran={verifier_result.get('ran')!r})")
         else:
             issues.append("Verifier manifest is empty")
 
+    verified_manifest_excerpts: dict[str, str] = {}
     for item in manifest:
         if not isinstance(item, dict):
             issues.append("Verifier manifest contains non-dict entry")
             continue
         rid = str(item.get("request_id") or item.get("id") or "?").strip()
         if rid and rid != "?":
+            if rid in seen_manifest_ids:
+                issues.append(f"Verifier manifest duplicate request_id: {rid}")
+                continue
             seen_manifest_ids.add(rid)
         st = str(item.get("status") or "").strip().upper()
         raw_aps = item.get("artifact_paths")
@@ -990,16 +1019,14 @@ def audit_verifier_manifest(
                 issues.append(f"Verifier {rid}: missing observed_excerpt")
             elif len("".join(norm_excerpt.split())) < 8:
                 issues.append(f"Verifier {rid}: observed_excerpt too short")
-            elif not searchable_log:
+            elif not tool_records_norm:
                 issues.append(f"Verifier {rid}: verifier log missing or contains no tool-output evidence")
-            elif norm_excerpt not in searchable_log and not all(
-                _normalize_ws(seg) in searchable_log
-                for seg in str(item.get("observed_excerpt") or "").splitlines()
-                if _normalize_ws(seg)
-            ):
-                issues.append(f"Verifier {rid}: observed_excerpt not found in verifier log")
+            elif not any(norm_excerpt in rec_s for rec_s in tool_records_norm):
+                issues.append(f"Verifier {rid}: observed_excerpt not found as contiguous ordered match in a single verifier tool record")
             else:
                 verified += 1
+                if rid and rid != "?":
+                    verified_manifest_excerpts[rid] = norm_excerpt
                 if not expected_set or rid in expected_set:
                     verified_expected += 1
         elif st == "UNVERIFIABLE_WITH_REASON":
@@ -1008,19 +1035,37 @@ def audit_verifier_manifest(
             ).strip()
             if not reason_txt:
                 issues.append(f"Verifier {rid}: UNVERIFIABLE_WITH_REASON missing reason/excerpt")
-            elif not has_valid_header or not searchable_log:
+            elif not has_valid_header or not tool_records_norm:
                 issues.append(f"Verifier {rid}: UNVERIFIABLE_WITH_REASON lacks verified log tool-output evidence")
         else:
             issues.append(f"Verifier {rid}: unrecognized status {st!r}")
 
+    if manifest and receipts_list:
+        seen_rec_ids: set[str] = set()
+        for rc_item in receipts_list:
+            if not isinstance(rc_item, dict):
+                issues.append("Verifier receipts contains non-dict entry")
+                continue
+            rc_id = str(rc_item.get("criterion_id") or rc_item.get("id") or "").strip()
+            if not rc_id or rc_id not in seen_manifest_ids:
+                issues.append(f"Verifier receipt {rc_id or '?'} does not match any manifest request_id")
+                continue
+            if rc_id in seen_rec_ids:
+                issues.append(f"Verifier receipts duplicate criterion_id: {rc_id}")
+                continue
+            seen_rec_ids.add(rc_id)
+            rc_tail = _normalize_ws(str(rc_item.get("stdout_tail") or rc_item.get("stderr_tail") or ""))
+            if rc_id in verified_manifest_excerpts and rc_tail != verified_manifest_excerpts[rc_id]:
+                issues.append(f"Verifier receipt {rc_id} tail does not match verified manifest observed_excerpt")
+
     if manifest and not issues:
-        if expected_request_ids and verified_expected == 0:
+        if eff_expected and verified_expected == 0:
             issues.append("Verifier manifest has zero verified entries covering expected request_ids")
         elif verified == 0:
             issues.append("Verifier manifest has zero verified entries")
 
-    if expected_request_ids and manifest:
-        uncovered = [eid for eid in expected_request_ids if eid not in seen_manifest_ids]
+    if eff_expected and manifest:
+        uncovered = [eid for eid in eff_expected if eid not in seen_manifest_ids]
         if uncovered:
             issues.append(f"Verifier manifest omitted expected request_ids: {', '.join(uncovered)}")
 
@@ -1068,24 +1113,19 @@ def audit_critics_and_verifier(
             audit_root=audit_root,
         )
         if v_pre_audit.get("ok"):
-            for _vrec in (verifier_result.get("receipts") or []):
-                if isinstance(_vrec, dict):
-                    _vrid = str(_vrec.get("criterion_id") or _vrec.get("id") or "").strip()
-                    if _vrid and _vrid not in receipt_corpus_by_id:
-                        receipt_corpus_by_id[_vrid] = tuple(
-                            s for s in (
-                                _normalize_ws(str(_vrec.get("stdout_tail") or "")),
-                                _normalize_ws(str(_vrec.get("stderr_tail") or "")),
-                            )
-                            if s
-                        )
+            ambiguous_v_ids: set[str] = set()
             for m_item in verifier_result.get("manifest") or []:
                 if isinstance(m_item, dict) and m_item.get("status") in ("CONFIRMED_PASS", "CONFIRMED_DEFECT"):
                     exc_s = str(m_item.get("observed_excerpt") or "")
                     _mrid = str(m_item.get("request_id") or m_item.get("id") or "").strip()
-                    if _mrid and _mrid not in receipt_corpus_by_id:
-                        norm_exc = _normalize_ws(exc_s)
-                        receipt_corpus_by_id[_mrid] = (norm_exc,) if norm_exc else ()
+                    if _mrid:
+                        if _mrid in receipt_corpus_by_id or _mrid in ambiguous_v_ids:
+                            ambiguous_v_ids.add(_mrid)
+                            receipt_corpus_by_id.pop(_mrid, None)
+                        else:
+                            norm_exc = _normalize_ws(exc_s)
+                            if norm_exc:
+                                receipt_corpus_by_id[_mrid] = (norm_exc,)
                     for pm in _TEST_COUNT_RE.finditer(exc_s):
                         expected_passed.add(int(pm.group(1)))
                     for sm in _SKIP_COUNT_RE.finditer(exc_s):

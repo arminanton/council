@@ -3,7 +3,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python3 -S ./scripts/stop_stage0.py",
+        "command": "python3 -S -c \"import glob,os,runpy,sys; roots=[os.environ.get(k,'') for k in ('CLAUDE_PLUGIN_ROOT','GEMINI_PLUGIN_ROOT','AGY_PLUGIN_ROOT')]+[os.path.join(os.environ.get('COUNCIL_SRC',''),'integrations/agy/plugin') if os.environ.get('COUNCIL_SRC') else '']+['.','src/integrations/agy/plugin',os.path.expanduser('~/.gemini/config/plugins/the-council')]; cands=[os.path.join(r,'scripts/stop_stage0.py') for r in roots if r]+sorted(glob.glob('./*/src/integrations/agy/plugin/scripts/stop_stage0.py'))+sorted(glob.glob('./*/scripts/stop_stage0.py')); p=next((c for c in cands if os.path.isfile(c)),None); sys.exit(0) if p is None else runpy.run_path(p,run_name='__main__')\"",
         "timeout": 15
       }
     ]

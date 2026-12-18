@@ -1515,11 +1515,35 @@ def test_verifier_agent_codex_json_failed_receipt_raw_ndjson_clear_and_bounded_l
     codex_findings = json.dumps([
         {"label": "VR-CA1", "status": "pass", "detail": "codex ok", "command": "pytest"}
     ])
+    # Without completed command_execution event, structured Codex stream fails closed (ran=False)
+    fake_codex_agent.write_text(
+        "\n".join([
+            f"#!{sys.executable}",
+            "import json",
+            "print(json.dumps({'type': 'thread.started', 'thread_id': 'th-ag-notool'}))",
+            f"print(json.dumps({{'type': 'item.completed', 'item': {{'type': 'agent_message', 'text': {codex_findings!r}}}}}))",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    fake_codex_agent.chmod(0o755)
+    monkeypatch.setenv("CODEX_CLI", str(fake_codex_agent))
+    res_codex_notool = verifier_agent.run_verification(
+        "Verify mod.py",
+        [{"persona": "security_investigator", "verification_requests": [{"id": "VR-CA1", "instruction": "Check mod.py", "target": "mod.py"}]}],
+        provider="codex",
+        model="gpt-5.3-codex",
+        workdir=str(tmp_path),
+    )
+    assert res_codex_notool["ran"] is False
+    assert res_codex_notool["verification_incomplete"] is True
+
+    # With engine-observed completed command_execution event (exit_code=0), run_verification credits VR-CA1
     fake_codex_agent.write_text(
         "\n".join([
             f"#!{sys.executable}",
             "import json",
             "print(json.dumps({'type': 'thread.started', 'thread_id': 'th-ag'}))",
+            "print(json.dumps({'type': 'item.completed', 'item': {'type': 'command_execution', 'command': 'pytest', 'exit_code': 0, 'aggregated_output': 'codex ok'}}))",
             f"print(json.dumps({{'type': 'item.completed', 'item': {{'type': 'agent_message', 'text': {codex_findings!r}}}}}))",
         ]) + "\n",
         encoding="utf-8",

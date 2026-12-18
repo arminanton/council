@@ -41,7 +41,7 @@ def _default_workspace_for(src: Path) -> Path:
 
 def get_paths() -> CouncilPaths:
     src = Path(os.environ.get("COUNCIL_SRC", str(_package_src()))).expanduser().resolve()
-    workspace = Path(os.environ.get("COUNCIL_WORKSPACE", str(_default_workspace_for(src)))).expanduser().resolve()
+    workspace = Path(os.path.abspath(os.path.expanduser(os.environ.get("COUNCIL_WORKSPACE", str(_default_workspace_for(src))))))
     config = Path(os.environ.get("COUNCIL_CONFIG", str(workspace / "config" / "config.yaml"))).expanduser()
     if not config.is_absolute():
         config = (Path.cwd() / config).resolve()
