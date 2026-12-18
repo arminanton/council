@@ -270,25 +270,32 @@ def _redact_sensitive_excerpt(text: str, limit: int = 500) -> str:
 
 
 def _init_private_workspace_root(ws_base: Path) -> None:
-    """Create missing COUNCIL_WORKSPACE leaf with 0700 without touching modes of pre-existing shared directories."""
-    ws_missing = False
-    try:
-        os.lstat(str(ws_base))
-    except FileNotFoundError:
-        ws_missing = True
-    except OSError:
-        return
-    if not ws_missing:
-        return
-    parent = ws_base.parent
-    try:
-        pst = os.lstat(str(parent))
-        if os.path.islink(str(parent)) or pst.st_uid != os.geteuid():
+    """Create missing private owned components down to ws_base with 0700 without altering modes of pre-existing directories."""
+    uid = os.geteuid()
+    missing: list[Path] = []
+    cur = ws_base
+    while True:
+        is_missing = False
+        try:
+            st = os.lstat(str(cur))
+            if os.path.islink(str(cur)) or not os.path.isdir(str(cur)) or st.st_uid not in (uid, 0):
+                return
+            break
+        except FileNotFoundError:
+            is_missing = True
+        except OSError:
             return
-        os.mkdir(str(ws_base), 0o700)
-        os.chmod(str(ws_base), 0o700)
-    except OSError:
-        return
+        if is_missing:
+            missing.append(cur)
+            if cur.parent == cur:
+                return
+            cur = cur.parent
+    for d_create in reversed(missing):
+        try:
+            os.mkdir(str(d_create), 0o700)
+            os.chmod(str(d_create), 0o700)
+        except OSError:
+            return
 
 
 def _prepare_verifier_audit_dir(
@@ -1251,9 +1258,10 @@ def run_verification(
         _attribute_findings(out, attributed)
         return out
 
+    eff_workdir_1 = workdir or os.getcwd()
     ro_wd_1 = (
-        workdir
-        if workdir and provider.strip().lower() in {"codex", "codex-cli"} and _linux_bwrap_userns_restricted()
+        eff_workdir_1
+        if provider.strip().lower() in {"codex", "codex-cli"} and _linux_bwrap_userns_restricted()
         else None
     )
     eff_audit_dir, overlap_err = _prepare_verifier_audit_dir(audit_dir, ro_wd_1)
@@ -1281,7 +1289,7 @@ def run_verification(
                     timeout=timeout,
                     audit_dir=audit_dir,
                     provider=provider,
-                    workdir=workdir,
+                    workdir=eff_workdir_1,
                     run_state=active_run,
                 )
             )
@@ -1289,7 +1297,7 @@ def run_verification(
     except CouncilCancelled:
         raise
     except Exception as exc:
-        result["error"] = f"verifier run failed: {exc}"
+        result["error"] = _redact_sensitive_excerpt(f"verifier run failed: {exc}", 500)
         result["verification_incomplete"] = True
         result["receipts"] = [{
             "criterion_id": "verifier_agent",
@@ -1324,10 +1332,10 @@ def run_verification(
             "stderr_tail": result["error"],
         }]
         return result
-    findings = _parse_findings(text)
-    if rc != 0 and not findings:
+    if rc != 0:
         result["error"] = f"verifier exited with code {rc}"
         result["verification_incomplete"] = True
+        result["ran"] = False
         result["receipts"] = [{
             "criterion_id": "verifier_agent",
             "command": " ".join(command[:3]),
@@ -1336,19 +1344,36 @@ def run_verification(
             "stderr_tail": _redact_sensitive_excerpt(text or str(result["error"]), 500),
         }]
         return result
-    result["findings"] = findings
-    result["ran"] = bool(findings)
-    # Shape findings as engine receipts so deliberation._format_receipts renders
-    # them (it reads criterion_id/command/status/exit_code/stdout_tail/stderr_tail).
-    # We map: label->criterion_id, status stays, detail->stdout_tail (pass) or
-    # stderr_tail (fail) so the detail actually shows in the evidence block.
+    findings = _parse_findings(text)
+    if not findings:
+        result["error"] = "verifier returned no parseable findings"
+        result["verification_incomplete"] = True
+        result["ran"] = False
+        result["receipts"] = [{
+            "criterion_id": "verifier_agent",
+            "command": " ".join(command[:3]),
+            "status": "error",
+            "exit_code": 1,
+            "stderr_tail": _redact_sensitive_excerpt(text or str(result["error"]), 500),
+        }]
+        return result
+    if len(findings) < len(attributed):
+        result["verification_incomplete"] = True
+        result["error"] = f"verifier returned {len(findings)} finding(s) for {len(attributed)} requested check(s)"
     receipts = []
+    saw_command_backed = False
     for f in findings:
         st = str(f.get("status", "unverified")).strip().lower()
-        detail = str(f.get("detail", ""))
+        cmd_s = str(f.get("command", "")).strip()
+        if st == "pass" and not cmd_s:
+            st = "unverified"
+            f["status"] = "unverified"
+        if cmd_s:
+            saw_command_backed = True
+        detail = _redact_sensitive_excerpt(str(f.get("detail", "")), 500)
         rec = {
             "criterion_id": str(f.get("label", ""))[:80] or "check",
-            "command": str(f.get("command", "")),
+            "command": cmd_s,
             "status": st,
             "exit_code": 0 if st == "pass" else (1 if st == "fail" else None),
         }
@@ -1357,6 +1382,12 @@ def run_verification(
         else:
             rec["stderr_tail"] = detail
         receipts.append(rec)
+    if not saw_command_backed:
+        result["verification_incomplete"] = True
+        if not result.get("error"):
+            result["error"] = "verifier returned findings without executed evidence commands"
+    result["findings"] = findings
+    result["ran"] = bool(findings) and saw_command_backed
     result["receipts"] = receipts
     _attribute_findings(result, attributed)
     return result
@@ -1550,6 +1581,13 @@ def run_deep_verifier_tmux(
     )
     from .watchdog import run_with_watchdog
 
+    try:
+        raw_max_wall = float(os.environ.get("COUNCIL_VERIFIER_MAX_WALL_S", "1200.0"))
+    except (TypeError, ValueError):
+        raw_max_wall = 1200.0
+    if raw_max_wall <= 0 and os.environ.get("COUNCIL_ALLOW_UNBOUNDED", "").strip().lower() not in {"1", "true", "yes"}:
+        raise ValueError("COUNCIL_VERIFIER_MAX_WALL_S must be > 0 unless COUNCIL_ALLOW_UNBOUNDED=1")
+
     out = result if result is not None else {
         "ran": False, "provider": provider, "strategy": "deep_tmux",
         "brief": [a["item"] for a in attributed], "attributed": attributed,
@@ -1683,12 +1721,6 @@ def run_deep_verifier_tmux(
         except (TypeError, ValueError):
             return default
 
-    try:
-        raw_max_wall = float(os.environ.get("COUNCIL_VERIFIER_MAX_WALL_S", "1200.0"))
-    except (TypeError, ValueError):
-        raw_max_wall = 1200.0
-    if raw_max_wall <= 0 and os.environ.get("COUNCIL_ALLOW_UNBOUNDED", "").strip().lower() not in {"1", "true", "yes"}:
-        raise ValueError("COUNCIL_VERIFIER_MAX_WALL_S must be > 0 unless COUNCIL_ALLOW_UNBOUNDED=1")
 
     from .client import _unlink_running_marker, _write_running_marker
     from .watchdog import _build_verifier_landlock_ro_preexec
@@ -1760,7 +1792,7 @@ def run_deep_verifier_tmux(
         "runner": wres.runner,
         "duration_s": wres.duration_s,
         "heartbeats": wres.heartbeats,
-        "stall_reason": wres.stall_reason,
+        "stall_reason": _redact_sensitive_excerpt(wres.stall_reason, 300),
     }
     raw_text = ""
     if wres.log_path:
@@ -1783,9 +1815,9 @@ def run_deep_verifier_tmux(
         out["independent_findings"] = independent
         out["missing_request_ids"] = missing_ids
         out["stall_status"] = wres.status
-        out["stall_reason"] = wres.stall_reason
+        out["stall_reason"] = _redact_sensitive_excerpt(wres.stall_reason, 300)
         out["verification_incomplete"] = True
-        out["error"] = wres.stall_reason or wres.status
+        out["error"] = _redact_sensitive_excerpt(wres.stall_reason or wres.status, 300)
         out["receipts"] = [{
             "criterion_id": "verifier_watchdog",
             "command": " ".join(command[:4]),
@@ -1800,7 +1832,7 @@ def run_deep_verifier_tmux(
     out["independent_findings"] = independent
     out["missing_request_ids"] = missing_ids
     if wres.status == "failed":
-        err_msg = wres.stall_reason or f"verifier exited with code {wres.exit_code}"
+        err_msg = _redact_sensitive_excerpt(wres.stall_reason or f"verifier exited with code {wres.exit_code}", 300)
         out["verification_incomplete"] = True
         out["error"] = err_msg
         out["receipts"] = [{

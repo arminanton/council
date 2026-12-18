@@ -200,8 +200,16 @@ class _ProgressTracker:
                 else:
                     # If an explicit _PROGRESS_TOKEN_RE exists ("Step 1 of 10", "20%") and norm_sig did not change,
                     # the actual work step is frozen; never allow an unlabeled counter/footer to reset stall tracking.
+                    _bare_tick_only = bool(
+                        raw_sample
+                        and all(
+                            not ln.strip() or bool(re.match(r"^\s*(?:tick|heartbeat|frame|clock|uptime)\b", ln, re.IGNORECASE))
+                            for ln in raw_sample.splitlines()
+                        )
+                    )
                     numeric_advancing = (
-                        (not has_frozen_progress_token or len(line_tuples) >= 2)
+                        not _bare_tick_only
+                        and (not has_frozen_progress_token or len(line_tuples) >= 2)
                         and norm_sig != "__SPINNER_ONLY__"
                         and bool(raw_sig)
                         and raw_sig not in self.seen_raw_sigs
@@ -791,8 +799,17 @@ def _create_sealed_stdin_fd(data: bytes) -> int:
             if n_w <= 0:
                 raise OSError("short write to staged stdin fallback")
             off += n_w
-        ro_fd = os.open(tmp_p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        os.unlink(tmp_p)
+        w_st = os.fstat(w_fd)
+        proc_fd_p = f"/proc/self/fd/{w_fd}"
+        if os.path.exists(proc_fd_p):
+            os.unlink(tmp_p)
+            ro_fd = os.open(proc_fd_p, os.O_RDONLY)
+        else:
+            ro_fd = os.open(tmp_p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            os.unlink(tmp_p)
+        ro_st = os.fstat(ro_fd)
+        if not stat.S_ISREG(ro_st.st_mode) or (ro_st.st_dev, ro_st.st_ino) != (w_st.st_dev, w_st.st_ino):
+            raise OSError("staged stdin fallback inode mismatch")
         os.close(w_fd)
         w_fd = -1
         os.lseek(ro_fd, 0, os.SEEK_SET)

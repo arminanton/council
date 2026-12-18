@@ -856,6 +856,12 @@ def audit_verifier_manifest(
         issues.append("Verifier log_path has invalid type")
     if verifier_log_path is not None:
         lp: Path | None = Path(verifier_log_path)
+        if isinstance(raw_log_path, str) and raw_log_path.strip():
+            try:
+                if Path(raw_log_path).expanduser().resolve() != Path(verifier_log_path).expanduser().resolve():
+                    issues.append("Verifier result log_path does not match audited verifier_log_path")
+            except OSError:
+                issues.append("Verifier result log_path cannot be resolved against verifier_log_path")
     elif isinstance(raw_log_path, str) and raw_log_path:
         lp = Path(raw_log_path)
     else:
@@ -986,7 +992,11 @@ def audit_verifier_manifest(
                 issues.append(f"Verifier {rid}: observed_excerpt too short")
             elif not searchable_log:
                 issues.append(f"Verifier {rid}: verifier log missing or contains no tool-output evidence")
-            elif norm_excerpt[:80] not in searchable_log:
+            elif norm_excerpt not in searchable_log and not all(
+                _normalize_ws(seg) in searchable_log
+                for seg in str(item.get("observed_excerpt") or "").splitlines()
+                if _normalize_ws(seg)
+            ):
                 issues.append(f"Verifier {rid}: observed_excerpt not found in verifier log")
             else:
                 verified += 1
@@ -1172,17 +1182,29 @@ def audit_critics_and_verifier(
                     flaws.append(f"{f.get('id', '?')}: {q_detail}")
             elif fquote:
                 norm_fq = _normalize_ws(fquote)
-                local_refs = [
-                    *(f.get("receipt_ids") or []),
+                raw_rids_field = f.get("receipt_ids")
+                raw_ev_field = f.get("evidence")
+                malformed_scalar_ref = (
+                    (raw_rids_field is not None and not isinstance(raw_rids_field, (list, tuple)))
+                    or (raw_ev_field is not None and not isinstance(raw_ev_field, (list, tuple)))
+                )
+                explicit_rid_list = [
+                    *(raw_rids_field if isinstance(raw_rids_field, (list, tuple)) else []),
                     f.get("receipt_id") or "",
-                    *(f.get("evidence") or []),
                 ]
+                ev_list = list(raw_ev_field) if isinstance(raw_ev_field, (list, tuple)) else []
+                local_refs = [*explicit_rid_list, *ev_list]
+                has_explicit_rids = any(str(x).strip() for x in explicit_rid_list)
                 has_local_refs = any(str(x).strip() for x in local_refs)
-                ref_source = local_refs if has_local_refs else raw_cits
+                ref_source = explicit_rid_list if has_explicit_rids else (local_refs if has_local_refs else raw_cits)
                 cited_rids: list[str] = []
-                missing_local_rid = False
+                missing_local_rid = malformed_scalar_ref
                 for cand_r in ref_source:
-                    cs = str(cand_r).strip()
+                    if not isinstance(cand_r, str):
+                        if cand_r:
+                            missing_local_rid = True
+                        continue
+                    cs = cand_r.strip()
                     if not cs:
                         continue
                     base_cs = cs.split(":", 1)[0].strip()
@@ -1190,7 +1212,7 @@ def audit_critics_and_verifier(
                     if resolved_key is not None:
                         if resolved_key not in cited_rids:
                             cited_rids.append(resolved_key)
-                    elif has_local_refs and (cs in valid_receipt_ids or base_cs in valid_receipt_ids):
+                    elif has_explicit_rids or has_local_refs:
                         missing_local_rid = True
                 if not cited_rids or missing_local_rid:
                     matched_receipt = False

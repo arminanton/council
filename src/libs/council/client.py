@@ -685,11 +685,12 @@ def _cli_command(provider: str, model: str, prompt: str, *, stateless: bool = Tr
         return cmd
     if (provider or "").strip().lower() in {"claude", "claude-cli", "claude-code"}:
         claude_bin = os.environ.get("CLAUDE_CLI", "").strip() or "claude"
-        cmd = [claude_bin, "-p", prompt, "--output-format", "json"]
+        cmd = [claude_bin, "--output-format", "json"]
         if stateless:
             cmd += ["--tools", ""]
         if model and model.strip().lower() not in {"", "default"}:
             cmd += ["--model", model.strip()]
+        cmd += ["-p", prompt]
         return cmd
     raise ValueError(f"Unsupported Council provider: {provider}")
 
@@ -709,7 +710,16 @@ def _audit_root() -> Path:
 
     p = get_paths().audit_dir
     p.mkdir(parents=True, exist_ok=True)
-    (p / "_running").mkdir(parents=True, exist_ok=True)
+    run_p = p / "_running"
+    run_p.mkdir(parents=True, exist_ok=True)
+    uid = os.geteuid()
+    for _d in (p, run_p):
+        try:
+            _st = os.lstat(str(_d))
+            if not os.path.islink(str(_d)) and _st.st_uid == uid and (_st.st_mode & 0o077) != 0:
+                os.chmod(str(_d), 0o700)
+        except OSError as _chmod_exc:
+            logger.debug("audit dir chmod skipped (%s): %s", _d, _chmod_exc)
     return p
 
 
@@ -843,7 +853,7 @@ def _unlink_pinned_entry(reg_dir: Path, filename: str, exp_dev: int, exp_ino: in
 def _unlink_running_marker(marker: Path) -> None:
     """Unlink only the exact pinned run marker inode(s) created by _write_running_marker."""
     key = os.path.abspath(str(marker))
-    pinned = _PINNED_MARKER_INODES.pop(key, None)
+    pinned = _PINNED_MARKER_INODES.get(key)
     if pinned is not None:
         for reg_dir, exp_dev, exp_ino in pinned:
             _unlink_pinned_entry(reg_dir, marker.name, exp_dev, exp_ino)
@@ -859,8 +869,40 @@ def _unlink_running_marker(marker: Path) -> None:
         finally:
             os.close(dfd)
 
+
 def _sanitize_marker_val(val: object, limit: int = 512) -> str:
     return str(val).replace("\r", " ").replace("\n", " ").strip()[:limit]
+
+
+def _redact_cmd_for_audit(cmd: list[str], *, stream_stdin_len: int | None = None) -> str:
+    if not cmd:
+        return ""
+    tokens = [str(x) for x in cmd]
+    out: list[str] = []
+    i = 0
+    redacted_any = False
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in {"-p", "--prompt"} and (i + 1) < len(tokens):
+            out.append(_sanitize_marker_val(tok, 64))
+            out.append(f"<PROMPT len={len(tokens[i + 1])} chars>")
+            redacted_any = True
+            i += 2
+            continue
+        if tok.startswith("--prompt="):
+            val = tok.split("=", 1)[1]
+            out.append(f"--prompt=<PROMPT len={len(val)} chars>")
+            redacted_any = True
+            i += 1
+            continue
+        out.append(_sanitize_marker_val(tok, 256))
+        i += 1
+    if stream_stdin_len is not None:
+        out.append(f"<STDIN:stream-json len={stream_stdin_len} chars>")
+        return " ".join(out)
+    if not redacted_any and len(tokens) >= 2 and tokens[-1] != "-":
+        out[-1] = f"<PROMPT len={len(tokens[-1])} chars>"
+    return " ".join(out)
 
 
 def _write_running_marker(
@@ -882,8 +924,7 @@ def _write_running_marker(
     clean_run_id = re.sub(r"[^A-Za-z0-9_.-]", "_", _sanitize_marker_val(run_id, 160)) or "run"
     fname = f"{clean_run_id}.run"
     marker = run_sub / fname
-    cmd_head = _sanitize_marker_val(" ".join(str(x) for x in cmd[:-1]), 512) if cmd else ""
-    cmd_summary = f"{cmd_head} <PROMPT len={len(str(cmd[-1]))} chars>" if cmd else ""
+    cmd_summary = _redact_cmd_for_audit(cmd)
     lines = [
         f"run_id: {clean_run_id}",
         f"pid: {int(pid)}",
@@ -925,6 +966,8 @@ def _write_running_marker(
                     os.close(mirror_fd)
                 except OSError as _mclose_exc:
                     logger.debug("mirror_fd close skipped: %s", _mclose_exc)
+    if len(_PINNED_MARKER_INODES) > 4096:
+        _PINNED_MARKER_INODES.pop(next(iter(_PINNED_MARKER_INODES)), None)
     _PINNED_MARKER_INODES[os.path.abspath(str(marker))] = pinned_records
     return marker
 
@@ -1533,22 +1576,16 @@ def _strip_omniglyph_banner(err_text: str) -> str:
 def _detect_agy_envelope_truncation(raw_text: str, raw_stderr: str, *, stream_json: bool = False) -> bool:
     """Detect binary `<truncated N bytes>` markers across CLI transport/envelope metadata (live & forensic parity)."""
     del stream_json
-    if _BINARY_TRUNC_RE.search(_strip_omniglyph_banner(raw_stderr)):
+    if _BINARY_TRUNC_RE.search(raw_stderr or ""):
         return True
     if not raw_text:
         return False
     main_part = raw_text
     if "\n# ---- stderr ----\n" in raw_text:
         main_part, trailing_err = raw_text.split("\n# ---- stderr ----\n", 1)
-        if _BINARY_TRUNC_RE.search(_strip_omniglyph_banner(trailing_err)):
+        if _BINARY_TRUNC_RE.search(trailing_err):
             return True
-    active_lines = [
-        ln
-        for ln in main_part.splitlines()
-        if ln.strip()
-        and not ln.lstrip().startswith("[omniglyph]")
-        and not _COUNCIL_AUDIT_HEADER_RE.match(ln)
-    ]
+    active_lines = [ln for ln in main_part.splitlines() if ln.strip()]
     if not active_lines:
         return False
     joined = "\n".join(active_lines)
@@ -1761,10 +1798,9 @@ async def cli_call(
         log_path = audit_dir / f"run-{run_id}.log"
         log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         log_fh = os.fdopen(log_fd, "wb", buffering=0)
-        cmd_desc = (
-            f"{' '.join(command)} <STDIN:stream-json len={len(full_prompt)} chars>"
-            if used_stream_json
-            else f"{' '.join(command[:-1])} <PROMPT len={len(full_prompt)} chars>"
+        cmd_desc = _redact_cmd_for_audit(
+            list(command),
+            stream_stdin_len=(len(full_prompt) if used_stream_json else None),
         )
         header = (
             f"# council run {run_id}\n"
@@ -1952,18 +1988,17 @@ async def cli_call(
                     raw_err_obj = jobj.get("error")
                     err_node: dict[str, Any] = raw_err_obj if isinstance(raw_err_obj, dict) else jobj
                     ecode = err_node.get("code") or jobj.get("status_code") or jobj.get("code")
+                    ecode_s = str(ecode).strip() if ecode is not None else ""
+                    explicit_non_429_http = ecode_s.isdigit() and ecode_s != "429"
                     estat = str(err_node.get("status") or jobj.get("status") or "").strip().upper()
                     etype = str(err_node.get("type") or "").strip().lower()
                     emsg = str(err_node.get("message") or "")
-                    if (
+                    if not explicit_non_429_http and (
                         ecode == 429
-                        or str(ecode) == "429"
+                        or ecode_s == "429"
                         or estat in {"RESOURCE_EXHAUSTED", "QUOTA_EXHAUSTED"}
                         or etype in {"insufficient_quota", "rate_limit_error", "quota_exhausted", "resource_exhausted"}
-                        or (
-                            _dict_has_error_signal(jobj)
-                            and bool(re.search(r"\b(?:RESOURCE_EXHAUSTED|Individual quota reached|QUOTA_EXHAUSTED|HTTP\s+429|status\s+429)\b", emsg))
-                        )
+                        or bool(re.search(r"\b(?:RESOURCE_EXHAUSTED|Individual quota reached|QUOTA_EXHAUSTED|HTTP\s+429|status\s+429)\b", emsg))
                     ):
                         json_quota_hit = True
                         break

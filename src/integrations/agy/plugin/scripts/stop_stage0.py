@@ -548,9 +548,10 @@ def _is_verified_council_subprocess() -> bool:
         repo_ws = Path(os.path.abspath(__file__)).parents[5] / "workspace" / "audit" / "_running"
         if repo_ws not in cand_dirs:
             cand_dirs.append(repo_ws)
-        home_ws = Path(os.path.expanduser("~/.council/workspace")) / "audit" / "_running"
-        if home_ws not in cand_dirs:
-            cand_dirs.append(home_ws)
+        for _h_ws in ("~/.gemini/council", "~/.council/workspace"):
+            home_ws = Path(os.path.expanduser(_h_ws)) / "audit" / "_running"
+            if home_ws not in cand_dirs:
+                cand_dirs.append(home_ws)
     open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     for run_dir in cand_dirs:
         reg_fd = _open_trusted_registry_fd(run_dir, uid)
@@ -558,6 +559,7 @@ def _is_verified_council_subprocess() -> bool:
             continue
         try:
             candidates: list[tuple[int, str]] = []
+            scan_fd = -1
             try:
                 scan_fd = os.dup(reg_fd)
                 with os.scandir(scan_fd) as it:
@@ -573,6 +575,13 @@ def _is_verified_council_subprocess() -> bool:
                         candidates.append((est.st_mtime_ns, entry.name))
             except OSError:
                 continue
+            finally:
+                if scan_fd >= 0:
+                    try:
+                        os.close(scan_fd)
+                    except OSError as _sc_exc:
+                        if os.environ.get("COUNCIL_DEBUG_HOOK"):
+                            sys.stderr.write(f"stop_stage0 scan_fd close warning: {_sc_exc}\n")
             candidates.sort(key=lambda item: item[0], reverse=True)
             for _mtime, mname in candidates[:4096]:
                 try:
