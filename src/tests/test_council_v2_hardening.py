@@ -2992,6 +2992,15 @@ def test_wave11_comprehensive_closure_regressions(
         "\n".join([
             json.dumps({"type": "system", "subtype": "init"}),
             json.dumps({
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pytest"}},
+                        {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "pytest"}},
+                    ]
+                },
+            }),
+            json.dumps({
                 "type": "user",
                 "message": {
                     "content": [
@@ -3084,3 +3093,157 @@ def test_wave11_comprehensive_closure_regressions(
         patch.object(client, "_write_private_text", side_effect=OSError("disk full")),
     ):
         assert client.hermes_native_call("sys", "p").tool_calls_verified is False
+
+
+def test_wave12_v12_gate_closures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-vacuous regressions for every Wave 12 runtime and critic security closure."""
+    import asyncio
+    import shlex
+
+    from council import client, deliberation, forensics, prompts, watchdog
+
+    repo_root = Path(__file__).resolve().parents[2]
+    hooks_cfg = json.loads((repo_root / "src/integrations/agy/plugin/hooks.json").read_text(encoding="utf-8"))
+    stop_cmd_argv = shlex.split(hooks_cfg["stage0-stop-guard"]["Stop"][0]["command"])
+
+    # 1. Execute exact hooks.json command via subprocess.run with a trusted fixture guard
+    plug_dir = tmp_path / "plug"
+    (plug_dir / "scripts").mkdir(parents=True, mode=0o700)
+    os.chmod(tmp_path, 0o700)
+    os.chmod(plug_dir, 0o700)
+    guard_script = plug_dir / "scripts" / "stop_stage0.py"
+    guard_script.write_text(
+        'import json, sys\nsys.stdout.write(json.dumps({"decision": "allow", "fixture": "w12"}) + "\\n")\n',
+        encoding="utf-8",
+    )
+    guard_script.chmod(0o700)
+    hook_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "AGY_PLUGIN_ROOT": str(plug_dir),
+    }
+    raw_stop_cmd = hooks_cfg["stage0-stop-guard"]["Stop"][0]["command"]
+    for run_args in (stop_cmd_argv, ["/bin/sh", "-c", raw_stop_cmd]):
+        p_hook = subprocess.run(run_args, input="{}", env=hook_env, capture_output=True, text=True, timeout=10.0)
+        assert p_hook.returncode == 0 and json.loads(p_hook.stdout.strip())["fixture"] == "w12"
+
+    # 2. _write_private_text refuses intermediate symlink directory; _redact_cmd_for_audit redacts --settings;
+    #    _unlink_running_marker leaves unrecorded replacement marker untouched
+    real_dst = tmp_path / "real_dst"
+    real_dst.mkdir(mode=0o700)
+    sym_parent = tmp_path / "sym_ws"
+    sym_parent.symlink_to(real_dst, target_is_directory=True)
+    with pytest.raises(PermissionError):
+        client._write_private_text(sym_parent / "audit" / "leak.log", "SENTINEL")
+    assert not list(real_dst.rglob("*"))
+
+    red_settings = client._redact_cmd_for_audit(["claude", "--settings", '{"apiKey":"INLINE_SENTINEL"}', "-p", "hi"])
+    assert "INLINE_SENTINEL" not in red_settings and "<REDACTED>" in red_settings
+
+    ws_w12 = tmp_path / "ws_w12"
+    (ws_w12 / "audit" / "_running").mkdir(parents=True, mode=0o700)
+    os.chmod(ws_w12, 0o700)
+    os.chmod(ws_w12 / "audit", 0o700)
+    monkeypatch.setenv("COUNCIL_WORKSPACE", str(ws_w12))
+    untracked_mk = ws_w12 / "audit" / "_running" / "manual.run"
+    untracked_mk.write_text("run_id: manual\n---\n", encoding="utf-8")
+    untracked_mk.chmod(0o600)
+    client._unlink_running_marker(untracked_mk)
+    assert untracked_mk.exists()
+
+    # 3. Recursive JSON quota conflict (nested 429 + outer 503, and HTTP 507 in message) vs isolated 429 control
+    q_bin = tmp_path / "q_w12.py"
+    monkeypatch.setenv("CODEX_CLI", str(q_bin))
+    for payload_obj, exp_is_quota in (
+        ({"error": {"code": 429, "message": "HTTP 429"}}, True),
+        ({"status_code": 503, "error": {"code": 429, "message": "rate limit"}}, False),
+        ({"error": {"type": "insufficient_quota", "message": "upstream HTTP 507 storage full"}}, False),
+    ):
+        q_bin.write_text(
+            f"#!{sys.executable}\nimport json, sys\nprint(json.dumps({payload_obj!r}))\nsys.exit(1)\n",
+            encoding="utf-8",
+        )
+        q_bin.chmod(0o700)
+        with pytest.raises(RuntimeError) as q_err:
+            asyncio.run(client.cli_call("sys", "msg", provider="codex", model="default"))
+        assert isinstance(q_err.value, client.CouncilQuotaExhaustedError) is exp_is_quota
+
+    # 4. AGY step_update sibling transport truncation detected while model/tool payload ignored
+    agy_sib_trunc = json.dumps({
+        "event": "step_update",
+        "transport_warning": "<truncated 128 bytes>",
+        "step_update": {"step_type": "agent_response", "text": "clean"},
+    })
+    agy_model_trunc = json.dumps({
+        "event": "step_update",
+        "step_update": {"step_type": "agent_response", "text": "<truncated 128 bytes>"},
+    })
+    assert client._detect_agy_envelope_truncation(agy_sib_trunc, "") is True
+    assert client._detect_agy_envelope_truncation(agy_model_trunc, "") is False
+
+    # 5. _resolve_lane failover lock overrides COUNCIL_DELIBERATOR_PROVIDER & cross-shard VR deduplication
+    monkeypatch.setenv("COUNCIL_DELIBERATOR_PROVIDER", "codex")
+    monkeypatch.setenv("COUNCIL_PROVIDER_SKEPTIC", "codex")
+    locked_prov, _ = deliberation._resolve_lane(
+        "skeptic", "deliberator", {"provider": "claude", "model": "default", "_failover_locked": True}, "claude", "default"
+    )
+    assert locked_prov == "claude"
+    merged_sh = deliberation._merge_sharded_deliberations([
+        [{"persona": "skeptic", "verification_requests": [{"id": "V1", "instruction": "Run pytest", "target": "a.py", "check_type": "cmd"}]}],
+        [{"persona": "skeptic", "verification_requests": [{"id": "V2", "instruction": "run   pytest", "target": "a.py", "check_type": "cmd"}]}],
+    ])
+    assert len(merged_sh[0]["verification_requests"]) == 1
+
+    # 6. Forensics mandatory receipts for non-empty manifest & secret redaction in searchable text
+    sec_log = ws_w12 / "audit" / "sec.log"
+    sec_log.write_text(
+        "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "t1"}),
+            json.dumps({
+                "type": "item.completed",
+                "item": {
+                    "type": "command_execution",
+                    "command": "check",
+                    "exit_code": 0,
+                    "aggregated_output": "token sk-secret1234567890abcdef verified_ok_12345",
+                },
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    sec_log.chmod(0o600)
+    searchable_s = forensics._extract_searchable_from_file(sec_log, provider="codex")
+    assert "sk-secret1234567890abcdef" not in searchable_s and "[REDACTED]" in searchable_s
+    no_rc_res = {
+        "ran": True,
+        "strategy": "deep_tmux",
+        "provider": "codex",
+        "log_path": str(sec_log),
+        "manifest": [{"request_id": "R1", "status": "CONFIRMED_PASS", "evidence_command": "check", "observed_excerpt": "verified_ok_12345"}],
+    }
+    assert forensics.audit_verifier_manifest(no_rc_res, repo_root=real_dst, audit_root=ws_w12 / "audit")["ok"] is False
+
+    # 7. Tmux 0-byte stdin_data=b"" succeeds cleanly & arbiter prompt stays compact across large findings
+    z_res = watchdog.run_with_watchdog(
+        [sys.executable, "-c", "import sys; assert sys.stdin.buffer.read() == b''; print('EMPTY_STDIN_OK')"],
+        workdir=real_dst,
+        log_path=ws_w12 / "audit" / "zero_stdin.log",
+        runner="tmux",
+        heartbeat_s=0.2,
+        stall_s=10.0,
+        max_wall_s=15.0,
+        stdin_data=b"",
+    )
+    assert z_res.status == "completed" and z_res.exit_code == 0 and "EMPTY_STDIN_OK" in z_res.stdout
+
+    big_delibs = [
+        {
+            "persona": f"critic_{i}",
+            "findings": [{"id": f"F-{i}-{j}", "severity": "major", "file": "x.py", "line": j, "claim": "C" * 900} for j in range(40)],
+        }
+        for i in range(6)
+    ]
+    arb_prompt = prompts.arbiter_user("check", big_delibs, nonce="n123")
+    assert len(arb_prompt) < 160000

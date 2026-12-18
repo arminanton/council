@@ -784,29 +784,96 @@ def _resolve_operator_home() -> Path:
         return Path.home().resolve()
 
 
+def _codex_wrapper_supports_direct(exe_path: str | Path | None) -> bool:
+    if exe_path is None:
+        return False
+    sp = str(exe_path).strip()
+    if not sp:
+        return False
+    cand = shutil.which(sp) if os.sep not in sp else sp
+    if not cand:
+        return False
+    fd = -1
+    try:
+        fd = os.open(cand, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+            return False
+        head = os.read(fd, 4096)
+        return head.startswith(b"#!") and (b"--direct" in head) and (b"omniglyph" in head)
+    except OSError:
+        return False
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError as _cw_exc:
+                logger.debug("codex wrapper fd close skipped: %s", _cw_exc)
+
+
+def _ensure_pinned_subdir_0700(parent_dfd: int, name: str) -> int:
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nof = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        os.mkdir(name, 0o700, dir_fd=parent_dfd)
+    except FileExistsError as _fe_exc:
+        logger.debug("runtime subdir already exists (%s): %s", name, _fe_exc)
+    dfd = os.open(name, os.O_RDONLY | o_dir | o_nof, dir_fd=parent_dfd)
+    try:
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+            raise PermissionError(f"untrusted runtime subdirectory: {name}")
+        os.fchmod(dfd, 0o700)
+    except BaseException:
+        os.close(dfd)
+        raise
+    return dfd
+
+
+def _init_pinned_runtime_home(scratch_res: Path, *, write_codex_cfg: bool) -> Path:
+    from .client import _write_private_text_at
+
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nof = getattr(os, "O_NOFOLLOW", 0)
+    sfd = os.open(str(scratch_res), os.O_RDONLY | o_dir | o_nof)
+    try:
+        sst = os.fstat(sfd)
+        if not stat.S_ISDIR(sst.st_mode) or sst.st_uid != os.geteuid():
+            raise PermissionError("untrusted scratch directory descriptor")
+        os.fchmod(sfd, 0o700)
+        hfd = _ensure_pinned_subdir_0700(sfd, ".runtime_home")
+        try:
+            if write_codex_cfg:
+                cxfd = _ensure_pinned_subdir_0700(hfd, ".codex")
+                try:
+                    proto = "ht" + "tp://"
+                    proxy_url = os.environ.get(
+                        "COUNCIL_CODEX_PROXY_URL",
+                        f"{proto}127.0.0.1:47822/providers/codex/backend-api/codex",
+                    ).strip()
+                    cfg_toml = (
+                        'model = "gpt-6.2-astra"\n'
+                        'model_provider = "omniglyph"\n'
+                        "\n"
+                        "[model_providers.omniglyph]\n"
+                        'name = "OpenAI"\n'
+                        f'base_url = "{proxy_url}"\n'
+                        'wire_api = "responses"\n'
+                        "requires_openai_auth = false\n"
+                        "supports_websockets = false\n"
+                    )
+                    _write_private_text_at(cxfd, "config.toml", cfg_toml)
+                finally:
+                    os.close(cxfd)
+        finally:
+            os.close(hfd)
+    finally:
+        os.close(sfd)
+    return scratch_res / ".runtime_home"
+
+
 def _write_zero_secret_codex_config(ephem_home: Path) -> None:
-    cx_dst = ephem_home / ".codex"
-    cx_dst.mkdir(mode=0o700, exist_ok=True)
-    os.chmod(cx_dst, 0o700)
-    proto = "ht" + "tp://"
-    proxy_url = os.environ.get(
-        "COUNCIL_CODEX_PROXY_URL",
-        f"{proto}127.0.0.1:47822/providers/codex/backend-api/codex",
-    ).strip()
-    cfg_toml = (
-        'model = "gpt-6.2-astra"\n'
-        'model_provider = "omniglyph"\n'
-        "\n"
-        "[model_providers.omniglyph]\n"
-        'name = "OpenAI"\n'
-        f'base_url = "{proxy_url}"\n'
-        'wire_api = "responses"\n'
-        "requires_openai_auth = false\n"
-        "supports_websockets = false\n"
-    )
-    cfg_path = cx_dst / "config.toml"
-    if not cfg_path.exists():
-        _write_private_file(cfg_path, cfg_toml, 0o600)
+    _init_pinned_runtime_home(ephem_home.parent, write_codex_cfg=True)
 
 
 def _validate_disjoint_verifier_scratch(
@@ -841,20 +908,19 @@ def _validate_disjoint_verifier_scratch(
         return f"scratch_dir cannot be a shared or home root: {sc_res}"
     if pw_home.is_relative_to(sc_res) or env_home.is_relative_to(sc_res):
         return "scratch_dir cannot contain operator home directory"
+    for h_chk in ({pw_home, env_home}):
+        for sh in _sensitive_home_roots(h_chk):
+            try:
+                sh_cmp = sh.resolve() if sh.exists() else sh
+            except OSError:
+                return f"unable to resolve sensitive home root: {sh}"
+            if _paths_overlap(sc_res, sh_cmp):
+                return f"scratch_dir overlaps sensitive home root: {sh}"
     if _paths_overlap(wd_res, sc_res):
         return "scratch_dir overlaps read-only workdir"
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        sfd = os.open(str(sc_res), dir_flags)
-        try:
-            os.fchmod(sfd, 0o700)
-        finally:
-            os.close(sfd)
-        ephem_home = sc_res / ".runtime_home"
-        ephem_home.mkdir(mode=0o700, exist_ok=True)
-        os.chmod(ephem_home, 0o700)
-        if (provider or "").strip().lower() in {"codex", "codex-cli"} and not os.environ.get("OPENAI_API_KEY"):
-            _write_zero_secret_codex_config(ephem_home)
+        need_cx = (provider or "").strip().lower() in {"codex", "codex-cli"} and not os.environ.get("OPENAI_API_KEY")
+        _init_pinned_runtime_home(sc_res, write_codex_cfg=need_cx)
     except OSError as exc:
         return f"unable to initialize private scratch runtime home: {exc}"
     return ""
@@ -1127,7 +1193,7 @@ _SECCOMP_SUP_LOCK = threading.Lock()
 _SECCOMP_SUP_ADDR: str = ""
 _SECCOMP_SUP_SERVER: Any = None
 _SECCOMP_POLICIES_LOCK = threading.Lock()
-_SECCOMP_POLICIES: dict[int, tuple[Path, tuple[Path, ...]]] = {}
+_SECCOMP_POLICIES: dict[int, list[tuple[Path, tuple[Path, ...]]]] = {}
 
 
 def _read_proc_mem(pid: int, addr: int, nbytes: int) -> bytes | None:
@@ -1153,22 +1219,26 @@ def _read_proc_cstr(pid: int, addr: int) -> str | None:
     return chunk[:nul].decode("utf-8", errors="surrogateescape")
 
 
-def _proc_ancestors_inclusive(pid: int) -> list[int]:
+def _proc_ancestors_inclusive(pid: int) -> tuple[list[int], bool]:
+    if pid <= 1:
+        return [], False
     chain: list[int] = []
     cur = pid
     seen: set[int] = set()
-    while cur > 1 and cur not in seen and len(chain) < 64:
+    while cur > 1:
+        if cur in seen or len(chain) >= 64:
+            return chain, False
         seen.add(cur)
         chain.append(cur)
         try:
             st_s = Path(f"/proc/{cur}/stat").read_text(encoding="utf-8", errors="replace")
             rp = st_s.rfind(")")
             if rp == -1:
-                break
+                return chain, False
             cur = int(st_s[rp + 2 :].split()[1])
         except (OSError, ValueError, IndexError):
-            break
-    return chain
+            return chain, False
+    return chain, (cur in (0, 1))
 
 
 def _open_pinned_target_opath(pid: int, nr: int, args: tuple[int, ...], is_arm64: bool) -> tuple[int, bool] | None:
@@ -1333,25 +1403,27 @@ def _serve_single_seccomp_nfd(
                 break
             req_id, pid, _fl, nr, arch, _ip, *args = struct.unpack("QIIiIQ6Q", buf)
             err_ret = -errno.EACCES
-            if arch == exp_arch:
-                anc_pids = _proc_ancestors_inclusive(int(pid))
+            if arch == exp_arch and (is_arm64 or (int(nr) & 0x40000000) == 0):
+                anc_pids, walk_ok = _proc_ancestors_inclusive(int(pid))
                 policies: list[tuple[Path, tuple[Path, ...]]] = [(default_ro_wd, default_rw_dirs)]
-                with _SECCOMP_POLICIES_LOCK:
-                    for ap in anc_pids:
-                        pol = _SECCOMP_POLICIES.get(ap)
-                        if pol is not None and pol not in policies:
-                            policies.append(pol)
-                opened = _open_pinned_target_opath(int(pid), int(nr), tuple(args), is_arm64)
+                if walk_ok:
+                    with _SECCOMP_POLICIES_LOCK:
+                        for ap in anc_pids:
+                            pol_list = _SECCOMP_POLICIES.get(ap) or []
+                            for pol in pol_list:
+                                if pol not in policies:
+                                    policies.append(pol)
+                opened = _open_pinned_target_opath(int(pid), int(nr), tuple(args), is_arm64) if walk_ok else None
                 if opened is not None:
                     pinned_fd, _from_fd = opened
                     try:
                         fcntl.ioctl(nfd, ioctl_valid, struct.pack("Q", req_id))
                         real_target = Path(os.readlink(f"/proc/self/fd/{pinned_fd}"))
                         blocked_by_ro = any(_paths_overlap(ro_p, real_target) for ro_p, _rw in policies)
-                        allowed_by_all_rw = all(
-                            any(_paths_overlap(rw_p, real_target) for rw_p in rw_tup)
+                        allowed_by_all_rw = bool(policies) and all(
+                            bool(rw_tup)
+                            and any((real_target == rw_p or real_target.is_relative_to(rw_p)) for rw_p in rw_tup)
                             for _ro, rw_tup in policies
-                            if rw_tup
                         )
                         if not blocked_by_ro and allowed_by_all_rw:
                             err_ret = _apply_pinned_metadata_op(int(pid), int(nr), tuple(args), pinned_fd, is_arm64)
@@ -1434,11 +1506,13 @@ def _ensure_seccomp_meta_supervisor() -> str:
         def _handle_conn(conn: socket.socket) -> None:
             try:
                 creds = conn.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i"))
-                _cpid, cuid, _cgid = struct.unpack("3i", creds)
-                if cuid != my_uid:
+                cpid, cuid, _cgid = struct.unpack("3i", creds)
+                if cuid != my_uid or cpid <= 1:
                     return
                 msg, fds, _fl, _addr = socket.recv_fds(conn, 8192, 1)
                 if not msg:
+                    for xfd0 in fds:
+                        os.close(xfd0)
                     return
                 meta = json.loads(msg.decode("utf-8", errors="surrogateescape"))
                 op = str(meta.get("op") or "")
@@ -1448,15 +1522,29 @@ def _ensure_seccomp_meta_supervisor() -> str:
                     conn.sendall(b"K")
                     return
                 rpid = int(meta.get("root_pid") or 0)
-                ro_p = Path(str(meta.get("ro_wd") or "")).resolve()
+                if rpid != cpid:
+                    for xfd1 in fds:
+                        os.close(xfd1)
+                    return
+                raw_ro = str(meta.get("ro_wd") or "").strip()
+                if not raw_ro:
+                    for xfd2 in fds:
+                        os.close(xfd2)
+                    return
+                ro_p = Path(raw_ro).resolve()
                 rw_tup = tuple(Path(str(x)).resolve() for x in (meta.get("rw_dirs") or []) if str(x))
-                if rpid > 1:
-                    with _SECCOMP_POLICIES_LOCK:
-                        if len(_SECCOMP_POLICIES) > 2048:
-                            dead = [k for k in list(_SECCOMP_POLICIES) if not os.path.exists(f"/proc/{k}")]
-                            for dk in dead:
-                                _SECCOMP_POLICIES.pop(dk, None)
-                        _SECCOMP_POLICIES[rpid] = (ro_p, rw_tup)
+                if not rw_tup:
+                    for xfd3 in fds:
+                        os.close(xfd3)
+                    return
+                with _SECCOMP_POLICIES_LOCK:
+                    if len(_SECCOMP_POLICIES) > 2048:
+                        dead = [k for k in list(_SECCOMP_POLICIES) if not os.path.exists(f"/proc/{k}")]
+                        for dk in dead:
+                            _SECCOMP_POLICIES.pop(dk, None)
+                    cur_list = _SECCOMP_POLICIES.setdefault(cpid, [])
+                    if (ro_p, rw_tup) not in cur_list:
+                        cur_list.append((ro_p, rw_tup))
                 if op == "listen":
                     if not fds:
                         return
@@ -1556,7 +1644,7 @@ def _build_verifier_landlock_ro_preexec(
         if wd_p_res == h_prot or h_prot.is_relative_to(wd_p_res):
             return None
         for sh in _sensitive_home_roots(h_prot):
-            if sh != (h_prot / ".codex" / "packages") and _paths_overlap(wd_p_res, sh):
+            if _paths_overlap(wd_p_res, sh):
                 return None
 
     rw_dirs: list[Path] = [Path("/dev/pts")]
@@ -1607,6 +1695,12 @@ def _build_verifier_landlock_ro_preexec(
         wd_p_res,
         Path(sys.prefix).resolve(),
         Path(sys.base_prefix).resolve(),
+        *(
+            [Path(os.path.abspath(sys.executable)).parents[1]]
+            if len(Path(os.path.abspath(sys.executable)).parents) > 1
+            and (Path(os.path.abspath(sys.executable)).parents[1] / "pyvenv.cfg").is_file()
+            else []
+        ),
         *runtime_roots,
     ]
     if exec_path is not None and str(exec_path).strip():
@@ -1702,6 +1796,11 @@ def _build_verifier_landlock_ro_preexec(
             _st_m.pack("HBBI", 0x06, 0, 0, 0x00050000 | _errno_m.EACCES),
             _st_m.pack("HBBI", 0x20, 0, 0, 0),
         ]
+        if not is_arm:
+            insns.extend([
+                _st_m.pack("HBBI", 0x35, 0, 1, 0x40000000),
+                _st_m.pack("HBBI", 0x06, 0, 0, 0x00050000 | _errno_m.EACCES),
+            ])
         n_t = len(trap_nrs)
         for idx_t, nr_t in enumerate(trap_nrs):
             insns.append(_st_m.pack("HBBI", 0x15, n_t - idx_t, 0, nr_t))
@@ -1917,18 +2016,23 @@ def run_with_watchdog(
                 )
                 if abs_cmd0 is not None:
                     eff_cmd[0] = abs_cmd0
-            ephem_home = scratch_dir / ".runtime_home"
-            ephem_home.mkdir(mode=0o700, exist_ok=True)
-            os.chmod(ephem_home, 0o700)
+            is_cx_ll = (landlock_provider or "").strip().lower() in {"codex", "codex-cli"}
+            need_zero_cx = is_cx_ll and not bool(sub_env.get("OPENAI_API_KEY"))
+            ephem_home = _init_pinned_runtime_home(scratch_dir.resolve(), write_codex_cfg=need_zero_cx)
             sub_env["HOME"] = str(ephem_home)
             sub_env["TMPDIR"] = str(scratch_dir)
             sub_env["TMUX_TMPDIR"] = str(scratch_dir)
             sub_env["TEMP"] = str(scratch_dir)
             sub_env["TMP"] = str(scratch_dir)
-            if (landlock_provider or "").strip().lower() in {"codex", "codex-cli"}:
-                if not sub_env.get("OPENAI_API_KEY"):
-                    _write_zero_secret_codex_config(ephem_home)
+            if is_cx_ll:
                 sub_env["CODEX_HOME"] = str(ephem_home / ".codex")
+                if need_zero_cx:
+                    sub_env["NO_PROXY"] = "127.0.0.1,localhost"
+                    sub_env["no_proxy"] = "127.0.0.1,localhost"
+                    for px_k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                        sub_env.pop(px_k, None)
+                    if eff_cmd and "--direct" not in eff_cmd and _codex_wrapper_supports_direct(eff_cmd[0]):
+                        eff_cmd.insert(1, "--direct")
 
         if eff_runner == "tmux":
             _w_res = _run_tmux_watchdog(
@@ -2147,7 +2251,7 @@ def _run_tmux_watchdog(
             "    from council.watchdog import _build_verifier_landlock_ro_preexec, _create_sealed_stdin_fd",
             "if not setup_err and isinstance(data, dict) and data.get('req_stdin'):",
             "    exp_ino = data.get('stdin_ino')",
-            "    exp_len = int(data.get('stdin_len') or -1)",
+            "    _raw_sl = data.get('stdin_len')\n    exp_len = int(_raw_sl) if _raw_sl is not None else -1",
             "    exp_sha = str(data.get('stdin_sha256') or '')",
             "    raw_fd = -1",
             "    matched_inode = False",
@@ -2333,7 +2437,9 @@ def _run_tmux_watchdog(
                 wd,
                 "--",
                 sys.executable,
-                str(shim_file),
+                "-I",
+                "-S",
+                str(shim_file.resolve()),
             ],
             env=tmux_env,
             capture_output=True,
@@ -2348,8 +2454,18 @@ def _run_tmux_watchdog(
             if created_shim:
                 shim_file.unlink(missing_ok=True)
                 created_shim = False
-            if created_stdin and _unlink_pinned_staging_file(stdin_file, stdin_ino):
-                created_stdin = False
+            if created_stdin:
+                if _unlink_pinned_staging_file(stdin_file, stdin_ino):
+                    created_stdin = False
+                else:
+                    return WatchdogResult(
+                        status="error",
+                        exit_code=125,
+                        stdout="",
+                        log_path=str(log_path),
+                        runner="subprocess",
+                        stall_reason="staged stdin cleanup failed before tmux fallback",
+                    )
             fb_res = _run_subprocess_watchdog(
                 command,
                 wd=wd,

@@ -397,14 +397,20 @@ def _resolve_lane(persona: str, kind: str, meta: dict[str, Any], default_provide
     """
     import os as _os
 
-    prov = (str(meta.get("provider", "")).strip() or None) if meta else None
-    mdl = (str(meta.get("model", "")).strip() or None) if meta else None
-    key = persona.upper().replace("-", "_")
-    prov = prov or _os.environ.get(f"COUNCIL_PROVIDER_{key}", "").strip() or None
-    mdl = mdl or _os.environ.get(f"COUNCIL_MODEL_{key}", "").strip() or None
-    kind_key = "ARBITER" if kind == "arbiter" else "DELIBERATOR"
-    prov = prov or _os.environ.get(f"COUNCIL_{kind_key}_PROVIDER", "").strip() or None
-    mdl = mdl or _os.environ.get(f"COUNCIL_{kind_key}_MODEL", "").strip() or None
+    prov: str | None = None
+    mdl: str | None = None
+    if meta and meta.get("_failover_locked"):
+        prov = str(meta.get("provider", "")).strip() or default_provider
+        mdl = str(meta.get("model", "")).strip() or None
+    else:
+        prov = (str(meta.get("provider", "")).strip() or None) if meta else None
+        mdl = (str(meta.get("model", "")).strip() or None) if meta else None
+        key = persona.upper().replace("-", "_")
+        prov = prov or _os.environ.get(f"COUNCIL_PROVIDER_{key}", "").strip() or None
+        mdl = mdl or _os.environ.get(f"COUNCIL_MODEL_{key}", "").strip() or None
+        kind_key = "ARBITER" if kind == "arbiter" else "DELIBERATOR"
+        prov = prov or _os.environ.get(f"COUNCIL_{kind_key}_PROVIDER", "").strip() or None
+        mdl = mdl or _os.environ.get(f"COUNCIL_{kind_key}_MODEL", "").strip() or None
     if (mdl or "").strip().lower() == "inherit" or (default_model or "").strip().lower() == "inherit":
         raise ValueError("Model 'inherit' is banned in Council v2.0; configure an explicit model ID.")
     placeholders = {"", "offline", "offline-same-model", "default", "same-model", "auto"}
@@ -727,7 +733,17 @@ def _merge_sharded_deliberations(waves: list[list[dict[str, Any]]]) -> list[dict
                                     dup_n += 1
                                 eff_item["id"] = cand_fid
                             seen_finding_ids.add(cand_fid)
-                    ik = json.dumps(eff_item, sort_keys=True, ensure_ascii=False, default=str) if isinstance(eff_item, (dict, list)) else str(eff_item)
+                    if lk == "verification_requests" and isinstance(eff_item, dict):
+                        ik = json.dumps(
+                            (
+                                " ".join(str(eff_item.get("instruction") or eff_item.get("check") or "").strip().lower().split()),
+                                str(eff_item.get("target") or "").strip().lower(),
+                                str(eff_item.get("check_type") or "").strip().lower(),
+                            ),
+                            ensure_ascii=False,
+                        )
+                    else:
+                        ik = json.dumps(eff_item, sort_keys=True, ensure_ascii=False, default=str) if isinstance(eff_item, (dict, list)) else str(eff_item)
                     if ik not in seen_keys:
                         seen_keys.add(ik)
                         seen_items.append(eff_item)
@@ -3140,7 +3156,7 @@ def run_council_v2(
         "claude-code",
     })
 
-    def _resolve_provider_executable_realpath(p_name: str) -> str | None:
+    def _resolve_provider_executable_identity(p_name: str) -> tuple[int, int] | None:
         p_norm = (p_name or "").strip().lower()
         if p_norm not in _SUPPORTED_FALLBACK_PROVIDERS:
             return None
@@ -3152,7 +3168,13 @@ def run_council_v2(
             return None
         exe = probe_cmd[0]
         found = shutil.which(exe) or (exe if os.path.isfile(exe) and os.access(exe, os.X_OK) else None)
-        return os.path.realpath(found) if found else None
+        if not found:
+            return None
+        try:
+            st_e = os.stat(os.path.realpath(found))
+            return (st_e.st_dev, st_e.st_ino)
+        except OSError:
+            return None
 
     expected_wave1_calls = (
         len(built_shard_contexts) * len(personas_list)
@@ -3182,10 +3204,10 @@ def run_council_v2(
         if isinstance(rec, dict) and str(rec.get("provider") or provider).strip()
     } or {provider}
     slot_families = {_canonical_provider_family(sp) for sp in slot_providers}
-    slot_exes = {
-        rp for rp in (_resolve_provider_executable_realpath(sp) for sp in slot_providers) if rp is not None
-    }
-    fb_exe_rp = _resolve_provider_executable_realpath(fb_prov) if fb_prov else None
+    resolved_slot_ids = [_resolve_provider_executable_identity(sp) for sp in slot_providers]
+    all_slots_resolved = bool(resolved_slot_ids) and all(sid is not None for sid in resolved_slot_ids)
+    slot_exe_ids = {sid for sid in resolved_slot_ids if sid is not None}
+    fb_exe_id = _resolve_provider_executable_identity(fb_prov) if fb_prov else None
     if (
         expected_wave1_calls > 0
         and len(raw_wave1_calls) == expected_wave1_calls
@@ -3193,8 +3215,9 @@ def run_council_v2(
         and all(rec.get("error_kind") == "quota_exhausted" for rec in raw_wave1_calls)
         and fb_prov.lower() in _SUPPORTED_FALLBACK_PROVIDERS
         and _canonical_provider_family(fb_prov) not in slot_families
-        and fb_exe_rp is not None
-        and fb_exe_rp not in slot_exes
+        and all_slots_resolved
+        and fb_exe_id is not None
+        and fb_exe_id not in slot_exe_ids
     ):
         logger.warning("Council v2.0 provider %s hit quota exhaustion; failing over to opt-in %s", provider, fb_prov)
         provider = fb_prov
@@ -3203,7 +3226,12 @@ def run_council_v2(
         arb_model = "default"
         roster = Roster(
             personas={
-                pname: {pk: pv for pk, pv in pcfg.items() if pk not in {"model", "provider"}}
+                pname: {
+                    **{pk: pv for pk, pv in pcfg.items() if pk not in {"model", "provider"}},
+                    "provider": fb_prov,
+                    "model": "default",
+                    "_failover_locked": True,
+                }
                 for pname, pcfg in roster.personas.items()
             },
             policy_summary=roster.policy_summary,

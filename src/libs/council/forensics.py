@@ -14,6 +14,8 @@ Replaces the 3 to 5 LLM forensic-auditor subagents completely:
 """
 from __future__ import annotations
 
+import shlex
+
 import json
 import logging
 import os
@@ -576,14 +578,17 @@ def _commands_match_forensic(claimed: str, recorded: str) -> bool:
         return False
     if c_norm == r_norm:
         return True
-    # Allow /bin/bash -lc '<claimed>' wrapper emitted by Codex CLI
-    for prefix in ("/bin/bash -lc ", "bash -lc ", "/bin/sh -c ", "sh -c "):
-        if r_norm.startswith(prefix):
-            inner = r_norm[len(prefix) :].strip()
-            if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in ("'", '"'):
-                inner = inner[1:-1].strip()
-            if _normalize_ws(inner) == c_norm:
-                return True
+    try:
+        r_parts = shlex.split(recorded)
+    except ValueError:
+        r_parts = []
+    if (
+        len(r_parts) == 3
+        and r_parts[0] in ("/bin/bash", "bash", "/bin/sh", "sh")
+        and r_parts[1] in ("-lc", "-c")
+    ):
+        if _normalize_ws(r_parts[2]) == c_norm:
+            return True
     return False
 
 
@@ -649,8 +654,19 @@ def _extract_tool_records_from_lines(
 
     def _push_rec(rec: _ToolRecord | None) -> None:
         nonlocal total_chars
-        if rec is None:
+        if rec is None or max_chars <= 0:
             return
+        if len(rec.norm_text) > max_chars:
+            clipped_norm = rec.norm_text[-max_chars:]
+            clipped_red = rec.redacted_norm_text[-max_chars:]
+            rec = _ToolRecord(
+                command=rec.command,
+                requires_command=rec.requires_command,
+                exit_code=rec.exit_code,
+                norm_text=clipped_norm,
+                redacted_norm_text=clipped_red,
+                had_secret=rec.had_secret,
+            )
         records.append(rec)
         total_chars += len(rec.norm_text)
         while len(records) > 1 and total_chars > max_chars:
@@ -678,7 +694,7 @@ def _extract_tool_records_from_lines(
                 su = o.get("step_update")
                 if isinstance(su, dict) and str(su.get("step_type") or "") == "tool":
                     st_val = str(su.get("state") or "").strip().upper()
-                    if st_val in _AGY_COMPLETED_STATES:
+                    if st_val in _AGY_COMPLETED_STATES or st_val in {"ERROR", "FAILED"}:
                         extracted: list[str] = []
                         ti = su.get("tool_info")
                         rec_cmd: str | None = None
@@ -695,7 +711,9 @@ def _extract_tool_records_from_lines(
                             {k: v for k, v in su.items() if k != "tool_info"},
                             extracted,
                         )
-                        if rec_ec is None:
+                        if st_val in {"ERROR", "FAILED"}:
+                            rec_ec = rec_ec if (rec_ec is not None and rec_ec != 0) else 1
+                        elif rec_ec is None:
                             rec_ec = 0
                         _push_rec(_build_tool_record(extracted, command=rec_cmd, requires_command=False, exit_code=rec_ec))
         elif bound_family == "codex":
@@ -708,16 +726,19 @@ def _extract_tool_records_from_lines(
                         _collect_tool_output_fields({k: v for k, v in item.items() if k != "result"}, extracted)
                         res_obj = item.get("result")
                         if isinstance(res_obj, dict):
-                            before_n = len(extracted)
                             _collect_tool_output_fields(res_obj, extracted)
-                            if len(extracted) == before_n:
-                                _collect_json_strings(res_obj, extracted)
                         elif isinstance(res_obj, (str, list)):
                             _collect_json_strings(res_obj, extracted)
                         raw_c = item.get("command") if itype == "command_execution" else (item.get("command") or item.get("name") or item.get("tool"))
                         rec_cmd = raw_c.strip() if isinstance(raw_c, str) and raw_c.strip() else None
                         raw_ec = item.get("exit_code")
-                        rec_ec = raw_ec if type(raw_ec) is int else None
+                        ist_low = str(item.get("status") or "").strip().lower()
+                        if type(raw_ec) is int:
+                            rec_ec = 1 if (ist_low in {"failed", "error"} and raw_ec == 0) else raw_ec
+                        elif ist_low in {"failed", "error"}:
+                            rec_ec = 1
+                        else:
+                            rec_ec = None
                         req_cmd = itype == "command_execution" and ("result" not in item)
                         _push_rec(_build_tool_record(extracted, command=rec_cmd, requires_command=req_cmd, exit_code=rec_ec))
         elif bound_family == "claude":
@@ -766,7 +787,7 @@ def _extract_searchable_from_lines(
     max_chars: int = 32 * 1024 * 1024,
 ) -> str:
     _seen, recs = _extract_tool_records_from_lines(lines, provider=provider, max_chars=max_chars)
-    return "\n".join(r.norm_text for r in recs)
+    return "\n".join(r.redacted_norm_text for r in recs)
 
 
 def _inspect_private_log_records(
@@ -860,6 +881,27 @@ def _inspect_private_log_records(
                 if bound_family and isinstance(obj, dict) and _detect_header_family(obj, allowed_family=bound_family) == bound_family:
                     header_line = s
                     break
+            # Stream remaining middle region on the SAME pinned descriptor for binary truncation markers
+            tail_start = max(scanned, size - max_bytes)
+            if not trunc_hit and tail_start > scanned:
+                fh.seek(scanned)
+                rem_mid = tail_start - scanned
+                carry = b""
+                while rem_mid > 0:
+                    chk_m = fh.read(min(262144, rem_mid))
+                    if not chk_m:
+                        break
+                    rem_mid -= len(chk_m)
+                    probe_b = carry + chk_m
+                    if _BINARY_TRUNC_RE.search(probe_b.decode("utf-8", errors="replace")):
+                        # Verify line-level envelope truncation if newline-delimited
+                        for pln in probe_b.splitlines():
+                            if _detect_agy_envelope_truncation(pln.decode("utf-8", errors="replace"), "", stream_json=True):
+                                trunc_hit = True
+                                break
+                        if trunc_hit:
+                            break
+                    carry = chk_m[-64:]
             if not header_line:
                 raw_tail0 = _read_tail_complete_lines(fh, size, max_bytes)
                 for raw_ln0 in raw_tail0.splitlines():
@@ -901,7 +943,7 @@ def _extract_searchable_from_file(
         max_line_bytes=max_line_bytes,
         max_chars=max_chars,
     )
-    return "\n".join(r.norm_text for r in recs) if ok_h else ""
+    return "\n".join(r.redacted_norm_text for r in recs) if ok_h else ""
 
 
 def _extract_log_searchable_text(log_text: str, *, provider: str = "") -> str:
@@ -1180,6 +1222,10 @@ def audit_verifier_manifest(
                     issues.append(
                         f"Verifier {rid}: observed_excerpt or evidence_command not matched in any single authenticated verifier tool record"
                     )
+                elif st == "CONFIRMED_PASS" and matched_rec.exit_code not in (None, 0):
+                    issues.append(
+                        f"Verifier {rid}: CONFIRMED_PASS requires recorded exit_code 0 (got {matched_rec.exit_code!r})"
+                    )
                 elif rid != "?":
                     verified += 1
                     verified_manifest_excerpts[rid] = norm_excerpt
@@ -1199,7 +1245,9 @@ def audit_verifier_manifest(
         else:
             issues.append(f"Verifier {rid}: unrecognized status {st!r}")
 
-    if manifest and (has_receipts_key or receipts_list):
+    if manifest and strategy == "deep_tmux" and not has_receipts_key:
+        issues.append("Verifier receipts missing for non-empty manifest")
+    elif manifest and (has_receipts_key or receipts_list):
         seen_rec_ids: set[str] = set()
         for rc_item in receipts_list:
             if not isinstance(rc_item, dict):
@@ -1219,12 +1267,16 @@ def audit_verifier_manifest(
                 if m_st == "CONFIRMED_PASS"
                 else ("fail" if m_st == "CONFIRMED_DEFECT" else "unverified")
             )
-            if "status" in rc_item:
+            if "status" not in rc_item:
+                issues.append(f"Verifier receipt {rc_id} missing mandatory status field")
+            else:
                 rc_st = str(rc_item.get("status") or "").strip().lower()
                 if rc_st != expected_rc_st:
                     issues.append(
                         f"Verifier receipt {rc_id} status {rc_st!r} contradicts manifest disposition {m_st!r}"
                     )
+            if m_st == "CONFIRMED_PASS" and ("exit_code" not in rc_item or rc_item.get("exit_code") is None):
+                issues.append(f"Verifier receipt {rc_id} missing concrete exit_code for CONFIRMED_PASS")
             if "exit_code" in rc_item and rc_item.get("exit_code") is not None:
                 rc_ec = rc_item.get("exit_code")
                 if type(rc_ec) is not int:

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-exec python3 -I -S - "$@" << 'PY'
+PY_BIN="/usr/bin/python3"
+[ -x "$PY_BIN" ] || PY_BIN="python3"
+exec "$PY_BIN" -I -S - "$@" << 'PY'
 import os
 import re
 import stat
@@ -126,7 +128,10 @@ def tail_pinned_fds(fds: list[int]) -> None:
         os.set_inheritable(fd, True)
         fd_path = f"/proc/self/fd/{fd}" if os.path.exists(f"/proc/self/fd/{fd}") else f"/dev/fd/{fd}"
         proc_paths.append(fd_path)
-    os.execvp("tail", ["tail", "-n", "+1", "-f", *proc_paths])
+    tail_bin = next((c for c in ("/usr/bin/tail", "/bin/tail") if os.path.isfile(c) and os.access(c, os.X_OK)), "")
+    if not tail_bin:
+        raise FileNotFoundError("trusted /usr/bin/tail binary not found")
+    os.execv(tail_bin, [tail_bin, "-n", "+1", "-f", *proc_paths])
 
 
 home = os.environ.get("HOME", "")
@@ -145,7 +150,16 @@ for cand in ws_cands:
     cand_aud = os.path.join(os.path.expanduser(cand), "audit")
     ad = open_trusted_dir(cand_aud)
     if ad is not None:
-        rd = open_trusted_dir(os.path.join(cand_aud, "_running"))
+        rd: int | None = None
+        try:
+            cand_rd = os.open("_running", os.O_RDONLY | O_DIR | O_NOF, dir_fd=ad)
+            rst = os.fstat(cand_rd)
+            if stat.S_ISDIR(rst.st_mode) and rst.st_uid in (UID, 0) and (rst.st_mode & 0o022) == 0:
+                rd = cand_rd
+            else:
+                os.close(cand_rd)
+        except OSError:
+            rd = None
         if rd is not None:
             aud_dfd = ad
             run_dfd = rd

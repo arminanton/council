@@ -545,7 +545,6 @@ async def _run_agent_async(
     from .watchdog import (
         _abspath_child_argv0,
         _resolve_operator_home,
-        _write_zero_secret_codex_config,
     )
 
     if not math.isfinite(float(timeout)) or float(timeout) <= 0:
@@ -639,15 +638,19 @@ async def _run_agent_async(
                 raise RuntimeError("Linux Landlock ABI>=3 read-only confinement unavailable for codex verifier")
             if _wd_mod._SECCOMP_SUP_ADDR:
                 sub_env["COUNCIL_SECCOMP_SUP_ADDR"] = _wd_mod._SECCOMP_SUP_ADDR
-            ephem_home = scratch_dir / ".runtime_home"
-            ephem_home.mkdir(mode=0o700, exist_ok=True)
-            os.chmod(ephem_home, 0o700)
+            need_zero_cx = not bool(sub_env.get("OPENAI_API_KEY"))
+            ephem_home = _wd_mod._init_pinned_runtime_home(scratch_dir.resolve(), write_codex_cfg=need_zero_cx)
             sub_env["HOME"] = str(ephem_home)
             sub_env["TMPDIR"] = str(scratch_dir)
             sub_env["TMUX_TMPDIR"] = str(scratch_dir)
-            if not sub_env.get("OPENAI_API_KEY"):
-                _write_zero_secret_codex_config(ephem_home)
             sub_env["CODEX_HOME"] = str(ephem_home / ".codex")
+            if need_zero_cx:
+                sub_env["NO_PROXY"] = "127.0.0.1,localhost"
+                sub_env["no_proxy"] = "127.0.0.1,localhost"
+                for px_k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                    sub_env.pop(px_k, None)
+                if exec_cmd and "--direct" not in exec_cmd and _wd_mod._codex_wrapper_supports_direct(exec_cmd[0]):
+                    exec_cmd.insert(1, "--direct")
 
         run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-verifier-{uuid.uuid4().hex[:8]}"
         log_name = f"run-{run_id}.log"
@@ -746,17 +749,20 @@ async def _run_agent_async(
             except (BrokenPipeError, ConnectionResetError, OSError):
                 stdin_unsent = max(1, len(mv) - off)
             finally:
+                close_failed = False
                 try:
                     p_stdin.close()
-                except OSError as _va_exc:
-                    logger.debug("verifier stdin close skipped: %s", _va_exc)
+                except (BrokenPipeError, ConnectionResetError, OSError) as _va_exc:
+                    close_failed = True
+                    logger.debug("verifier stdin close failed: %s", _va_exc)
                 wait_closed = getattr(p_stdin, "wait_closed", None)
                 if callable(wait_closed):
                     try:
                         await wait_closed()
                     except (BrokenPipeError, ConnectionResetError, OSError):
-                        if off < len(mv) and stdin_unsent == 0:
-                            stdin_unsent = len(mv) - off
+                        close_failed = True
+                if close_failed and stdin_unsent == 0:
+                    stdin_unsent = max(1, len(mv) - off)
 
         async def _feed_and_wait() -> None:
             assert proc is not None
@@ -784,14 +790,15 @@ async def _run_agent_async(
             await asyncio.wait_for(_feed_and_wait(), timeout=timeout)
         except asyncio.TimeoutError:
             timed_out = True
-            if proc.returncode is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError, OSError):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                if proc.returncode is None:
                     try:
                         proc.kill()
                     except OSError as _va_exc:
                         logger.debug("verifier handled non-fatal exception: %s", _va_exc)
+            if proc.returncode is None:
                 try:
                     await proc.wait()
                 except Exception as wait_exc:
@@ -828,14 +835,16 @@ async def _run_agent_async(
         if timed_out:
             return raw_out_s, 124
     finally:
-        if proc is not None and proc.returncode is None:
+        if proc is not None:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError, OSError):
-                try:
-                    proc.kill()
-                except OSError as _pk_exc:
-                    logger.debug("proc.kill skipped: %s", _pk_exc)
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except OSError as _pk_exc:
+                        logger.debug("proc.kill skipped: %s", _pk_exc)
+        if proc is not None and proc.returncode is None:
             try:
                 await proc.wait()
             except BaseException:
@@ -980,7 +989,7 @@ def _run_search_verification(question: str, brief: list[str], result: dict[str, 
     # Cap the number of searched items so a big brief can't explode latency.
     for item in brief[: min(len(brief), 6)]:
         try:
-            bundle = fetch_evidence(None, search_query=f"{question} {item}"[:300])
+            bundle = fetch_evidence(None, search_query=_redact_sensitive_excerpt(f"{question[:150]} {item[:140]}", 300))
             scored = score_sources(bundle, item)
             q = citation_quality_aggregate(scored)
             srcs = bundle.verified_sources or []
@@ -1519,6 +1528,18 @@ def run_verification(
         else:
             result["strategy"] = "search"
             out = _run_search_verification(question, brief, result)
+        if short_expected_ids:
+            out["missing_request_ids"] = list(short_expected_ids)
+            out["verification_incomplete"] = True
+            out["ran"] = False
+            if not out.get("error"):
+                out["error"] = (
+                    f"Verifier CLI binary unavailable for explicit request ID(s): {', '.join(short_expected_ids)}"
+                )
+            for fb_r in out.get("receipts") or []:
+                if isinstance(fb_r, dict) and fb_r.get("status") == "pass":
+                    fb_r["status"] = "unverified"
+                    fb_r["exit_code"] = None
         _attribute_findings(out, attributed)
         return out
 
@@ -1603,7 +1624,13 @@ def run_verification(
                     scmd = str(sit.get("command") or sit.get("name") or "").strip()
                     sout = str(sit.get("aggregated_output") or sit.get("output") or "")
                     raw_ec = sit.get("exit_code")
-                    obs_ec = raw_ec if type(raw_ec) is int else None
+                    sit_st = str(sit.get("status") or "").strip().lower()
+                    if type(raw_ec) is int:
+                        obs_ec = 1 if (sit_st in {"failed", "error"} and raw_ec == 0) else raw_ec
+                    elif sit_st in {"failed", "error"}:
+                        obs_ec = 1
+                    else:
+                        obs_ec = 0
                     observed_tool_runs.append((scmd, sit_t, sout, obs_ec))
     elif prov_low_s in {"agy", "antigravity"}:
         for sln in raw_stream_out.splitlines():
@@ -1628,7 +1655,10 @@ def run_verification(
                         tname_low = str(su.get("tool_name") or "").strip().lower()
                         tout_s = str(ti.get("output") or ti.get("stdout") or su.get("output") or "")
                         raw_ec = ti.get("exit_code")
-                        obs_ec = raw_ec if type(raw_ec) is int else (0 if st_u not in {"ERROR", "FAILED"} else 1)
+                        if st_u in {"ERROR", "FAILED"}:
+                            obs_ec = raw_ec if (type(raw_ec) is int and raw_ec != 0) else 1
+                        else:
+                            obs_ec = raw_ec if type(raw_ec) is int else 0
                         observed_tool_runs.append((raw_ti_cmd, tname_low, tout_s, obs_ec))
 
     stream_truncated = bool(cap_meta.get("capture_incomplete")) or _detect_agy_envelope_truncation(
@@ -1695,7 +1725,7 @@ def run_verification(
         if not result.get("error"):
             result["error"] = f"verifier returned {len(findings)} finding(s) for {len(attributed)} requested check(s)"
 
-    from .forensics import _commands_match_forensic, _normalize_ws
+    from .forensics import _commands_match_forensic
 
     receipts = []
     saw_command_backed = False
@@ -1755,13 +1785,14 @@ def run_verification(
                         used_obs_indices.add(idx_obs)
                         break
                 elif prov_low_s in {"agy", "antigravity"} and o_tool in {"run_command", "bash", "execute_command"}:
-                    norm_out = _normalize_ws(o_out)
-                    norm_det = _normalize_ws(detail)
+                    norm_out = " ".join(o_out.split())
+                    norm_det = " ".join(detail.split())
                     cmd_head = cmd_s.split()[0] if cmd_s.split() else ""
                     if norm_out and ((norm_det and norm_det in norm_out) or (cmd_head and cmd_head in norm_out)):
                         matched_run = (cmd_s, o_ec)
                         used_obs_indices.add(idx_obs)
                         break
+
             if matched_run is None or matched_run[1] is None:
                 st = "unverified"
                 f["status"] = "unverified"
@@ -2135,11 +2166,10 @@ def run_deep_verifier_tmux(
         }]
         return out
 
-    ro_wd_2 = (
-        wd
-        if eff_provider in {"codex", "codex-cli"} and _linux_bwrap_userns_restricted()
-        else None
+    deep_userns_restricted = (
+        _linux_bwrap_userns_restricted() if eff_provider in {"codex", "codex-cli"} else False
     )
+    ro_wd_2 = wd if deep_userns_restricted else None
     eff_audit_dir, overlap_err = _prepare_verifier_audit_dir(audit_dir, ro_wd_2)
     if overlap_err:
         out["error"] = overlap_err
@@ -2170,7 +2200,7 @@ def run_deep_verifier_tmux(
             raise ValueError(f"{name} must be a positive finite number")
         return max(0.05, val_f)
 
-    from .client import _detect_agy_envelope_truncation, _unlink_running_marker, _write_running_marker
+    from .client import _unlink_running_marker, _write_running_marker
     from .watchdog import _allocate_disjoint_verifier_scratch, _build_verifier_landlock_ro_preexec
 
     sub_env = _scrubbed_cli_env(eff_provider)
@@ -2196,7 +2226,7 @@ def run_deep_verifier_tmux(
             out["verification_incomplete"] = True
             return out
 
-    if eff_provider in {"codex", "codex-cli"} and _linux_bwrap_userns_restricted():
+    if deep_userns_restricted:
         deep_scratch = _allocate_disjoint_verifier_scratch(wd, provider=eff_provider)
         if deep_scratch is None:
             out["error"] = "Landlock disjoint scratch allocation failed for codex verifier"
@@ -2221,6 +2251,15 @@ def run_deep_verifier_tmux(
             if "--dangerously-bypass-approvals-and-sandbox" not in exec_cmd:
                 ins_at = 2 if len(exec_cmd) >= 2 and exec_cmd[1] == "exec" else 1
                 exec_cmd.insert(ins_at, "--dangerously-bypass-approvals-and-sandbox")
+            from .watchdog import _codex_wrapper_supports_direct
+
+            if not sub_env.get("OPENAI_API_KEY"):
+                sub_env["NO_PROXY"] = "127.0.0.1,localhost"
+                sub_env["no_proxy"] = "127.0.0.1,localhost"
+                for px_k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                    sub_env.pop(px_k, None)
+                if exec_cmd and "--direct" not in exec_cmd and _codex_wrapper_supports_direct(exec_cmd[0]):
+                    exec_cmd.insert(1, "--direct")
             ro_sandbox_wd = wd
 
         v_run_id = log_path.stem
@@ -2278,24 +2317,44 @@ def run_deep_verifier_tmux(
             _ToolRecord,
             _inspect_private_log_records,
             _normalize_ws,
+            _open_private_log,
+            _read_tail_complete_lines,
             _record_matches_manifest_entry,
         )
 
         raw_text = ""
+        has_auth_hdr = False
         log_truncated = False
         log_scan_error = ""
         tool_records: list[_ToolRecord] = []
-        if wres.log_path:
-            lp = Path(wres.log_path)
-            if lp.is_file():
-                _has_hdr, tool_records, log_truncated, log_scan_error = _inspect_private_log_records(
-                    lp, provider=eff_provider
-                )
-                if not log_scan_error:
-                    raw_text = _read_log_bounded(lp, provider=eff_provider)
+        if not wres.log_path:
+            log_scan_error = "Verifier log_path missing"
         else:
-            raw_text = wres.stdout
-            log_truncated = _detect_agy_envelope_truncation(raw_text, "", stream_json=True)
+            lp = Path(wres.log_path)
+            fh_v = _open_private_log(lp)
+            if fh_v is None:
+                log_scan_error = "Verifier private audit log missing or untrusted"
+            else:
+                try:
+                    with fh_v:
+                        vst = os.fstat(fh_v.fileno())
+                        if vst.st_size <= 8 * 1024 * 1024:
+                            raw_bytes_v = fh_v.read(8 * 1024 * 1024 + 1)
+                            raw_text = raw_bytes_v[: 8 * 1024 * 1024].decode("utf-8", errors="replace")
+                        else:
+                            head_b = fh_v.read(65536)
+                            first_nl = head_b.find(b"\n")
+                            first_ln = (head_b[: first_nl + 1] if first_nl >= 0 else head_b).decode("utf-8", errors="replace")
+                            tail_b = _read_tail_complete_lines(fh_v, vst.st_size, 8 * 1024 * 1024)
+                            raw_text = first_ln + tail_b.decode("utf-8", errors="replace")
+                except OSError as _vexc:
+                    log_scan_error = f"Verifier log read error: {type(_vexc).__name__}"
+                if not log_scan_error:
+                    has_auth_hdr, tool_records, log_truncated, log_scan_error = _inspect_private_log_records(
+                        lp, provider=eff_provider
+                    )
+                    if not log_scan_error and not has_auth_hdr and wres.status == "completed":
+                        log_scan_error = "Verifier log missing authenticated provider stream header"
 
         if eff_provider in {"agy", "antigravity"}:
             extracted_text, ephem_cid = _extract_agy_json_response(raw_text, strict_stream_result=True)
@@ -2307,8 +2366,14 @@ def run_deep_verifier_tmux(
 
         manifest, independent, missing_ids = parse_verification_manifest(raw_text, expected_request_ids=expected_ids)
 
-        # Redact secrets across all manifest entries immediately before any early return or publication
+        # Preserve unredacted/untruncated command & excerpt strictly in local map for tool-record matching,
+        # while redacting every published manifest/independent field immediately before any return!
+        orig_match_inputs: list[tuple[str, str]] = []
         for m_ent in manifest:
+            orig_match_inputs.append((
+                str(m_ent.get("evidence_command") or ""),
+                str(m_ent.get("observed_excerpt") or ""),
+            ))
             m_ent["request_id"] = _redact_sensitive_excerpt(str(m_ent.get("request_id") or ""), 200)
             m_ent["evidence_command"] = _redact_sensitive_excerpt(str(m_ent.get("evidence_command") or ""), 400)
             m_ent["observed_excerpt"] = _redact_sensitive_excerpt(str(m_ent.get("observed_excerpt") or ""), 1500)
@@ -2323,11 +2388,16 @@ def run_deep_verifier_tmux(
             sc_res = deep_scratch.resolve()
             art_archive_root = audit_dir / f"{v_run_id}-artifacts"
             max_art_bytes = 8 * 1024 * 1024
+            run_budget_box = [max_art_bytes]
+            run_count_box = [0]
             o_nof = getattr(os, "O_NOFOLLOW", 0)
             o_dir = getattr(os, "O_DIRECTORY", 0)
+            o_nb = getattr(os, "O_NONBLOCK", 0)
 
             def _copy_reg_fd_exclusively(src_dfd: int, src_name: str, dst_dfd: int, dst_name: str, budget_rem: int) -> int:
-                sfd = os.open(src_name, os.O_RDONLY | o_nof, dir_fd=src_dfd)
+                if budget_rem <= 0:
+                    raise OSError("cumulative scratch artifact size budget exhausted")
+                sfd = os.open(src_name, os.O_RDONLY | o_nof | o_nb, dir_fd=src_dfd)
                 try:
                     sst = os.fstat(sfd)
                     if not stat.S_ISREG(sst.st_mode) or sst.st_nlink != 1 or sst.st_size > budget_rem:
@@ -2366,7 +2436,12 @@ def run_deep_verifier_tmux(
                 if depth > 4:
                     raise OSError("artifact directory depth exceeded")
                 dup_s = os.dup(src_dfd)
-                with os.scandir(dup_s) as it:
+                try:
+                    sc_cm = os.scandir(dup_s)
+                except BaseException:
+                    os.close(dup_s)
+                    raise
+                with sc_cm as it:
                     for ent in it:
                         if ent.name in (".", "..", ".runtime_home"):
                             continue
@@ -2397,11 +2472,18 @@ def run_deep_verifier_tmux(
             def _export_one_scratch_path(rel_parts: tuple[str, ...], dst_slot_name: str) -> str:
                 if not rel_parts or rel_parts[0] == ".runtime_home" or any(p in ("", ".", "..") for p in rel_parts):
                     raise PermissionError("refused unsafe scratch artifact path")
-                art_archive_root.mkdir(parents=True, exist_ok=True)
-                os.chmod(art_archive_root, 0o700)
-                root_sfd = os.open(str(sc_res), os.O_RDONLY | o_dir | o_nof)
-                cur_dfd = root_sfd
+                run_count_box[0] += 1
+                if run_count_box[0] > 64:
+                    raise OSError("cumulative artifact count exceeded")
+                arch_dfd_opt = _open_trusted_dir_nofollow(art_archive_root, os.geteuid(), repair_mode=True)
+                if arch_dfd_opt is None:
+                    raise PermissionError("untrusted artifact archive directory")
+                arch_dfd = arch_dfd_opt
+                root_sfd = -1
+                cur_dfd = -1
                 try:
+                    root_sfd = os.open(str(sc_res), os.O_RDONLY | o_dir | o_nof)
+                    cur_dfd = root_sfd
                     for seg in rel_parts[:-1]:
                         nxt = os.open(seg, os.O_RDONLY | o_dir | o_nof, dir_fd=cur_dfd)
                         os.close(cur_dfd)
@@ -2410,10 +2492,10 @@ def run_deep_verifier_tmux(
                     lst = os.stat(leaf_name, dir_fd=cur_dfd, follow_symlinks=False)
                     if stat.S_ISLNK(lst.st_mode):
                         raise PermissionError("refused symlink scratch artifact")
-                    arch_dfd = os.open(str(art_archive_root), os.O_RDONLY | o_dir | o_nof)
                     try:
                         if stat.S_ISREG(lst.st_mode):
-                            _copy_reg_fd_exclusively(cur_dfd, leaf_name, arch_dfd, dst_slot_name, max_art_bytes)
+                            used_b = _copy_reg_fd_exclusively(cur_dfd, leaf_name, arch_dfd, dst_slot_name, run_budget_box[0])
+                            run_budget_box[0] -= used_b
                             return str(art_archive_root / dst_slot_name)
                         if stat.S_ISDIR(lst.st_mode):
                             os.mkdir(dst_slot_name, 0o700, dir_fd=arch_dfd)
@@ -2423,7 +2505,7 @@ def run_deep_verifier_tmux(
                                 dst_sub = os.open(dst_slot_name, os.O_RDONLY | o_dir | o_nof, dir_fd=arch_dfd)
                                 try:
                                     os.fchmod(dst_sub, 0o700)
-                                    _copy_dir_tree_fd(src_sub, dst_sub, [max_art_bytes], [0], 0)
+                                    _copy_dir_tree_fd(src_sub, dst_sub, run_budget_box, run_count_box, 0)
                                 finally:
                                     os.close(dst_sub)
                             except BaseException:
@@ -2433,10 +2515,12 @@ def run_deep_verifier_tmux(
                                 os.close(src_sub)
                             return str(dst_sub_path)
                         raise PermissionError("unsupported scratch artifact entry")
-                    finally:
-                        os.close(arch_dfd)
+                    except BaseException:
+                        raise
                 finally:
-                    os.close(cur_dfd)
+                    if cur_dfd >= 0:
+                        os.close(cur_dfd)
+                    os.close(arch_dfd)
 
             sc_prefix = str(sc_res).rstrip(os.sep) + os.sep
             for m_idx, m_ent in enumerate(manifest):
@@ -2460,13 +2544,13 @@ def run_deep_verifier_tmux(
                             rel_parts = tuple(p for p in ap_s[len(sc_prefix) :].split(os.sep) if p)
                         else:
                             rel_parts = ()
-                        slot_name = f"m{m_idx}_{idx_ap}_{rel_parts[-1] if rel_parts else 'artifact'}"
+                        slot_name = f"slot_{m_idx}_{idx_ap}"
                         try:
                             exported = _export_one_scratch_path(rel_parts, slot_name)
                             rewritten_aps.append(exported)
                         except OSError as _exp_exc:
                             logger.debug("scratch artifact export rejected (%s): %s", slot_name, _exp_exc)
-                            archive_rejected.append(f"{m_ent.get('request_id') or '?'}:{rel_parts[-1] if rel_parts else 'scratch'}")
+                            archive_rejected.append(_redact_sensitive_excerpt(f"{m_ent.get('request_id') or '?'}:{slot_name}", 120))
                     else:
                         rewritten_aps.append(ap_s)
                 m_ent["artifact_paths"] = rewritten_aps
@@ -2479,31 +2563,18 @@ def run_deep_verifier_tmux(
         out["missing_request_ids"] = missing_ids
 
         safe_cmd_head = _redact_sensitive_excerpt(" ".join(command[:4]), 200)
-        if wres.status in ("VERIFIER_STALLED", "VERIFIER_LOOPING", "max_wall_exceeded", "error"):
-            out["stall_status"] = wres.status
-            out["stall_reason"] = safe_wd_reason
+        if wres.status != "completed":
+            out["stall_status"] = wres.status or "error"
+            out["stall_reason"] = safe_wd_reason or "verifier execution failed"
             out["verification_incomplete"] = True
-            out["error"] = safe_wd_reason
+            out["ran"] = False
+            out["error"] = out["stall_reason"]
             out["receipts"] = [{
                 "criterion_id": "verifier_watchdog",
                 "command": safe_cmd_head,
                 "status": "timeout" if wres.status in ("VERIFIER_STALLED", "VERIFIER_LOOPING", "max_wall_exceeded") else "error",
-                "exit_code": wres.exit_code,
-                "stderr_tail": safe_wd_reason,
-            }]
-            return out
-
-        if wres.status == "failed":
-            out["stall_status"] = "failed"
-            out["stall_reason"] = safe_wd_reason
-            out["verification_incomplete"] = True
-            out["error"] = safe_wd_reason
-            out["receipts"] = [{
-                "criterion_id": "verifier_watchdog",
-                "command": safe_cmd_head,
-                "status": "error",
-                "exit_code": wres.exit_code,
-                "stderr_tail": safe_wd_reason,
+                "exit_code": wres.exit_code if wres.exit_code is not None else 1,
+                "stderr_tail": out["stall_reason"],
             }]
             return out
 
@@ -2518,34 +2589,48 @@ def run_deep_verifier_tmux(
         findings: list[dict[str, Any]] = []
         receipts: list[dict[str, Any]] = []
         unverified_manifest_ids: list[str] = []
-        for m in manifest:
+        for idx_m, m in enumerate(manifest):
             st_m = m["status"]
             safe_rid = str(m["request_id"])
             safe_exc = str(m["observed_excerpt"])
             safe_ecmd = str(m["evidence_command"])
+            orig_ecmd, orig_exc = orig_match_inputs[idx_m] if idx_m < len(orig_match_inputs) else (safe_ecmd, safe_exc)
             matched_trec = None
-            if st_m in ("CONFIRMED_PASS", "CONFIRMED_DEFECT") and not log_scan_error:
-                norm_exc = _normalize_ws(safe_exc)
-                if norm_exc:
+            if st_m in ("CONFIRMED_PASS", "CONFIRMED_DEFECT") and not log_scan_error and not log_truncated and bool(tool_records):
+                norm_orig_exc = _normalize_ws(orig_exc)
+                norm_safe_exc = _normalize_ws(safe_exc)
+                if norm_orig_exc:
                     matched_trec = next(
-                        (tr for tr in tool_records if _record_matches_manifest_entry(tr, norm_exc, safe_ecmd)),
+                        (
+                            tr
+                            for tr in tool_records
+                            if _record_matches_manifest_entry(tr, norm_orig_exc, orig_ecmd.strip())
+                            or (norm_safe_exc and _record_matches_manifest_entry(tr, norm_safe_exc, safe_ecmd.strip()))
+                        ),
                         None,
                     )
-            if st_m in ("CONFIRMED_PASS", "CONFIRMED_DEFECT") and matched_trec is None and bool(tool_records):
+            if log_truncated or log_scan_error:
                 r_st = "unverified"
                 rec_ec: int | None = None
+                if st_m in ("CONFIRMED_PASS", "CONFIRMED_DEFECT"):
+                    unverified_manifest_ids.append(safe_rid or "?")
+            elif st_m in ("CONFIRMED_PASS", "CONFIRMED_DEFECT") and matched_trec is None:
+                r_st = "unverified"
+                rec_ec = None
                 unverified_manifest_ids.append(safe_rid or "?")
             elif st_m == "CONFIRMED_PASS":
-                if matched_trec is not None and matched_trec.exit_code not in (None, 0):
+                assert matched_trec is not None
+                if matched_trec.exit_code not in (None, 0):
                     r_st = "fail"
                     rec_ec = matched_trec.exit_code
                     unverified_manifest_ids.append(safe_rid or "?")
                 else:
                     r_st = "pass"
-                    rec_ec = matched_trec.exit_code if (matched_trec is not None and matched_trec.exit_code is not None) else 0
+                    rec_ec = 0
             elif st_m == "CONFIRMED_DEFECT":
+                assert matched_trec is not None
                 r_st = "fail"
-                rec_ec = (matched_trec.exit_code if (matched_trec is not None and matched_trec.exit_code is not None) else 1)
+                rec_ec = matched_trec.exit_code if matched_trec.exit_code is not None else 1
             else:
                 r_st = "unverified"
                 rec_ec = None
@@ -2566,11 +2651,28 @@ def run_deep_verifier_tmux(
             receipts.append(rec)
 
         for ind in independent:
+            ind_cmd = str(ind.get("command") or "").strip()
+            ind_det = str(ind.get("detail") or "")
+            norm_id = _normalize_ws(ind_det)
+            ind_matched = (
+                next((tr for tr in tool_records if _record_matches_manifest_entry(tr, norm_id, ind_cmd)), None)
+                if (norm_id and ind_cmd and tool_records and not log_truncated and not log_scan_error)
+                else None
+            )
+            raw_ist = str(ind.get("status") or "unverified").lower()
+            if ind_matched is None:
+                eff_ist = "unverified"
+            elif raw_ist == "pass" and ind_matched.exit_code == 0:
+                eff_ist = "pass"
+            elif raw_ist == "fail":
+                eff_ist = "fail"
+            else:
+                eff_ist = "unverified"
             findings.append({
                 "label": str(ind.get("label") or "independent_check"),
-                "status": str(ind.get("status") or "unverified").lower(),
-                "detail": str(ind.get("detail") or ""),
-                "command": str(ind.get("command") or ""),
+                "status": eff_ist,
+                "detail": ind_det,
+                "command": ind_cmd,
             })
         out["findings"] = findings
         out["receipts"] = receipts
@@ -2579,7 +2681,7 @@ def run_deep_verifier_tmux(
             if not out.get("error"):
                 out["error"] = f"Verifier manifest entries lack authenticated tool output: {', '.join(unverified_manifest_ids)}"
         out["ran"] = (
-            bool(manifest or independent)
+            bool(manifest)
             and not log_truncated
             and not bool(log_scan_error)
             and not bool(unverified_manifest_ids)

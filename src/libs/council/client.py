@@ -903,10 +903,11 @@ def _write_private_text_at(dir_fd: int, filename: str, text: str) -> tuple[int, 
 
 
 def _write_private_text(path: Path, text: str) -> None:
-    """Atomically write a private 0600 file via O_EXCL sibling + os.replace."""
+    """Atomically write a private 0600 file exclusively inside a root-to-leaf validated directory FD."""
     parent = path.parent
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    dfd = os.open(str(parent), dir_flags)
+    dfd = _open_trusted_dir_nofollow(parent, os.geteuid(), repair_mode=True)
+    if dfd is None:
+        raise PermissionError(f"Refusing private write inside untrusted or symlinked directory: {parent}")
     try:
         _write_private_text_at(dfd, path.name, text)
     finally:
@@ -928,48 +929,50 @@ def _unlink_pinned_entry(reg_dir: Path, filename: str, exp_dev: int, exp_ino: in
 
 
 def _unlink_running_marker(marker: Path) -> None:
-    """Unlink only the exact pinned run marker inode(s) created by _write_running_marker."""
+    """Unlink ONLY the exact pinned run marker inode(s) recorded at creation time."""
     key = os.path.abspath(str(marker))
     owned = getattr(marker, "_pinned_records", None)
     pinned = owned if isinstance(owned, list) else _PINNED_MARKER_INODES.get(key)
-    if pinned is not None:
-        for reg_dir, exp_dev, exp_ino in pinned:
-            _unlink_pinned_entry(reg_dir, marker.name, exp_dev, exp_ino)
-        if _PINNED_MARKER_INODES.get(key) is pinned:
-            _PINNED_MARKER_INODES.pop(key, None)
+    if not pinned:
         return
-    uid = os.geteuid()
-    dfd = _open_trusted_dir_nofollow(marker.parent, uid, repair_mode=False)
-    if dfd is not None:
-        try:
-            st = os.stat(marker.name, dir_fd=dfd, follow_symlinks=False)
-            if stat.S_ISREG(st.st_mode) and st.st_uid == uid and st.st_nlink == 1 and (st.st_mode & 0o777) == 0o600:
-                os.unlink(marker.name, dir_fd=dfd)
-        except OSError as exc:
-            logger.debug("fallback marker unlink warning (%s): %s", marker, exc)
-        finally:
-            os.close(dfd)
+    for reg_dir, exp_dev, exp_ino in pinned:
+        _unlink_pinned_entry(reg_dir, marker.name, exp_dev, exp_ino)
+    if _PINNED_MARKER_INODES.get(key) is pinned:
+        _PINNED_MARKER_INODES.pop(key, None)
 
 
 def _sanitize_marker_val(val: object, limit: int = 512) -> str:
     return str(val).replace("\r", " ").replace("\n", " ").strip()[:limit]
 
 
-_AUDIT_VALUE_FLAGS = frozenset({
+_AUDIT_SAFE_VALUE_FLAGS = frozenset({
     "--model",
     "-m",
     "--output-format",
     "--input-format",
-    "--settings",
     "--effort",
-    "--context",
     "--sandbox",
     "-s",
+    "-C",
+    "--cd",
+})
+
+_AUDIT_SECRET_VALUE_FLAGS = frozenset({
+    "--settings",
+    "--context",
     "-c",
     "--config",
     "--profile",
-    "-C",
-    "--cd",
+    "--token",
+    "--api-key",
+    "--apikey",
+    "--password",
+    "--secret",
+    "--header",
+    "-H",
+    "--auth",
+    "--system-prompt",
+    "--append-system-prompt",
 })
 
 
@@ -982,7 +985,25 @@ def _redact_cmd_for_audit(cmd: list[str], *, stream_stdin_len: int | None = None
     redacted_any = False
     while i < len(tokens):
         tok = tokens[i]
-        if tok in _AUDIT_VALUE_FLAGS and (i + 1) < len(tokens):
+        if "=" in tok and tok.startswith("-"):
+            f_head, f_val = tok.split("=", 1)
+            if f_head in {"-p", "--prompt"}:
+                out.append(f"{_sanitize_marker_val(f_head, 64)}=<PROMPT len={len(f_val)} chars>")
+                redacted_any = True
+                i += 1
+                continue
+            if f_head.lower() in _AUDIT_SECRET_VALUE_FLAGS or any(
+                sk in f_head.lower() for sk in ("token", "secret", "key", "password", "setting", "config", "header", "auth")
+            ):
+                out.append(f"{_sanitize_marker_val(f_head, 64)}=<REDACTED>")
+                i += 1
+                continue
+        if tok.lower() in _AUDIT_SECRET_VALUE_FLAGS and (i + 1) < len(tokens):
+            out.append(_sanitize_marker_val(tok, 64))
+            out.append("<REDACTED>")
+            i += 2
+            continue
+        if tok in _AUDIT_SAFE_VALUE_FLAGS and (i + 1) < len(tokens):
             out.append(_sanitize_marker_val(tok, 64))
             out.append(_sanitize_marker_val(tokens[i + 1], 256))
             i += 2
@@ -1687,7 +1708,9 @@ def _strip_model_and_tool_payloads(obj: dict[str, Any]) -> dict[str, Any] | None
             "planner_response",
             "tool",
         }:
-            return None
+            if _dict_has_error_signal(su):
+                return obj
+            return {k: v for k, v in obj.items() if k != "step_update"}
         return obj
     if ev_low in {"assistant", "content_block_delta", "content_block_start", "user", "tool_result"}:
         rm_cl = dict(obj)
@@ -2180,24 +2203,54 @@ async def cli_call(
                         continue
                     if not isinstance(jobj, dict) or not _dict_has_error_signal(jobj):
                         continue
+                    def _scan_json_http_codes(node: Any, codes_out: set[int], texts_out: list[str]) -> None:
+                        if isinstance(node, dict):
+                            for nk, nv in node.items():
+                                nkl = str(nk).strip().lower()
+                                if nkl in {"code", "status_code", "status", "http_status", "http_code"}:
+                                    if type(nv) is int and 100 <= nv <= 599:
+                                        codes_out.add(nv)
+                                    elif isinstance(nv, str) and nv.strip().isdigit():
+                                        c_v = int(nv.strip())
+                                        if 100 <= c_v <= 599:
+                                            codes_out.add(c_v)
+                                if isinstance(nv, str):
+                                    texts_out.append(nv)
+                                elif isinstance(nv, (dict, list)):
+                                    _scan_json_http_codes(nv, codes_out, texts_out)
+                        elif isinstance(node, list):
+                            for elem in node:
+                                _scan_json_http_codes(elem, codes_out, texts_out)
+
+                    found_codes: set[int] = set()
+                    found_texts: list[str] = []
+                    _scan_json_http_codes(jobj, found_codes, found_texts)
+                    joined_jtxt = " ".join(found_texts)
+                    for m_jc in re.finditer(
+                        r"(?:\bhttp(?:/[0-9.]+)?\s+(\d{3})\b|\bstatus(?:_code)?[:=\s]+(\d{3})\b|\berror\s+code[:=\s]+(\d{3})\b)",
+                        joined_jtxt,
+                        re.IGNORECASE,
+                    ):
+                        jc_s = m_jc.group(1) or m_jc.group(2) or m_jc.group(3) or ""
+                        if jc_s.isdigit():
+                            jc_i = int(jc_s)
+                            if 100 <= jc_i <= 599:
+                                found_codes.add(jc_i)
+                    any_non_429_code = any(400 <= c <= 599 and c != 429 for c in found_codes)
                     raw_err_obj = jobj.get("error")
                     err_node: dict[str, Any] = raw_err_obj if isinstance(raw_err_obj, dict) else jobj
-                    ecode = err_node.get("code") or jobj.get("status_code") or jobj.get("code")
-                    ecode_s = str(ecode).strip() if ecode is not None else ""
-                    explicit_non_429_http = ecode_s.isdigit() and ecode_s != "429"
                     estat = str(err_node.get("status") or jobj.get("status") or "").strip().upper()
                     etype = str(err_node.get("type") or "").strip().lower()
                     emsg = str(err_node.get("message") or "")
-                    ev_is_quota = not explicit_non_429_http and (
-                        ecode == 429
-                        or ecode_s == "429"
+                    ev_is_quota = (not any_non_429_code) and (
+                        429 in found_codes
                         or estat in {"RESOURCE_EXHAUSTED", "QUOTA_EXHAUSTED"}
                         or etype in {"insufficient_quota", "rate_limit_error", "quota_exhausted", "resource_exhausted"}
                         or bool(re.search(r"\b(?:RESOURCE_EXHAUSTED|Individual quota reached|QUOTA_EXHAUSTED|HTTP\s+429|status\s+429)\b", emsg))
                     )
                     if ev_is_quota and not re.search(
-                        r"\b(?:400|401|402|403|404|408|409|422|500|501|502|503|504|529|unauthorized|forbidden|invalid_api_key|authentication_error|permission_denied|internal_server_error|service_unavailable|bad_gateway)\b",
-                        f"{estat} {etype} {emsg}",
+                        r"\b(?:unauthorized|forbidden|invalid[ _-]api[ _-]key|authentication[ _-]error|permission[ _-]denied|internal[ _]server[ _]error|service[ _]unavailable|bad[ _]gateway|insufficient[ _]storage)\b",
+                        joined_jtxt,
                         re.IGNORECASE,
                     ):
                         json_quota_hit = True

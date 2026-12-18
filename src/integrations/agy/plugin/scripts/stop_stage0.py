@@ -21,9 +21,47 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-_DEFAULT_LIBS = str(Path(os.environ.get("COUNCIL_SRC", "/home/ubuntu/dev/council/src")) / "libs")
-if os.path.isdir(_DEFAULT_LIBS) and _DEFAULT_LIBS not in sys.path:
-    sys.path.insert(0, _DEFAULT_LIBS)
+def _is_trusted_libs_dir(raw_dir: str) -> bool:
+    if not raw_dir or not os.path.isabs(raw_dir):
+        return False
+    parts = [p for p in raw_dir.split(os.sep) if p and p != "."]
+    if not parts or ".." in parts:
+        return False
+    uid = os.geteuid()
+    cur = os.sep
+    for idx, part in enumerate(parts):
+        cur = os.path.join(cur, part)
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return False
+        if st.st_uid not in (uid, 0):
+            return False
+        if (st.st_mode & 0o022) != 0 and not (idx < len(parts) - 1 and (st.st_mode & stat.S_ISVTX) != 0):
+            return False
+    return True
+
+
+def _bootstrap_trusted_council_libs() -> str:
+    cands: list[str] = []
+    env_src = os.environ.get("COUNCIL_SRC", "").strip()
+    if env_src and os.path.isabs(env_src):
+        cands.append(os.path.join(env_src, "libs"))
+    if "__file__" in globals():
+        script_abs = os.path.abspath(__file__)
+        cands.append(str(Path(script_abs).parents[4] / "libs"))
+    cands.append("/home/ubuntu/dev/council/src/libs")
+    for cand in cands:
+        if _is_trusted_libs_dir(cand):
+            if cand not in sys.path:
+                sys.path.insert(0, cand)
+            return cand
+    return ""
+
+
+_DEFAULT_LIBS = _bootstrap_trusted_council_libs()
 
 _CD_RE = re.compile(r'(?:^|[;&|]\s*|\s)cd\s+(?:"([^"]+)"|\'([^\']+)\'|([^\s;&|]+))')
 _GIT_C_RE = re.compile(r'git\s+-C\s+(?:"([^"]+)"|\'([^\']+)\'|([^\s;&|]+))')
@@ -541,13 +579,21 @@ def _pid_alive_same_uid(pid: int, uid: int, exp_starttime: int | None = None) ->
         if cur_st is None or cur_st != exp_starttime:
             return False
         return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return False
+    except OSError:
+        return False
     proc_dir = Path(f"/proc/{pid}")
     if proc_dir.exists():
         try:
             return os.stat(str(proc_dir)).st_uid == uid
         except OSError:
             return False
-    return True
+    return exp_starttime is None
 
 
 def _is_verified_council_subprocess() -> bool:
@@ -619,8 +665,19 @@ def _is_verified_council_subprocess() -> bool:
                         or (rst.st_mode & 0o777) != 0o600
                     ):
                         continue
-                    txt = os.read(rfd, 16384).decode("utf-8", errors="replace")
-                except OSError:
+                    chunks_m: list[bytes] = []
+                    rem_m = 32769
+                    while rem_m > 0:
+                        blk_m = os.read(rfd, min(8192, rem_m))
+                        if not blk_m:
+                            break
+                        chunks_m.append(blk_m)
+                        rem_m -= len(blk_m)
+                    raw_m = b"".join(chunks_m)
+                    if len(raw_m) > 32768:
+                        continue
+                    txt = raw_m.decode("utf-8", errors="strict")
+                except (OSError, UnicodeDecodeError):
                     continue
                 finally:
                     try:
@@ -632,8 +689,10 @@ def _is_verified_council_subprocess() -> bool:
                 m_pid: int | None = None
                 m_start: int | None = None
                 malformed = False
+                saw_delim = False
                 for line in txt.splitlines():
                     if line.strip() == "---":
+                        saw_delim = True
                         break
                     if line.startswith("token:"):
                         if m_tok is not None:
@@ -661,7 +720,7 @@ def _is_verified_council_subprocess() -> bool:
                         except ValueError:
                             malformed = True
                             break
-                if malformed or not m_tok or m_pid is None:
+                if malformed or not saw_delim or not m_tok or m_pid is None:
                     continue
                 m_tok_bytes = m_tok.encode("utf-8", errors="surrogatepass")
                 if hmac.compare_digest(m_tok_bytes, tok_bytes) and _pid_alive_same_uid(m_pid, uid, exp_starttime=m_start):
