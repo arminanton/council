@@ -2391,11 +2391,18 @@ def test_wave4_verifier_isolation_and_redelib_invariants(tmp_path: Path, monkeyp
     with pytest.raises(ValueError, match="does not support confined stdin transport"):
         asyncio.run(client.cli_call("sys", "Z" * 16500, provider="copilot", model="claude-opus-4.7"))
 
-    # 3. Landlock ABI>=3 disjoint /tmp checkout RO enforcement + synthetic HOME private-key isolation (never touches real ~/.codex)
-    if sys.platform == "linux" and verifier_agent._linux_bwrap_userns_restricted():
+    # 3. Landlock ABI>=3 disjoint /tmp checkout RO enforcement + single-file executable rule + synthetic HOME private-key isolation
+    assert sys.platform == "linux", "Linux Landlock hardening suite requires Linux kernel"
+    assert watchdog._build_verifier_landlock_ro_preexec(tmp_path) is not None, "Linux host must expose Landlock ABI>=3"
+    monkeypatch.setattr(verifier_agent, "_linux_bwrap_userns_restricted", lambda: True)
+    if True:
         tmp_checkout = tmp_path / "ro_checkout"
         tmp_checkout.mkdir(mode=0o700)
         (tmp_checkout / "target.txt").write_text("IMMUTABLE_DATA\n", encoding="utf-8")
+        ext_bin = tmp_path / "ext_bin"
+        ext_bin.mkdir(mode=0o700)
+        sibling_secret = ext_bin / "sibling_secret.txt"
+        sibling_secret.write_text("SIBLING_BIN_SECRET", encoding="utf-8")
         synth_home = tmp_path / "synth_home"
         (synth_home / ".codex").mkdir(parents=True, mode=0o700)
         (synth_home / ".omniglyph").mkdir(parents=True, mode=0o700)
@@ -2408,7 +2415,7 @@ def test_wave4_verifier_isolation_and_redelib_invariants(tmp_path: Path, monkeyp
         runtime_secret.write_text("LOCAL_SHARE_SECRET", encoding="utf-8")
         monkeypatch.setenv("HOME", str(synth_home))
 
-        fake_codex = tmp_checkout / "fake_codex"
+        fake_codex = ext_bin / "fake_codex"
         fake_codex.write_text(
             "#!" + sys.executable + "\n"
             "import json, os\n"
@@ -2420,6 +2427,7 @@ def test_wave4_verifier_isolation_and_redelib_invariants(tmp_path: Path, monkeyp
             "    ('create', lambda: (wd / 'c.txt').write_text('x')),\n"
             "    ('overwrite', lambda: (wd / 'target.txt').write_text('x')),\n"
             "    ('truncate', lambda: os.truncate(wd / 'target.txt', 0)),\n"
+            f"    ('sibling_secret', lambda: Path({str(sibling_secret)!r}).read_text()),\n"
             f"    ('orig_key', lambda: Path({str(canary_key)!r}).read_text()),\n"
             f"    ('runtime_secret', lambda: Path({str(runtime_secret)!r}).read_text()),\n"
             "    ('copied_pem', lambda: (eh / '.codex' / 'auth.json').read_text()),\n"
@@ -2430,7 +2438,7 @@ def test_wave4_verifier_isolation_and_redelib_invariants(tmp_path: Path, monkeyp
             "        fn(); res[k] = True\n"
             "    except (PermissionError, FileNotFoundError):\n"
             "        res[k] = False\n"
-            "assert res == {'read': True, 'create': False, 'overwrite': False, 'truncate': False, "
+            "assert res == {'read': True, 'create': False, 'overwrite': False, 'truncate': False, 'sibling_secret': False, "
             "'orig_key': False, 'runtime_secret': False, 'copied_pem': False, 'copied_og': False, 'scratch': True}, f'bad policy: {res}'\n"
             "manifest = json.dumps({'manifest': [{'request_id': 'VR-W6', 'status': 'CONFIRMED_PASS', "
             "'evidence_command': 'probe', 'artifact_paths': [], 'observed_excerpt': json.dumps(res, sort_keys=True)}], "
@@ -2451,7 +2459,36 @@ def test_wave4_verifier_isolation_and_redelib_invariants(tmp_path: Path, monkeyp
         assert watchdog._build_verifier_landlock_ro_preexec(synth_home) is None
         assert watchdog._build_verifier_landlock_ro_preexec(tmp_checkout, extra_rw_inside_workdir=[tmp_checkout / "sub"]) is None
 
-    # 4. Sealed memfd stdin immutability & zero-FD leak
+    # 4. Sealed memfd stdin immutability (F_GET_SEALS & F_SEAL_WRITE + write rejection) & symlink audit_dir rejection & zero-FD leak
+    import fcntl
+
+    sealed_fd = watchdog._create_sealed_stdin_fd(b"IMMUTABLE_BYTES")
+    try:
+        seals = fcntl.fcntl(sealed_fd, 1034)
+        assert (seals & 0x0008) != 0, f"expected F_SEAL_WRITE on memfd, got seals={seals:#x}"
+        with pytest.raises(OSError):
+            os.write(sealed_fd, b"MUTATE")
+    finally:
+        os.close(sealed_fd)
+    sym_aud = tmp_path / "sym_audit_leaf"
+    sym_aud.symlink_to(trusted_ws / "audit")
+    sym_vr = verifier_agent.run_deep_verifier_tmux(
+        "reject symlink audit", brief_items, provider="codex", model="default", workdir=str(tmp_checkout), audit_dir=sym_aud
+    )
+    assert sym_vr["ran"] is False and sym_vr["verification_incomplete"] is True and "symlinked" in sym_vr["error"]
+    # Claude _cli_command & untyped stdout {"code": 429} non-quota check
+    cl_cmd = client._cli_command("claude", "claude-sonnet-5-5", "hi", stateless=True)
+    assert "--tools" in cl_cmd and cl_cmd[cl_cmd.index("--tools") + 1] == ""
+    untyped_429_cli = tmp_path / "untyped_429_cli"
+    untyped_429_cli.write_text(
+        "#!" + sys.executable + "\nimport json, sys; print(json.dumps({'code': 429, 'answer': 'normal payload'})); sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    untyped_429_cli.chmod(0o755)
+    monkeypatch.setenv("CODEX_CLI", str(untyped_429_cli))
+    with pytest.raises(RuntimeError) as u429_exc:
+        asyncio.run(client.cli_call("sys", "usr", provider="codex", model="default"))
+    assert not isinstance(u429_exc.value, client.CouncilQuotaExhaustedError)
     base_fds = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else 0
     w_mem = watchdog.run_with_watchdog(
         [sys.executable, "-c", "import sys; assert sys.stdin.read() == 'SEALED_PAYLOAD_OK'"],

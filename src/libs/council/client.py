@@ -683,6 +683,14 @@ def _cli_command(provider: str, model: str, prompt: str, *, stateless: bool = Tr
             cmd += ["--effort", effort]
         cmd += ["-p", prompt]
         return cmd
+    if (provider or "").strip().lower() in {"claude", "claude-cli", "claude-code"}:
+        claude_bin = os.environ.get("CLAUDE_CLI", "").strip() or "claude"
+        cmd = [claude_bin, "-p", prompt, "--output-format", "json"]
+        if stateless:
+            cmd += ["--tools", ""]
+        if model and model.strip().lower() not in {"", "default"}:
+            cmd += ["--model", model.strip()]
+        return cmd
     raise ValueError(f"Unsupported Council provider: {provider}")
 
 
@@ -1438,9 +1446,18 @@ def _dict_has_error_signal(d: dict[str, Any]) -> bool:
     sub_low = str(d.get("subtype") or "").strip().lower()
     return (
         bool(d.get("is_error"))
-        or ev_low in {"error", "turn.failed", "item.failed", "run.failed"}
+        or ev_low in {
+            "error",
+            "turn.failed",
+            "item.failed",
+            "run.failed",
+            "insufficient_quota",
+            "rate_limit_error",
+            "quota_exhausted",
+            "resource_exhausted",
+        }
         or ev_low.endswith((".error", ".failed", "_error"))
-        or st_low in {"error", "failed"}
+        or st_low in {"error", "failed", "resource_exhausted", "quota_exhausted"}
         or sub_low.startswith("error")
         or bool(d.get("error"))
         or bool(d.get("errors"))
@@ -1930,17 +1947,7 @@ async def cli_call(
                         jobj = json.loads(js)
                     except (ValueError, TypeError):
                         continue
-                    if not isinstance(jobj, dict):
-                        continue
-                    if not _dict_has_error_signal(jobj) and (
-                        jobj.get("is_error") is False
-                        or str(jobj.get("event") or jobj.get("type") or "").strip().lower() in {
-                            "init", "system", "assistant", "user", "tool_result", "step_update",
-                            "content_block_start", "content_block_delta", "content_block_stop",
-                            "item.started", "item.updated", "item.completed",
-                            "turn.started", "turn.completed", "thread.started", "result",
-                        }
-                    ):
+                    if not isinstance(jobj, dict) or not _dict_has_error_signal(jobj):
                         continue
                     raw_err_obj = jobj.get("error")
                     err_node: dict[str, Any] = raw_err_obj if isinstance(raw_err_obj, dict) else jobj
@@ -2040,6 +2047,19 @@ async def cli_call(
             else:
                 tool_calls = None
                 tool_calls_verified = False
+        elif (
+            is_stateless
+            and prov_low in {"claude", "claude-cli", "claude-code"}
+            and "--tools" in command
+        ):
+            t_idx = command.index("--tools")
+            t_arg = command[t_idx + 1] if (t_idx + 1) < len(command) else None
+            if t_arg == "":
+                tool_calls = 0
+                tool_calls_verified = True
+            else:
+                tool_calls = None
+                tool_calls_verified = False
         else:
             tool_calls = None
             tool_calls_verified = False
@@ -2053,6 +2073,12 @@ async def cli_call(
                 )
         elif codex_text is not None:
             text = codex_text
+        elif prov_low in {"claude", "claude-cli", "claude-code"} and raw_text.startswith("{"):
+            try:
+                cl_obj = json.loads(raw_text)
+                text = str(cl_obj.get("result") or raw_text) if isinstance(cl_obj, dict) else raw_text
+            except (ValueError, TypeError):
+                text = raw_text
         else:
             text = raw_text
         return ModelResponse(

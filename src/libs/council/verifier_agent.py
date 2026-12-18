@@ -255,6 +255,92 @@ def _verifier_prompt(question: str, brief: list[str], context: str = "") -> str:
 
 
 
+_SECRET_EXCERPT_RE = re.compile(
+    r"(?:-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----|"
+    r"\bsk-[A-Za-z0-9_-]{12,}|\bgh[pousr]_[A-Za-z0-9_]{16,}|\bAKIA[0-9A-Z]{16}\b|"
+    r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}|"
+    r"\b(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|API_KEY|SECRET|TOKEN|PASSWORD)\s*[:=]\s*\S+)",
+    re.IGNORECASE,
+)
+
+
+def _redact_sensitive_excerpt(text: str, limit: int = 500) -> str:
+    scrubbed = _SECRET_EXCERPT_RE.sub("[REDACTED]", text or "")
+    return scrubbed[-limit:]
+
+
+def _init_private_workspace_root(ws_base: Path) -> None:
+    """Create missing COUNCIL_WORKSPACE leaf with 0700 without touching modes of pre-existing shared directories."""
+    ws_missing = False
+    try:
+        os.lstat(str(ws_base))
+    except FileNotFoundError:
+        ws_missing = True
+    except OSError:
+        return
+    if not ws_missing:
+        return
+    parent = ws_base.parent
+    try:
+        pst = os.lstat(str(parent))
+        if os.path.islink(str(parent)) or pst.st_uid != os.geteuid():
+            return
+        os.mkdir(str(ws_base), 0o700)
+        os.chmod(str(ws_base), 0o700)
+    except OSError:
+        return
+
+
+def _prepare_verifier_audit_dir(
+    audit_dir: str | Path | None,
+    ro_workdir: str | Path | None,
+) -> tuple[Path, str]:
+    """Return (un-resolved absolute Path preserving symlinks for O_NOFOLLOW, overlap_error)."""
+    from .watchdog import _paths_overlap
+
+    wd_res: Path | None = None
+    if ro_workdir is not None:
+        try:
+            wd_res = Path(ro_workdir).expanduser().resolve()
+        except OSError:
+            return Path("/nonexistent"), "unable to resolve verifier workdir"
+
+    if audit_dir is not None:
+        raw_exp = os.path.abspath(os.path.expanduser(str(audit_dir)))
+        cand = Path(raw_exp)
+        if wd_res is not None:
+            try:
+                cand_res = cand.resolve()
+            except OSError:
+                return cand, "unable to resolve explicit verifier audit_dir"
+            if _paths_overlap(wd_res, cand) or _paths_overlap(wd_res, cand_res):
+                return cand, "audit_dir overlaps read-only Landlock workdir"
+        return cand, ""
+
+    base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.gemini/council")
+    ws_base = Path(os.path.abspath(os.path.expanduser(str(base))))
+    def_cand = ws_base / "audit"
+    if wd_res is not None:
+        try:
+            def_res = def_cand.resolve()
+            overlaps = _paths_overlap(wd_res, def_cand) or _paths_overlap(wd_res, def_res)
+        except OSError:
+            overlaps = True
+        if overlaps:
+            fb_ws = Path(os.path.abspath(os.path.expanduser("~/.gemini/council")))
+            _init_private_workspace_root(fb_ws)
+            fallback = fb_ws / "audit"
+            try:
+                fb_res = fallback.resolve()
+            except OSError:
+                return fallback, "unable to resolve fallback verifier audit_dir"
+            if _paths_overlap(wd_res, fallback) or _paths_overlap(wd_res, fb_res):
+                return fallback, "fallback audit_dir overlaps read-only Landlock workdir"
+            return fallback, ""
+    _init_private_workspace_root(ws_base)
+    return def_cand, ""
+
+
 def _verifier_argv_max_bytes() -> int:
     raw = os.environ.get("COUNCIL_VERIFIER_ARGV_MAX_BYTES", "16384").strip()
     try:
@@ -444,6 +530,8 @@ async def _run_agent_async(
         else:
             if scratch_dir is not None:
                 _sh_mod.rmtree(scratch_dir, ignore_errors=True)
+                if scratch_dir.exists():
+                    raise RuntimeError('Landlock scratch directory cleanup failed')
             raise ValueError(
                 f"Verifier provider {provider!r} does not support confined stdin transport for prompts exceeding {_verifier_argv_max_bytes()} UTF-8 bytes"
             )
@@ -467,6 +555,8 @@ async def _run_agent_async(
     except BaseException:
         if scratch_dir is not None:
             _sh_mod.rmtree(scratch_dir, ignore_errors=True)
+            if scratch_dir.exists():
+                raise RuntimeError('Landlock scratch directory cleanup failed')
         raise
 
     aud_fd = _open_trusted_dir_nofollow(audit_dir, os.geteuid(), repair_mode=True)
@@ -474,6 +564,8 @@ async def _run_agent_async(
         _unlink_running_marker(marker)
         if scratch_dir is not None:
             _sh_mod.rmtree(scratch_dir, ignore_errors=True)
+            if scratch_dir.exists():
+                raise RuntimeError('Landlock scratch directory cleanup failed')
         raise PermissionError(f"Untrusted verifier audit directory: {audit_dir}")
     try:
         log_fd = os.open(
@@ -487,6 +579,8 @@ async def _run_agent_async(
         _unlink_running_marker(marker)
         if scratch_dir is not None:
             _sh_mod.rmtree(scratch_dir, ignore_errors=True)
+            if scratch_dir.exists():
+                raise RuntimeError('Landlock scratch directory cleanup failed')
         raise
     os.close(aud_fd)
 
@@ -567,6 +661,8 @@ async def _run_agent_async(
             _unlink_running_marker(marker)
             if scratch_dir is not None:
                 _sh_mod.rmtree(scratch_dir, ignore_errors=True)
+                if scratch_dir.exists():
+                    raise RuntimeError('Landlock scratch directory cleanup failed')
 
     text = (out or b"").decode("utf-8", "replace")
     if prov_norm in {"agy", "antigravity"} and not _is_truthy_env("COUNCIL_KEEP_AGY_SESSIONS"):
@@ -1155,18 +1251,25 @@ def run_verification(
         _attribute_findings(out, attributed)
         return out
 
-    if audit_dir is None:
-        base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.council/workspace")
-        audit_dir = Path(base).expanduser().resolve() / "audit"
-    else:
-        audit_dir = Path(audit_dir).expanduser().resolve()
-    from .watchdog import _ensure_private_dir
+    ro_wd_1 = (
+        workdir
+        if workdir and provider.strip().lower() in {"codex", "codex-cli"} and _linux_bwrap_userns_restricted()
+        else None
+    )
+    eff_audit_dir, overlap_err = _prepare_verifier_audit_dir(audit_dir, ro_wd_1)
+    if overlap_err:
+        result["error"] = overlap_err
+        result["verification_incomplete"] = True
+        return result
+    from .client import _open_trusted_dir_nofollow
 
-    try:
-        _ensure_private_dir(audit_dir)
-        _ensure_private_dir(audit_dir / "_running")
-    except OSError as exc:
-        logger.debug("verifier_agent: audit I/O error: %s", exc)
+    t_fd = _open_trusted_dir_nofollow(eff_audit_dir / "_running", os.geteuid(), repair_mode=True)
+    if t_fd is None:
+        result["error"] = f"Untrusted or symlinked verifier audit directory: {eff_audit_dir}"
+        result["verification_incomplete"] = True
+        return result
+    os.close(t_fd)
+    audit_dir = eff_audit_dir
 
     timeout = _verifier_timeout()
     active_run = current_run()
@@ -1230,7 +1333,7 @@ def run_verification(
             "command": " ".join(command[:3]),
             "status": "error",
             "exit_code": rc,
-            "stderr_tail": (text or result["error"])[-500:],
+            "stderr_tail": _redact_sensitive_excerpt(text or str(result["error"]), 500),
         }]
         return result
     result["findings"] = findings
@@ -1445,7 +1548,7 @@ def run_deep_verifier_tmux(
         _resolve_live_agy_command_model,
         _scrubbed_cli_env,
     )
-    from .watchdog import _ensure_private_dir, run_with_watchdog
+    from .watchdog import run_with_watchdog
 
     out = result if result is not None else {
         "ran": False, "provider": provider, "strategy": "deep_tmux",
@@ -1553,12 +1656,25 @@ def run_deep_verifier_tmux(
         }]
         return out
 
-    if audit_dir is None:
-        base = os.environ.get("COUNCIL_WORKSPACE") or os.path.expanduser("~/.council/workspace")
-        audit_dir = Path(base).expanduser().resolve() / "audit"
-    else:
-        audit_dir = Path(audit_dir).expanduser().resolve()
-    _ensure_private_dir(audit_dir)
+    ro_wd_2 = (
+        wd
+        if eff_provider in {"codex", "codex-cli"} and _linux_bwrap_userns_restricted()
+        else None
+    )
+    eff_audit_dir, overlap_err = _prepare_verifier_audit_dir(audit_dir, ro_wd_2)
+    if overlap_err:
+        out["error"] = overlap_err
+        out["verification_incomplete"] = True
+        return out
+    from .client import _open_trusted_dir_nofollow
+
+    t_fd = _open_trusted_dir_nofollow(eff_audit_dir / "_running", os.geteuid(), repair_mode=True)
+    if t_fd is None:
+        out["error"] = f"Untrusted or symlinked verifier audit directory: {eff_audit_dir}"
+        out["verification_incomplete"] = True
+        return out
+    os.close(t_fd)
+    audit_dir = eff_audit_dir
     log_path = audit_dir / f"verifier-{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}.log"
 
     def _env_float(name: str, default: float) -> float:
@@ -1675,7 +1791,7 @@ def run_deep_verifier_tmux(
             "command": " ".join(command[:4]),
             "status": "timeout" if wres.status in ("VERIFIER_STALLED", "VERIFIER_LOOPING", "max_wall_exceeded") else "error",
             "exit_code": wres.exit_code,
-            "stderr_tail": (wres.stall_reason + "\n" + wres.pane_tail[-500:]).strip(),
+            "stderr_tail": (wres.stall_reason + "\n" + _redact_sensitive_excerpt(wres.pane_tail, 500)).strip(),
         }]
         return out
 
@@ -1692,7 +1808,7 @@ def run_deep_verifier_tmux(
             "command": " ".join(command[:4]),
             "status": "error",
             "exit_code": wres.exit_code,
-            "stderr_tail": (err_msg + "\n" + wres.pane_tail[-500:]).strip(),
+            "stderr_tail": (err_msg + "\n" + _redact_sensitive_excerpt(wres.pane_tail, 500)).strip(),
         }]
         return out
     findings: list[dict[str, Any]] = []

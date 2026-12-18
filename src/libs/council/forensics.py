@@ -1030,29 +1030,18 @@ def audit_critics_and_verifier(
     repo = Path(repo_root).expanduser().resolve()
     s0 = stage0_report or {}
     valid_receipt_ids = {str(r) for r in (s0.get("valid_receipt_ids") or []) if str(r).strip()}
-    receipt_corpus_by_id: dict[str, str] = {}
+    receipt_corpus_by_id: dict[str, tuple[str, ...]] = {}
     for _rec in (s0.get("receipts") or []):
         if isinstance(_rec, dict):
             _rid = str(_rec.get("criterion_id") or _rec.get("id") or "").strip()
-            if _rid:
-                receipt_corpus_by_id[_rid] = _normalize_ws(
-                    f"{_rec.get('command') or ''} {_rec.get('stdout_tail') or ''} {_rec.get('stderr_tail') or ''}"
+            if _rid and _rid not in receipt_corpus_by_id:
+                receipt_corpus_by_id[_rid] = tuple(
+                    s for s in (
+                        _normalize_ws(str(_rec.get("stdout_tail") or "")),
+                        _normalize_ws(str(_rec.get("stderr_tail") or "")),
+                    )
+                    if s
                 )
-    if isinstance(verifier_result, dict):
-        for _vrec in (verifier_result.get("receipts") or []):
-            if isinstance(_vrec, dict):
-                _vrid = str(_vrec.get("criterion_id") or _vrec.get("id") or "").strip()
-                if _vrid:
-                    receipt_corpus_by_id[_vrid] = _normalize_ws(
-                        f"{_vrec.get('command') or ''} {_vrec.get('stdout_tail') or ''} {_vrec.get('stderr_tail') or ''}"
-                    )
-        for _mrec in (verifier_result.get("manifest") or []):
-            if isinstance(_mrec, dict):
-                _mrid = str(_mrec.get("request_id") or _mrec.get("id") or "").strip()
-                if _mrid:
-                    receipt_corpus_by_id[_mrid] = _normalize_ws(
-                        f"{_mrec.get('evidence_command') or ''} {_mrec.get('observed_excerpt') or ''}"
-                    )
     diff_files = {str(f) for f in (s0.get("diff_files") or []) if str(f).strip()}
     expected_passed, expected_skipped = _extract_stage0_counts(s0)
     if (
@@ -1069,9 +1058,24 @@ def audit_critics_and_verifier(
             audit_root=audit_root,
         )
         if v_pre_audit.get("ok"):
+            for _vrec in (verifier_result.get("receipts") or []):
+                if isinstance(_vrec, dict):
+                    _vrid = str(_vrec.get("criterion_id") or _vrec.get("id") or "").strip()
+                    if _vrid and _vrid not in receipt_corpus_by_id:
+                        receipt_corpus_by_id[_vrid] = tuple(
+                            s for s in (
+                                _normalize_ws(str(_vrec.get("stdout_tail") or "")),
+                                _normalize_ws(str(_vrec.get("stderr_tail") or "")),
+                            )
+                            if s
+                        )
             for m_item in verifier_result.get("manifest") or []:
                 if isinstance(m_item, dict) and m_item.get("status") in ("CONFIRMED_PASS", "CONFIRMED_DEFECT"):
                     exc_s = str(m_item.get("observed_excerpt") or "")
+                    _mrid = str(m_item.get("request_id") or m_item.get("id") or "").strip()
+                    if _mrid and _mrid not in receipt_corpus_by_id:
+                        norm_exc = _normalize_ws(exc_s)
+                        receipt_corpus_by_id[_mrid] = (norm_exc,) if norm_exc else ()
                     for pm in _TEST_COUNT_RE.finditer(exc_s):
                         expected_passed.add(int(pm.group(1)))
                     for sm in _SKIP_COUNT_RE.finditer(exc_s):
@@ -1166,23 +1170,38 @@ def audit_critics_and_verifier(
                         status = "MINOR_CITATION_SLIP"
                         reliability = "medium"
                     flaws.append(f"{f.get('id', '?')}: {q_detail}")
-            elif fquote and receipt_corpus_by_id:
+            elif fquote:
                 norm_fq = _normalize_ws(fquote)
-                cited_rids: list[str] = []
-                for cand_r in (
+                local_refs = [
                     *(f.get("receipt_ids") or []),
                     f.get("receipt_id") or "",
                     *(f.get("evidence") or []),
-                    *raw_cits,
-                ):
+                ]
+                has_local_refs = any(str(x).strip() for x in local_refs)
+                ref_source = local_refs if has_local_refs else raw_cits
+                cited_rids: list[str] = []
+                missing_local_rid = False
+                for cand_r in ref_source:
                     cs = str(cand_r).strip()
                     if not cs:
                         continue
                     base_cs = cs.split(":", 1)[0].strip()
-                    for k_rid in (cs, base_cs):
-                        if k_rid in receipt_corpus_by_id and k_rid not in cited_rids:
-                            cited_rids.append(k_rid)
-                matched_receipt = any(norm_fq in receipt_corpus_by_id[rk] for rk in cited_rids)
+                    resolved_key = next((k for k in (cs, base_cs) if k in receipt_corpus_by_id), None)
+                    if resolved_key is not None:
+                        if resolved_key not in cited_rids:
+                            cited_rids.append(resolved_key)
+                    elif has_local_refs and (cs in valid_receipt_ids or base_cs in valid_receipt_ids):
+                        missing_local_rid = True
+                if not cited_rids or missing_local_rid:
+                    matched_receipt = False
+                elif has_local_refs:
+                    matched_receipt = all(
+                        any(norm_fq in seg for seg in receipt_corpus_by_id[rk]) for rk in cited_rids
+                    )
+                else:
+                    matched_receipt = any(
+                        any(norm_fq in seg for seg in receipt_corpus_by_id[rk]) for rk in cited_rids
+                    )
                 if not matched_receipt:
                     if fsev == "blocker" or status == "CLEAN":
                         status = "FABRICATED_CITATION"
