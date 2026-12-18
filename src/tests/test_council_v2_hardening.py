@@ -2376,7 +2376,7 @@ def test_wave4_verifier_isolation_and_redelib_invariants(tmp_path: Path, monkeyp
             vr = verifier_agent.run_deep_verifier_tmux(
                 "verify w6", brief_items, provider="agy", model="gemini-4-hydrogen-high", context=ctx_str, workdir=str(tmp_path), audit_dir=custom_audit
             )
-            assert vr["ran"] is True, f"failed on target_b={target_b} runner={r_mode}: {vr}"
+            assert vr["ran"] is True and (vr.get("watchdog") or {}).get("runner") == r_mode, f"failed on target_b={target_b} runner={r_mode}: {vr}"
             assert vr["manifest"][0]["observed_excerpt"] == f"{exp_transport}:{target_b}"
 
     # Hard 16 KiB ceiling cannot be raised via env, and Copilot >16 KiB rejects before launch in BOTH verifier and cli_call
@@ -2493,7 +2493,9 @@ def test_wave4_verifier_isolation_and_redelib_invariants(tmp_path: Path, monkeyp
                 [str(sleeper), "-p", "hi"], timeout=30.0, audit_dir=trusted_ws / "audit", provider="copilot", workdir=str(tmp_path), run_state=t_state
             )
         )
+        _wait_dl = time.monotonic() + 5.0
         while not t_state.pids:
+            assert time.monotonic() < _wait_dl, 'child pid registration timed out'
             await asyncio.sleep(0.01)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

@@ -725,7 +725,7 @@ def _open_trusted_dir_nofollow(target_dir: Path, uid: int, *, repair_mode: bool 
         try:
             nxt_fd = os.open(part, walk_flags, dir_fd=cur_fd)
         except FileNotFoundError:
-            if not repair_mode or idx < total - 3:
+            if not repair_mode or idx < total - 2:
                 os.close(cur_fd)
                 return None
             try:
@@ -752,7 +752,7 @@ def _open_trusted_dir_nofollow(target_dir: Path, uid: int, *, repair_mode: bool 
                 os.close(cur_fd)
                 return None
             if (st.st_mode & 0o022) != 0:
-                if repair_mode and st.st_uid == uid:
+                if repair_mode and st.st_uid == uid and idx >= total - 2:
                     fix_fd = -1
                     try:
                         fix_fd = os.open(".", dir_flags, dir_fd=cur_fd)
@@ -783,16 +783,22 @@ def _open_trusted_dir_nofollow(target_dir: Path, uid: int, *, repair_mode: bool 
         return None
     return leaf_fd
 
-def _write_private_text_at(dir_fd: int, filename: str, text: str) -> None:
-    """Atomically create a private 0600 singly-linked regular file inside pinned dir_fd without truncating existing leaves."""
+_PINNED_MARKER_INODES: dict[str, list[tuple[Path, int, int]]] = {}
+
+
+def _write_private_text_at(dir_fd: int, filename: str, text: str) -> tuple[int, int]:
+    """Atomically create a private 0600 singly-linked regular file inside pinned dir_fd and return (st_dev, st_ino)."""
     tmp_name = f".{filename}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
     try:
         os.fchmod(fd, 0o600)
+        f_st = os.fstat(fd)
+        ino_pair = (f_st.st_dev, f_st.st_ino)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
         os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        return ino_pair
     except BaseException:
         try:
             os.unlink(tmp_name, dir_fd=dir_fd)
@@ -802,7 +808,7 @@ def _write_private_text_at(dir_fd: int, filename: str, text: str) -> None:
 
 
 def _write_private_text(path: Path, text: str) -> None:
-    """Atomically write a private 0600 file via O_EXCL sibling + os.replace (never truncating an existing FIFO/symlink/hardlink)."""
+    """Atomically write a private 0600 file via O_EXCL sibling + os.replace."""
     parent = path.parent
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     dfd = os.open(str(parent), dir_flags)
@@ -812,19 +818,38 @@ def _write_private_text(path: Path, text: str) -> None:
         os.close(dfd)
 
 
-def _unlink_running_marker(marker: Path) -> None:
-    """Unlink primary run marker and any canonical workspace mirror without masking caller errors."""
+def _unlink_pinned_entry(reg_dir: Path, filename: str, exp_dev: int, exp_ino: int) -> None:
+    dfd = _open_trusted_dir_nofollow(reg_dir, os.geteuid(), repair_mode=False)
+    if dfd is None:
+        return
     try:
-        marker.unlink(missing_ok=True)
+        st = os.stat(filename, dir_fd=dfd, follow_symlinks=False)
+        if stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) == (exp_dev, exp_ino):
+            os.unlink(filename, dir_fd=dfd)
     except OSError as exc:
-        logger.debug("run marker unlink warning (%s): %s", marker, exc)
-    try:
-        canon_mirror = _audit_root() / "_running" / marker.name
-        if canon_mirror != marker:
-            canon_mirror.unlink(missing_ok=True)
-    except Exception as exc:
-        logger.debug("canonical run marker mirror unlink skipped: %s", exc)
+        logger.debug("pinned marker unlink skipped (%s/%s): %s", reg_dir, filename, exc)
+    finally:
+        os.close(dfd)
 
+
+def _unlink_running_marker(marker: Path) -> None:
+    """Unlink only the exact pinned run marker inode(s) created by _write_running_marker."""
+    key = os.path.abspath(str(marker))
+    pinned = _PINNED_MARKER_INODES.pop(key, None)
+    if pinned is not None:
+        for reg_dir, exp_dev, exp_ino in pinned:
+            _unlink_pinned_entry(reg_dir, marker.name, exp_dev, exp_ino)
+        return
+    dfd = _open_trusted_dir_nofollow(marker.parent, os.geteuid(), repair_mode=False)
+    if dfd is not None:
+        try:
+            st = os.stat(marker.name, dir_fd=dfd, follow_symlinks=False)
+            if stat.S_ISREG(st.st_mode):
+                os.unlink(marker.name, dir_fd=dfd)
+        except OSError as exc:
+            logger.debug("fallback marker unlink warning (%s): %s", marker, exc)
+        finally:
+            os.close(dfd)
 
 def _sanitize_marker_val(val: object, limit: int = 512) -> str:
     return str(val).replace("\r", " ").replace("\n", " ").strip()[:limit]
@@ -868,8 +893,10 @@ def _write_running_marker(
         "",
     ])
     payload = "\n".join(lines)
+    pinned_records: list[tuple[Path, int, int]] = []
     try:
-        _write_private_text_at(reg_fd, fname, payload)
+        p_dev, p_ino = _write_private_text_at(reg_fd, fname, payload)
+        pinned_records.append((run_sub, p_dev, p_ino))
     finally:
         os.close(reg_fd)
     if subprocess_token:
@@ -880,7 +907,8 @@ def _write_running_marker(
             if os.path.abspath(str(canon_sub)) != os.path.abspath(str(run_sub)):
                 mirror_fd = _open_trusted_dir_nofollow(canon_sub, uid, repair_mode=True)
                 if mirror_fd is not None:
-                    _write_private_text_at(mirror_fd, fname, payload)
+                    m_dev, m_ino = _write_private_text_at(mirror_fd, fname, payload)
+                    pinned_records.append((canon_sub, m_dev, m_ino))
         except Exception as exc:
             logger.debug("canonical marker mirror write skipped: %s", exc)
         finally:
@@ -889,6 +917,7 @@ def _write_running_marker(
                     os.close(mirror_fd)
                 except OSError as _mclose_exc:
                     logger.debug("mirror_fd close skipped: %s", _mclose_exc)
+    _PINNED_MARKER_INODES[os.path.abspath(str(marker))] = pinned_records
     return marker
 
 
@@ -1902,6 +1931,16 @@ async def cli_call(
                     except (ValueError, TypeError):
                         continue
                     if not isinstance(jobj, dict):
+                        continue
+                    if not _dict_has_error_signal(jobj) and (
+                        jobj.get("is_error") is False
+                        or str(jobj.get("event") or jobj.get("type") or "").strip().lower() in {
+                            "init", "system", "assistant", "user", "tool_result", "step_update",
+                            "content_block_start", "content_block_delta", "content_block_stop",
+                            "item.started", "item.updated", "item.completed",
+                            "turn.started", "turn.completed", "thread.started", "result",
+                        }
+                    ):
                         continue
                     raw_err_obj = jobj.get("error")
                     err_node: dict[str, Any] = raw_err_obj if isinstance(raw_err_obj, dict) else jobj

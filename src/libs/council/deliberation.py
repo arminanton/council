@@ -3148,6 +3148,20 @@ def run_council_v2(
         else len(personas_list)
     )
     raw_wave1_calls = [rec for w in waves for rec in w] if (needs_sharding and waves) else list(deliberations)
+    expected_persona_set = set(personas_list)
+    if needs_sharding and waves:
+        distinct_wave1_slots = {
+            (s_idx, str(rec.get("persona") or "").strip())
+            for s_idx, w_recs in enumerate(waves)
+            for rec in w_recs
+            if isinstance(rec, dict) and str(rec.get("persona") or "").strip() in expected_persona_set
+        }
+    else:
+        distinct_wave1_slots = {
+            (0, str(rec.get("persona") or "").strip())
+            for rec in raw_wave1_calls
+            if isinstance(rec, dict) and str(rec.get("persona") or "").strip() in expected_persona_set
+        }
     failures = [d for d in deliberations if d.get("error")]
     fb_prov = os.environ.get("COUNCIL_FALLBACK_PROVIDER", "").strip()
     prim_exe_rp = _resolve_provider_executable_realpath(provider)
@@ -3155,6 +3169,7 @@ def run_council_v2(
     if (
         expected_wave1_calls > 0
         and len(raw_wave1_calls) == expected_wave1_calls
+        and len(distinct_wave1_slots) == expected_wave1_calls
         and all(rec.get("error_kind") == "quota_exhausted" for rec in raw_wave1_calls)
         and fb_prov.lower() in _SUPPORTED_FALLBACK_PROVIDERS
         and _canonical_provider_family(fb_prov) != _canonical_provider_family(provider)

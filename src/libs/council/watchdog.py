@@ -152,7 +152,7 @@ class _ProgressTracker:
             re.IGNORECASE,
         )
         _footer_noise_re = re.compile(
-            r"^\s*(?:footer|status|statusbar|clock|uptime|mem|memory|rss|load|heartbeat|tick|frame|refresh|pane|window)\b",
+            r"^\s*(?:footer|statusbar)\s*[:|\-]",
             re.IGNORECASE,
         )
         content_raw_lines = [
@@ -201,7 +201,7 @@ class _ProgressTracker:
                     # If an explicit _PROGRESS_TOKEN_RE exists ("Step 1 of 10", "20%") and norm_sig did not change,
                     # the actual work step is frozen; never allow an unlabeled counter/footer to reset stall tracking.
                     numeric_advancing = (
-                        not has_frozen_progress_token
+                        (not has_frozen_progress_token or len(line_tuples) >= 2)
                         and norm_sig != "__SPINNER_ONLY__"
                         and bool(raw_sig)
                         and raw_sig not in self.seen_raw_sigs
@@ -725,26 +725,29 @@ def _allocate_disjoint_verifier_scratch(
         cx_dst = ephem_home / ".codex"
         cx_dst.mkdir(mode=0o700, exist_ok=True)
         # Never copy ~/.omniglyph/warp-ca-key.pem or any PEM/private-key material into ephem_home!
-        src_home = env_home if (env_home / ".codex").is_dir() else real_home
-        for fn in ("config.toml", "models_cache.json", "auth.json"):
-            src = src_home / ".codex" / fn
-            try:
-                lst = os.lstat(str(src))
-                if not stat.S_ISREG(lst.st_mode) or lst.st_size > 262_144:
-                    continue
-                raw_txt = src.read_text(encoding="utf-8", errors="strict")
-                if "-----BEGIN " in raw_txt or "PRIVATE KEY" in raw_txt:
-                    continue
-                if fn == "auth.json":
-                    parsed_auth = json.loads(raw_txt)
-                    if not isinstance(parsed_auth, dict):
+        # Only seed real Codex OAuth/API auth when HOME is the real operator home (never copy synthetic test HOME credentials)
+        if env_home == real_home:
+            for fn in ("config.toml", "models_cache.json", "auth.json"):
+                src = real_home / ".codex" / fn
+                try:
+                    lst = os.lstat(str(src))
+                    if not stat.S_ISREG(lst.st_mode) or lst.st_size > 262_144:
                         continue
-                dst_f = cx_dst / fn
-                fd_c = os.open(str(dst_f), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                with os.fdopen(fd_c, "w", encoding="utf-8") as cfh:
-                    cfh.write(raw_txt)
-            except (OSError, ValueError, TypeError):
-                continue
+                    raw_txt = src.read_text(encoding="utf-8", errors="strict")
+                    if "-----BEGIN " in raw_txt or "PRIVATE KEY" in raw_txt:
+                        continue
+                    if fn == "auth.json":
+                        parsed_auth = json.loads(raw_txt)
+                        if not isinstance(parsed_auth, dict) or not (
+                            parsed_auth.get("tokens") or parsed_auth.get("OPENAI_API_KEY")
+                        ):
+                            continue
+                    dst_f = cx_dst / fn
+                    fd_c = os.open(str(dst_f), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                    with os.fdopen(fd_c, "w", encoding="utf-8") as cfh:
+                        cfh.write(raw_txt)
+                except (OSError, ValueError, TypeError):
+                    continue
     return scratch
 
 
@@ -777,15 +780,32 @@ def _create_sealed_stdin_fd(data: bytes) -> int:
             raise
     import tempfile
 
-    tf = tempfile.TemporaryFile()
-    fd_dup = os.dup(tf.fileno())
-    tf.close()
+    w_fd, tmp_p = tempfile.mkstemp(prefix="council-stdin-ro-")
+    ro_fd = -1
     try:
-        os.write(fd_dup, data)
-        os.lseek(fd_dup, 0, os.SEEK_SET)
-        return fd_dup
+        os.fchmod(w_fd, 0o600)
+        view = memoryview(data)
+        off = 0
+        while off < len(view):
+            n_w = os.write(w_fd, view[off:])
+            if n_w <= 0:
+                raise OSError("short write to staged stdin fallback")
+            off += n_w
+        ro_fd = os.open(tmp_p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        os.unlink(tmp_p)
+        os.close(w_fd)
+        w_fd = -1
+        os.lseek(ro_fd, 0, os.SEEK_SET)
+        return ro_fd
     except BaseException:
-        os.close(fd_dup)
+        if w_fd >= 0:
+            os.close(w_fd)
+        if ro_fd >= 0:
+            os.close(ro_fd)
+        try:
+            os.unlink(tmp_p)
+        except OSError as _u_exc:
+            logger.debug("stdin fallback unlink skipped: %s", _u_exc)
         raise
 
 
@@ -1019,8 +1039,31 @@ def run_with_watchdog(
     """Run ``command`` under an active progress heartbeat watchdog."""
     eff_runner = choose_runner(runner)
     lp = Path(log_path)
-    _ensure_private_dir(lp.parent)
     wd = str(Path(workdir).expanduser().resolve())
+    if landlock_ro_workdir is not None:
+        try:
+            ro_wd_res = Path(landlock_ro_workdir).expanduser().resolve()
+            lp_abs = Path(os.path.abspath(os.path.expanduser(str(lp))))
+            lp_res_cand = lp.expanduser().resolve()
+        except OSError:
+            return WatchdogResult(
+                status="error",
+                exit_code=126,
+                stdout="",
+                log_path=str(lp),
+                runner=eff_runner,
+                stall_reason="unable to resolve log_path against read-only workdir",
+            )
+        if _paths_overlap(ro_wd_res, lp_abs) or _paths_overlap(ro_wd_res, lp_res_cand):
+            return WatchdogResult(
+                status="error",
+                exit_code=126,
+                stdout="",
+                log_path=str(lp),
+                runner=eff_runner,
+                stall_reason="log_path overlaps read-only Landlock workdir",
+            )
+    _ensure_private_dir(lp.parent)
     sub_env = dict(os.environ if env is None else env)
     if not str(sub_env.get("PATH", "")).strip():
         sub_env["PATH"] = os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
@@ -1069,7 +1112,7 @@ def run_with_watchdog(
             sub_env["CODEX_HOME"] = str(ephem_home / ".codex")
     try:
         if eff_runner == "tmux":
-            return _run_tmux_watchdog(
+            _w_res = _run_tmux_watchdog(
                 command,
                 wd=wd,
                 log_path=lp,
@@ -1083,7 +1126,8 @@ def run_with_watchdog(
                 landlock_ro_workdir=landlock_ro_workdir,
                 landlock_scratch_dir=str(scratch_dir) if scratch_dir is not None else None,
             )
-        return _run_subprocess_watchdog(
+        else:
+            _w_res = _run_subprocess_watchdog(
             command,
             wd=wd,
             log_path=lp,
@@ -1097,9 +1141,22 @@ def run_with_watchdog(
             landlock_ro_workdir=landlock_ro_workdir,
             landlock_scratch_dir=str(scratch_dir) if scratch_dir is not None else None,
         )
-    finally:
+    except BaseException:
         if scratch_dir is not None:
             shutil.rmtree(scratch_dir, ignore_errors=True)
+        raise
+    if scratch_dir is not None:
+        shutil.rmtree(scratch_dir, ignore_errors=True)
+        if scratch_dir.exists():
+            return WatchdogResult(
+                status="error",
+                exit_code=125,
+                stdout="",
+                log_path=str(lp),
+                runner=eff_runner,
+                stall_reason="Landlock scratch directory cleanup failed",
+            )
+    return _w_res
 
 
 def _run_tmux_watchdog(
@@ -1375,11 +1432,17 @@ def _run_tmux_watchdog(
                 shim_file.unlink(missing_ok=True)
                 created_shim = False
             if created_stdin:
+                _pfd = -1
                 try:
-                    os.truncate(str(stdin_file), 0)
+                    _pfd = os.open(str(stdin_file.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+                    _cst = os.stat(stdin_file.name, dir_fd=_pfd, follow_symlinks=False)
+                    if stat.S_ISREG(_cst.st_mode) and stdin_ino == [_cst.st_dev, _cst.st_ino]:
+                        os.unlink(stdin_file.name, dir_fd=_pfd)
                 except OSError as _cleanup_exc:
-                    logger.debug("ignored non-fatal exception: %s", _cleanup_exc)
-                stdin_file.unlink(missing_ok=True)
+                    logger.debug("pinned stdin cleanup skipped: %s", _cleanup_exc)
+                finally:
+                    if _pfd >= 0:
+                        os.close(_pfd)
                 created_stdin = False
             return _run_subprocess_watchdog(
                 command,
