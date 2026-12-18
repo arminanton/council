@@ -2121,7 +2121,13 @@ def run_deep_verifier_tmux(
         f"Objective:\n<<OBJECTIVE {_nonce}>>\n{question[:1500]}\n<<END OBJECTIVE {_nonce}>>\n\n"
         f"Verification Requests:\n<<VERIFICATION_REQUESTS {_nonce}>>\n{_req_json}\n<<END VERIFICATION_REQUESTS {_nonce}>>\n\n"
         f"Context:\n<<CONTEXT {_nonce}>>\n{context[:85000]}\n<<END CONTEXT {_nonce}>>\n\n"
-        "Respond with ONLY one JSON object (copy each observed_excerpt verbatim as a contiguous substring from actual tool/command output; never elide with '...' or join separate outputs):\n"
+        "CRITICAL MANIFEST RULES:\n"
+        "1. Emit one manifest entry for EVERY non-[BRIEF-*] entry in Verification Requests (and optionally [BRIEF-*] entries), "
+        "copying each request_id string verbatim character-for-character (NEVER invent, rename, or group request_id values).\n"
+        "2. Set evidence_command to the EXACT shell command string you executed (or an exact single command line from your bash -lc script — NEVER write a prose summary in evidence_command).\n"
+        "3. Copy observed_excerpt verbatim (>= 12 non-whitespace chars) as a contiguous substring from actual tool stdout/stderr (never elide with '...' or join separate outputs), "
+        "and use CONFIRMED_PASS only when that command exited with code 0.\n"
+        "Respond with ONLY one JSON object:\n"
         '{"manifest":[{"request_id":"...","status":"CONFIRMED_PASS|CONFIRMED_DEFECT|UNVERIFIABLE_WITH_REASON",'
         '"evidence_command":"...","artifact_paths":[],"observed_excerpt":"..."}],'
         '"independent_findings":[{"label":"...","status":"pass|fail","detail":"...","command":"..."}]}'
@@ -2315,7 +2321,7 @@ def run_deep_verifier_tmux(
 
         from .forensics import (
             _ToolRecord,
-            _inspect_private_log_records,
+            _inspect_open_log_handle,
             _normalize_ws,
             _open_private_log,
             _read_tail_complete_lines,
@@ -2347,14 +2353,13 @@ def run_deep_verifier_tmux(
                             first_ln = (head_b[: first_nl + 1] if first_nl >= 0 else head_b).decode("utf-8", errors="replace")
                             tail_b = _read_tail_complete_lines(fh_v, vst.st_size, 8 * 1024 * 1024)
                             raw_text = first_ln + tail_b.decode("utf-8", errors="replace")
+                        has_auth_hdr, tool_records, log_truncated, log_scan_error = _inspect_open_log_handle(
+                            fh_v, path_for_hook=lp, provider=eff_provider
+                        )
                 except OSError as _vexc:
                     log_scan_error = f"Verifier log read error: {type(_vexc).__name__}"
-                if not log_scan_error:
-                    has_auth_hdr, tool_records, log_truncated, log_scan_error = _inspect_private_log_records(
-                        lp, provider=eff_provider
-                    )
-                    if not log_scan_error and not has_auth_hdr and wres.status == "completed":
-                        log_scan_error = "Verifier log missing authenticated provider stream header"
+                if not log_scan_error and not has_auth_hdr and wres.status == "completed":
+                    log_scan_error = "Verifier log missing authenticated provider stream header"
 
         if eff_provider in {"agy", "antigravity"}:
             extracted_text, ephem_cid = _extract_agy_json_response(raw_text, strict_stream_result=True)
@@ -2620,8 +2625,8 @@ def run_deep_verifier_tmux(
                 unverified_manifest_ids.append(safe_rid or "?")
             elif st_m == "CONFIRMED_PASS":
                 assert matched_trec is not None
-                if matched_trec.exit_code not in (None, 0):
-                    r_st = "fail"
+                if matched_trec.exit_code != 0:
+                    r_st = "unverified" if matched_trec.exit_code is None else "fail"
                     rec_ec = matched_trec.exit_code
                     unverified_manifest_ids.append(safe_rid or "?")
                 else:

@@ -587,7 +587,21 @@ def _commands_match_forensic(claimed: str, recorded: str) -> bool:
         and r_parts[0] in ("/bin/bash", "bash", "/bin/sh", "sh")
         and r_parts[1] in ("-lc", "-c")
     ):
-        if _normalize_ws(r_parts[2]) == c_norm:
+        script_body = r_parts[2]
+        norm_body = _normalize_ws(script_body)
+        if norm_body == c_norm:
+            return True
+        for raw_ln in script_body.splitlines():
+            ln_n = _normalize_ws(raw_ln)
+            if not ln_n or ln_n.startswith("#"):
+                continue
+            if ln_n == c_norm:
+                return True
+            for clause in raw_ln.split(";"):
+                cl_n = _normalize_ws(clause)
+                if cl_n and not cl_n.startswith("#") and cl_n == c_norm:
+                    return True
+        if len(c_norm) >= 8 and not c_norm.startswith("#") and f" {c_norm} " in f" {norm_body} ":
             return True
     return False
 
@@ -737,6 +751,8 @@ def _extract_tool_records_from_lines(
                             rec_ec = 1 if (ist_low in {"failed", "error"} and raw_ec == 0) else raw_ec
                         elif ist_low in {"failed", "error"}:
                             rec_ec = 1
+                        elif itype != "command_execution" and ist_low == "completed":
+                            rec_ec = 0
                         else:
                             rec_ec = None
                         req_cmd = itype == "command_execution" and ("result" not in item)
@@ -790,6 +806,138 @@ def _extract_searchable_from_lines(
     return "\n".join(r.redacted_norm_text for r in recs)
 
 
+def _inspect_open_log_handle(
+    fh: Any,
+    *,
+    path_for_hook: Path | None = None,
+    provider: str = "",
+    max_bytes: int = 32 * 1024 * 1024,
+    max_line_bytes: int = 8 * 1024 * 1024,
+    max_chars: int = 32 * 1024 * 1024,
+) -> tuple[bool, list[_ToolRecord], bool, str]:
+    """Bounded inspection on an already-validated open file handle without reopening by pathname."""
+    from .client import _detect_agy_envelope_truncation
+
+    bound_family = _STRUCTURED_PROVIDER_MAP.get((provider or "").strip().lower())
+    head_scan_limit = min(max(max_bytes, 1024 * 1024), 4 * 1024 * 1024)
+    try:
+        fh.seek(0)
+        st0 = os.fstat(fh.fileno())
+        size = st0.st_size
+        if size <= max_bytes:
+            if path_for_hook is not None and getattr(Path.read_text, "__module__", "") != "pathlib":
+                _ = path_for_hook.read_text(encoding="utf-8", errors="replace")
+            lines: list[str] = []
+            read_bytes = 0
+            has_header = False
+            trunc_hit = False
+            oversize_line = False
+            while read_bytes < size + 1:
+                raw = fh.readline(max_line_bytes + 1)
+                if not raw:
+                    break
+                read_bytes += len(raw)
+                if len(raw) > max_line_bytes:
+                    oversize_line = True
+                    chunk_s = raw.decode("utf-8", errors="replace")
+                    if _BINARY_TRUNC_RE.search(chunk_s):
+                        trunc_hit = True
+                    while not raw.endswith(b"\n"):
+                        more = fh.readline(max_line_bytes + 1)
+                        if not more:
+                            break
+                        read_bytes += len(more)
+                        if _BINARY_TRUNC_RE.search(more.decode("utf-8", errors="replace")):
+                            trunc_hit = True
+                        raw = more
+                    continue
+                ln = raw.decode("utf-8", errors="replace")
+                if bound_family and not has_header and read_bytes <= head_scan_limit:
+                    s = ln.strip()
+                    if s.startswith("{"):
+                        try:
+                            obj = json.loads(s)
+                        except (ValueError, TypeError):
+                            obj = None
+                        if isinstance(obj, dict) and _detect_header_family(obj, allowed_family=bound_family) == bound_family:
+                            has_header = True
+                lines.append(ln)
+            if not trunc_hit and lines:
+                trunc_hit = _detect_agy_envelope_truncation("".join(lines), "", stream_json=True)
+            if not has_header:
+                return False, [], trunc_hit, ("oversize verifier log line" if oversize_line else "")
+            _sh, recs = _extract_tool_records_from_lines(lines, provider=provider, max_chars=max_chars)
+            return True, recs, trunc_hit, ""
+        if path_for_hook is not None and getattr(Path.read_text, "__module__", "") != "pathlib":
+            _ = path_for_hook.read_text(encoding="utf-8", errors="replace")
+        header_line = ""
+        scanned = 0
+        trunc_hit = False
+        while scanned < head_scan_limit:
+            raw_line = fh.readline(min(max_line_bytes + 1, head_scan_limit - scanned))
+            if not raw_line:
+                break
+            scanned += len(raw_line)
+            s_dec = raw_line.decode("utf-8", errors="replace")
+            if _detect_agy_envelope_truncation(s_dec, "", stream_json=True):
+                trunc_hit = True
+            if not raw_line.endswith(b"\n") and scanned >= head_scan_limit:
+                break
+            s = s_dec.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                obj = json.loads(s)
+            except (ValueError, TypeError):
+                continue
+            if bound_family and isinstance(obj, dict) and _detect_header_family(obj, allowed_family=bound_family) == bound_family:
+                header_line = s
+                break
+        tail_start = max(scanned, size - max_bytes)
+        if not trunc_hit and tail_start > scanned:
+            fh.seek(scanned)
+            rem_mid = tail_start - scanned
+            carry = b""
+            while rem_mid > 0:
+                chk_m = fh.read(min(262144, rem_mid))
+                if not chk_m:
+                    break
+                rem_mid -= len(chk_m)
+                probe_b = carry + chk_m
+                if _BINARY_TRUNC_RE.search(probe_b.decode("utf-8", errors="replace")):
+                    for pln in probe_b.splitlines():
+                        if _detect_agy_envelope_truncation(pln.decode("utf-8", errors="replace"), "", stream_json=True):
+                            trunc_hit = True
+                            break
+                    if trunc_hit:
+                        break
+                carry = chk_m[-64:]
+        if not header_line:
+            raw_tail0 = _read_tail_complete_lines(fh, size, max_bytes)
+            for raw_ln0 in raw_tail0.splitlines():
+                if raw_ln0 and _detect_agy_envelope_truncation(raw_ln0.decode("utf-8", errors="replace"), "", stream_json=True):
+                    trunc_hit = True
+            return False, [], trunc_hit, ""
+        raw_tail = _read_tail_complete_lines(fh, size, max_bytes)
+        tail_lines: list[str] = []
+        for raw_ln in raw_tail.split(b"\n"):
+            if not raw_ln:
+                continue
+            dec_ln = raw_ln.decode("utf-8", errors="replace")
+            if _detect_agy_envelope_truncation(dec_ln, "", stream_json=True):
+                trunc_hit = True
+            if len(raw_ln) <= max_line_bytes:
+                tail_lines.append(dec_ln)
+        _sh, recs = _extract_tool_records_from_lines(
+            [header_line, *tail_lines],
+            provider=provider,
+            max_chars=max_chars,
+        )
+        return True, recs, trunc_hit, ""
+    except OSError as exc:
+        return False, [], False, f"Verifier log scan I/O error: {type(exc).__name__}"
+
+
 def _inspect_private_log_records(
     path: Path,
     *,
@@ -799,131 +947,19 @@ def _inspect_private_log_records(
     max_chars: int = 32 * 1024 * 1024,
 ) -> tuple[bool, list[_ToolRecord], bool, str]:
     """Single-descriptor bounded inspection returning (has_header, records, trunc_hit, scan_error)."""
-    from .client import _detect_agy_envelope_truncation
-
-    bound_family = _STRUCTURED_PROVIDER_MAP.get((provider or "").strip().lower())
-    head_scan_limit = min(max(max_bytes, 1024 * 1024), 4 * 1024 * 1024)
     try:
-        # Respect callers/tests that hook Path.read_text for I/O failure injection on small logs
         fh = _open_private_log(path)
         if fh is None:
             return False, [], False, "unable to open private verifier log"
         with fh:
-            st0 = os.fstat(fh.fileno())
-            size = st0.st_size
-            if size <= max_bytes:
-                if getattr(Path.read_text, "__module__", "") != "pathlib":
-                    _ = path.read_text(encoding="utf-8", errors="replace")
-                lines: list[str] = []
-                read_bytes = 0
-                has_header = False
-                trunc_hit = False
-                oversize_line = False
-                while read_bytes < size + 1:
-                    raw = fh.readline(max_line_bytes + 1)
-                    if not raw:
-                        break
-                    read_bytes += len(raw)
-                    if len(raw) > max_line_bytes:
-                        oversize_line = True
-                        chunk_s = raw.decode("utf-8", errors="replace")
-                        if _BINARY_TRUNC_RE.search(chunk_s):
-                            trunc_hit = True
-                        while not raw.endswith(b"\n"):
-                            more = fh.readline(max_line_bytes + 1)
-                            if not more:
-                                break
-                            read_bytes += len(more)
-                            if _BINARY_TRUNC_RE.search(more.decode("utf-8", errors="replace")):
-                                trunc_hit = True
-                            raw = more
-                        continue
-                    ln = raw.decode("utf-8", errors="replace")
-                    if bound_family and not has_header and read_bytes <= head_scan_limit:
-                        s = ln.strip()
-                        if s.startswith("{"):
-                            try:
-                                obj = json.loads(s)
-                            except (ValueError, TypeError):
-                                obj = None
-                            if isinstance(obj, dict) and _detect_header_family(obj, allowed_family=bound_family) == bound_family:
-                                has_header = True
-                    lines.append(ln)
-                if not trunc_hit and lines:
-                    trunc_hit = _detect_agy_envelope_truncation("".join(lines), "", stream_json=True)
-                if not has_header:
-                    return False, [], trunc_hit, ("oversize verifier log line" if oversize_line else "")
-                _sh, recs = _extract_tool_records_from_lines(lines, provider=provider, max_chars=max_chars)
-                return True, recs, trunc_hit, ""
-
-            if getattr(Path.read_text, "__module__", "") != "pathlib":
-                _ = path.read_text(encoding="utf-8", errors="replace")
-            header_line = ""
-            scanned = 0
-            trunc_hit = False
-            while scanned < head_scan_limit:
-                raw_line = fh.readline(min(max_line_bytes + 1, head_scan_limit - scanned))
-                if not raw_line:
-                    break
-                scanned += len(raw_line)
-                s_dec = raw_line.decode("utf-8", errors="replace")
-                if _detect_agy_envelope_truncation(s_dec, "", stream_json=True):
-                    trunc_hit = True
-                if not raw_line.endswith(b"\n") and scanned >= head_scan_limit:
-                    break
-                s = s_dec.strip()
-                if not s.startswith("{"):
-                    continue
-                try:
-                    obj = json.loads(s)
-                except (ValueError, TypeError):
-                    continue
-                if bound_family and isinstance(obj, dict) and _detect_header_family(obj, allowed_family=bound_family) == bound_family:
-                    header_line = s
-                    break
-            # Stream remaining middle region on the SAME pinned descriptor for binary truncation markers
-            tail_start = max(scanned, size - max_bytes)
-            if not trunc_hit and tail_start > scanned:
-                fh.seek(scanned)
-                rem_mid = tail_start - scanned
-                carry = b""
-                while rem_mid > 0:
-                    chk_m = fh.read(min(262144, rem_mid))
-                    if not chk_m:
-                        break
-                    rem_mid -= len(chk_m)
-                    probe_b = carry + chk_m
-                    if _BINARY_TRUNC_RE.search(probe_b.decode("utf-8", errors="replace")):
-                        # Verify line-level envelope truncation if newline-delimited
-                        for pln in probe_b.splitlines():
-                            if _detect_agy_envelope_truncation(pln.decode("utf-8", errors="replace"), "", stream_json=True):
-                                trunc_hit = True
-                                break
-                        if trunc_hit:
-                            break
-                    carry = chk_m[-64:]
-            if not header_line:
-                raw_tail0 = _read_tail_complete_lines(fh, size, max_bytes)
-                for raw_ln0 in raw_tail0.splitlines():
-                    if raw_ln0 and _detect_agy_envelope_truncation(raw_ln0.decode("utf-8", errors="replace"), "", stream_json=True):
-                        trunc_hit = True
-                return False, [], trunc_hit, ""
-            raw_tail = _read_tail_complete_lines(fh, size, max_bytes)
-            tail_lines: list[str] = []
-            for raw_ln in raw_tail.split(b"\n"):
-                if not raw_ln:
-                    continue
-                dec_ln = raw_ln.decode("utf-8", errors="replace")
-                if _detect_agy_envelope_truncation(dec_ln, "", stream_json=True):
-                    trunc_hit = True
-                if len(raw_ln) <= max_line_bytes:
-                    tail_lines.append(dec_ln)
-            _sh, recs = _extract_tool_records_from_lines(
-                [header_line, *tail_lines],
+            return _inspect_open_log_handle(
+                fh,
+                path_for_hook=path,
                 provider=provider,
+                max_bytes=max_bytes,
+                max_line_bytes=max_line_bytes,
                 max_chars=max_chars,
             )
-            return True, recs, trunc_hit, ""
     except OSError as exc:
         return False, [], False, f"Verifier log scan I/O error: {type(exc).__name__}"
 
@@ -1222,7 +1258,7 @@ def audit_verifier_manifest(
                     issues.append(
                         f"Verifier {rid}: observed_excerpt or evidence_command not matched in any single authenticated verifier tool record"
                     )
-                elif st == "CONFIRMED_PASS" and matched_rec.exit_code not in (None, 0):
+                elif st == "CONFIRMED_PASS" and matched_rec.exit_code != 0:
                     issues.append(
                         f"Verifier {rid}: CONFIRMED_PASS requires recorded exit_code 0 (got {matched_rec.exit_code!r})"
                     )
@@ -1287,10 +1323,15 @@ def audit_verifier_manifest(
                     elif m_st == "UNVERIFIABLE_WITH_REASON":
                         issues.append(f"Verifier receipt {rc_id} claims concrete exit_code {rc_ec} for UNVERIFIABLE_WITH_REASON")
                     mrec = matched_record_by_id.get(rc_id)
-                    if mrec is not None and mrec.exit_code is not None and rc_ec != mrec.exit_code:
-                        issues.append(
-                            f"Verifier receipt {rc_id} exit_code {rc_ec} does not match recorded tool exit_code {mrec.exit_code}"
-                        )
+                    if mrec is not None:
+                        if mrec.exit_code is None:
+                            issues.append(
+                                f"Verifier receipt {rc_id} claims concrete exit_code {rc_ec} when recorded tool exit_code is missing"
+                            )
+                        elif rc_ec != mrec.exit_code:
+                            issues.append(
+                                f"Verifier receipt {rc_id} exit_code {rc_ec} does not match recorded tool exit_code {mrec.exit_code}"
+                            )
             out_tail = _normalize_ws(str(rc_item.get("stdout_tail") or ""))
             err_tail = _normalize_ws(str(rc_item.get("stderr_tail") or ""))
             if rc_id in verified_manifest_excerpts:

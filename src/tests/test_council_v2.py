@@ -1226,7 +1226,7 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(
         + "\n"
         + json.dumps({
             "type": "item.completed",
-            "item": {"type": "command_execution", "command": "echo CMD_ONLY", "aggregated_output": "REAL_CODEX_OUT"},
+            "item": {"type": "command_execution", "command": "echo CMD_ONLY", "exit_code": 0, "aggregated_output": "REAL_CODEX_OUT"},
         })
         + "\n",
         encoding="utf-8",
@@ -1380,7 +1380,7 @@ def test_verifier_agent_codex_json_failed_receipt_raw_ndjson_clear_and_bounded_l
             f"#!{sys.executable}",
             "import json, sys",
             "print(json.dumps({'type': 'thread.started', 'thread_id': 'th-1'}))",
-            "print(json.dumps({'type': 'item.completed', 'item': {'type': 'command_execution', 'command': 'pytest', 'aggregated_output': 'CODEX_REAL_OUT'}}))",
+            "print(json.dumps({'type': 'item.completed', 'item': {'type': 'command_execution', 'command': 'pytest', 'exit_code': 0, 'aggregated_output': 'CODEX_REAL_OUT'}}))",
             f"print(json.dumps({{'type': 'item.completed', 'item': {{'type': 'agent_message', 'text': {codex_manifest!r}}}}}))",
         ]) + "\n",
         encoding="utf-8",
@@ -1586,7 +1586,7 @@ def test_forensics_provider_bound_allowlist_and_bounded_log_edge_cases(
         + "\n"
         + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "content": "SPOOFED_CLAUDE_IN_CODEX"}]}})
         + "\n"
-        + json.dumps({"type": "item.completed", "item": {"type": "command_execution", "aggregated_output": "REAL_CODEX_OUT"}})
+        + json.dumps({"type": "item.completed", "item": {"type": "command_execution", "exit_code": 0, "aggregated_output": "REAL_CODEX_OUT"}})
         + "\n",
         encoding="utf-8",
     )

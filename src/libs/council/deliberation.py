@@ -713,11 +713,26 @@ def _merge_sharded_deliberations(waves: list[list[dict[str, Any]]]) -> list[dict
         errs = [str(r.get("error") or "").strip() for r in recs if str(r.get("error") or "").strip()]
         if errs:
             base["error"] = "; ".join(errs)[:300]
+        try:
+            max_vr_per_p = max(1, int(os.environ.get("COUNCIL_MAX_SHARDED_VRS_PER_PERSONA", "2") or 2))
+        except ValueError:
+            max_vr_per_p = 2
+        ranked_vr_recs = sorted(
+            enumerate(recs, 1),
+            key=lambda pair: (
+                0 if pair[1].get("veto") else 1,
+                0
+                if str(pair[1].get("verdict") or "").strip().lower() == "deny"
+                else (1 if str(pair[1].get("verdict") or "").strip().lower() == "conditional" else 2),
+                pair[0],
+            ),
+        )
         for lk in list_keys:
             seen_items: list[Any] = []
             seen_keys: set[str] = set()
             seen_finding_ids: set[str] = set()
-            for r_idx, r in enumerate(recs, 1):
+            iter_recs = ranked_vr_recs if lk == "verification_requests" else list(enumerate(recs, 1))
+            for r_idx, r in iter_recs:
                 for item in (r.get(lk) or []):
                     eff_item = item
                     if lk == "findings" and isinstance(item, dict):
@@ -747,6 +762,25 @@ def _merge_sharded_deliberations(waves: list[list[dict[str, Any]]]) -> list[dict
                     if ik not in seen_keys:
                         seen_keys.add(ik)
                         seen_items.append(eff_item)
+            if lk == "verification_requests" and len(seen_items) > max_vr_per_p:
+                chosen_vrs: list[Any] = []
+                chosen_idxs: set[int] = set()
+                covered_targets: set[str] = set()
+                for idx_v, vr_it in enumerate(seen_items):
+                    if len(chosen_vrs) >= max_vr_per_p:
+                        break
+                    tgt_v = str(vr_it.get("target") or "").strip().lower() if isinstance(vr_it, dict) else ""
+                    if tgt_v and tgt_v not in covered_targets:
+                        covered_targets.add(tgt_v)
+                        chosen_vrs.append(vr_it)
+                        chosen_idxs.add(idx_v)
+                for idx_v, vr_it in enumerate(seen_items):
+                    if len(chosen_vrs) >= max_vr_per_p:
+                        break
+                    if idx_v not in chosen_idxs:
+                        chosen_vrs.append(vr_it)
+                        chosen_idxs.add(idx_v)
+                seen_items = chosen_vrs
             base[lk] = seen_items
         base["backend_tokens"] = sum(int(r.get("backend_tokens") or 0) for r in recs)
         tcs = [r.get("tool_calls") for r in recs]
@@ -839,6 +873,7 @@ def _merge_redeliberation_wave(
                     elif cur_v not in {"deny", "conditional"}:
                         merged["verdict"] = "conditional"
             merged["findings"] = w2_findings
+        merged["verification_requests"] = list(w1.get("verification_requests") or [])
         for union_key in ("grounded_citations", "sources", "checked_and_clear"):
             combined: list[Any] = []
             seen_u: set[str] = set()
@@ -3353,7 +3388,8 @@ def run_council_v2(
                                     )
                                     w1_suffix = (
                                         "\nRe-evaluate your Wave 1 verdict/veto/findings against the Stage 2 receipts below: "
-                                        "retain findings that remain unrefuted, and clear provisional vetoes/findings disproven by Stage 2.\n"
+                                        "retain findings that remain unrefuted, clear provisional vetoes/findings disproven by Stage 2, "
+                                        "and set verification_requests to [] because Stage 2 verification has already completed.\n"
                                     )
                                     wrapper_len = len(w1_prefix) + len(w1_suffix) + len(hdr_tail)
                                     unclamped_fits = (len(redelib_base_ctx) + len(pblock) + wrapper_len + 8000) <= max_ctx_len

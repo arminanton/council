@@ -3247,3 +3247,228 @@ def test_wave12_v12_gate_closures(
     ]
     arb_prompt = prompts.arbiter_user("check", big_delibs, nonce="n123")
     assert len(arb_prompt) < 160000
+
+
+def test_wave13_single_fd_strict_exit_code_and_attach_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import subprocess
+    import sys
+    from council import client, deliberation, forensics, verifier_agent, watchdog
+
+    # 1. Multi-shard verification_requests cap prioritizes veto/deny shards and distinct targets,
+    #    and _merge_redeliberation_wave preserves Wave-1 verification_requests post-Stage-2
+    waves = [
+        [{
+            "persona": "skeptic",
+            "verdict": "allow",
+            "veto": False,
+            "verification_requests": [
+                {"id": "VR-LOW-1", "instruction": "Check low a.py", "target": "src/a.py", "check_type": "cmd"},
+                {"id": "VR-LOW-2", "instruction": "Check low b.py", "target": "src/b.py", "check_type": "cmd"},
+            ],
+        }],
+        [{
+            "persona": "skeptic",
+            "verdict": "deny",
+            "veto": True,
+            "verification_requests": [
+                {"id": "VR-HIGH-1", "instruction": "Check veto c.py", "target": "src/c.py", "check_type": "cmd"},
+                {"id": "VR-HIGH-2", "instruction": "Check veto c.py second", "target": "src/c.py", "check_type": "cmd"},
+                {"id": "VR-HIGH-3", "instruction": "Check veto d.py", "target": "src/d.py", "check_type": "cmd"},
+            ],
+        }],
+    ]
+    merged_sh = deliberation._merge_sharded_deliberations(waves)
+    vr_ids = [v["id"] for v in merged_sh[0]["verification_requests"]]
+    assert vr_ids == ["VR-HIGH-1", "VR-HIGH-3"]
+
+    merged_w2 = deliberation._merge_redeliberation_wave(
+        [{"persona": "skeptic", "verdict": "deny", "veto": True, "verification_requests": [{"id": "VR-W1", "instruction": "Check x.py"}]}],
+        [{"persona": "skeptic", "verdict": "allow", "veto": False, "parse_ok": True, "verification_requests": [{"id": "VR-W2-NEW", "instruction": "Invented post-Stage-2"}]}],
+        reevaluated_personas={"skeptic"},
+    )
+    assert merged_w2[0]["verification_requests"] == [{"id": "VR-W1", "instruction": "Check x.py"}]
+
+    # 2. Multi-line bash -lc command-line matching accepts exact executed line and rejects prose
+    recorded_bash = "/bin/bash -lc 'set -e\npytest -q src/tests/test_x.py\nruff check src/'"
+    assert forensics._commands_match_forensic("pytest -q src/tests/test_x.py", recorded_bash) is True
+    assert forensics._commands_match_forensic("Python subprocess fixture invoking test_x", recorded_bash) is False
+
+    # 3. Strict exit_code == 0 (reject exit_code=None) & single-FD log read + inspection in run_deep_verifier_tmux
+    ws = tmp_path / "ws_w13"
+    aud = ws / "audit"
+    aud.mkdir(parents=True, mode=0o700)
+    aud.chmod(0o700)
+    no_ec_log = aud / "codex_no_ec.log"
+    no_ec_log.write_text(
+        "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "t-no-ec"}),
+            json.dumps({
+                "type": "item.completed",
+                "item": {
+                    "type": "command_execution",
+                    "command": "pytest -q",
+                    "aggregated_output": "NO_EXIT_CODE_OBSERVED_1234",
+                },
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    no_ec_log.chmod(0o600)
+    no_ec_audit = forensics.audit_verifier_manifest(
+        {
+            "ran": True,
+            "strategy": "deep_tmux",
+            "provider": "codex",
+            "log_path": str(no_ec_log),
+            "manifest": [{
+                "request_id": "VR-NO-EC",
+                "status": "CONFIRMED_PASS",
+                "evidence_command": "pytest -q",
+                "observed_excerpt": "NO_EXIT_CODE_OBSERVED_1234",
+            }],
+            "receipts": [{
+                "criterion_id": "VR-NO-EC",
+                "command": "pytest -q",
+                "status": "pass",
+                "exit_code": 0,
+                "stdout_tail": "NO_EXIT_CODE_OBSERVED_1234",
+            }],
+        },
+        repo_root=tmp_path,
+        audit_root=aud,
+    )
+    assert no_ec_audit["ok"] is False
+
+    fake_codex = tmp_path / "fake_codex_w13"
+    manifest_payload = json.dumps({
+        "manifest": [{
+            "request_id": "VR-FD-1",
+            "status": "CONFIRMED_PASS",
+            "evidence_command": "pytest -q",
+            "artifact_paths": [],
+            "observed_excerpt": "SINGLE_FD_VERIFIED_OK",
+        }],
+        "independent_findings": [],
+    })
+    fake_codex.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.exit(0)\n",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o755)
+    monkeypatch.setenv("CODEX_CLI", str(fake_codex))
+
+    real_open_priv = forensics._open_private_log
+    open_calls: list[str] = []
+
+    def _counting_open_priv(path: Path):
+        open_calls.append(str(path))
+        return real_open_priv(path)
+
+    def _fake_wd(cmd, **kw):
+        lp = Path(kw["log_path"])
+        lp.write_text(
+            "\n".join([
+                json.dumps({"type": "thread.started", "thread_id": "t-sfd"}),
+                json.dumps({
+                    "type": "item.completed",
+                    "item": {
+                        "type": "command_execution",
+                        "command": "/bin/bash -lc 'echo start\npytest -q'",
+                        "exit_code": 0,
+                        "aggregated_output": "SINGLE_FD_VERIFIED_OK",
+                    },
+                }),
+                json.dumps({
+                    "type": "item.completed",
+                    "item": {"type": "agent_message", "text": manifest_payload},
+                }),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        lp.chmod(0o600)
+        return watchdog.WatchdogResult(status="completed", exit_code=0, stdout="", log_path=str(lp), runner="tmux")
+
+    monkeypatch.setattr(forensics, "_open_private_log", _counting_open_priv)
+    monkeypatch.setattr(watchdog, "run_with_watchdog", _fake_wd)
+    repo_d = tmp_path / "repo_sfd"
+    repo_d.mkdir(exist_ok=True)
+    vres = verifier_agent.run_deep_verifier_tmux(
+        question="Verify single FD",
+        attributed=[{"item": "Check pytest", "personas": ["skeptic"], "kinds": ["verification_request"], "request_id": "VR-FD-1"}],
+        provider="codex",
+        model="gpt-5.4",
+        audit_dir=aud,
+        workdir=str(repo_d),
+    )
+    assert vres["ran"] is True
+    assert len(open_calls) == 1
+
+    # 4. _redact_cmd_for_audit redacts -H, -H<val>, -H=<val>, and --access-token
+    red_hdr = client._redact_cmd_for_audit([
+        "cli",
+        "-H", "Authorization: Bearer SECRET_ONE",
+        "-HX-Api-Key:SECRET_TWO",
+        "-H=Cookie:SECRET_THREE",
+        "--access-token", "SECRET_FOUR",
+        "-p", "hello",
+    ])
+    for leaked in ("SECRET_ONE", "SECRET_TWO", "SECRET_THREE", "SECRET_FOUR"):
+        assert leaked not in red_hdr
+    assert "-H <REDACTED>" in red_hdr and "-H<REDACTED>" in red_hdr and "--access-token <REDACTED>" in red_hdr
+
+    # 5. council-attach: relative COUNCIL_WORKSPACE + piped banner flush + absent _running completed-log fallback + symlink _running exit 2
+    attach_bin = Path(__file__).resolve().parents[1] / "bin" / "council-attach"
+    rel_parent = tmp_path / "rel_cwd"
+    rel_parent.mkdir(mode=0o700)
+    rel_ws = rel_parent / "ws"
+    rel_aud = rel_ws / "audit"
+    rel_aud.mkdir(parents=True, mode=0o700)
+    comp_log = rel_aud / "run-done123.log"
+    comp_log.write_text("COMPLETED_LOG_LINE\n", encoding="utf-8")
+    comp_log.chmod(0o600)
+
+    # Absent _running: --list exits 1 cleanly (not exit 2), and <completed_run_id> tails run-done123.log
+    env_rel = {"PATH": "/usr/bin:/bin", "HOME": str(rel_parent), "COUNCIL_WORKSPACE": "ws"}
+    r_list = subprocess.run([str(attach_bin), "--list"], cwd=str(rel_parent), env=env_rel, capture_output=True, text=True, timeout=5)
+    assert r_list.returncode == 1 and "no active council runs" in r_list.stdout
+
+    p_done = subprocess.Popen([str(attach_bin), "done123"], cwd=str(rel_parent), env=env_rel, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert p_done.stdout is not None
+        first_done_ln = p_done.stdout.readline()
+        assert "COMPLETED_LOG_LINE" in first_done_ln
+    finally:
+        p_done.terminate()
+        p_done.wait(timeout=5)
+
+    # Active marker with relative COUNCIL_WORKSPACE="ws" + absolute log path flushes banner to piped stdout
+    act_log = rel_aud / "run-live456.log"
+    act_log.write_text("ACTIVE_LOG_PAYLOAD\n", encoding="utf-8")
+    act_log.chmod(0o600)
+    client._write_running_marker(rel_aud, "live456", "codex", "gpt-5.4", act_log.resolve(), ["codex", "-p", "x"], 999)
+    p_live = subprocess.Popen([str(attach_bin), "live456"], cwd=str(rel_parent), env=env_rel, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert p_live.stdout is not None
+        banner_ln = p_live.stdout.readline()
+        assert "attaching to live456" in banner_ln
+    finally:
+        p_live.terminate()
+        p_live.wait(timeout=5)
+
+    # Symlink _running still fails closed with exit 2
+    bad_ws = rel_parent / "bad_ws"
+    bad_aud = bad_ws / "audit"
+    bad_aud.mkdir(parents=True, mode=0o700)
+    (bad_aud / "_running").symlink_to(rel_aud / "_running")
+    r_bad = subprocess.run(
+        [str(attach_bin), "--list"],
+        cwd=str(rel_parent),
+        env={"PATH": "/usr/bin:/bin", "HOME": str(rel_parent), "COUNCIL_WORKSPACE": str(bad_ws)},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert r_bad.returncode == 2 and "untrusted council marker registry" in r_bad.stderr

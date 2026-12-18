@@ -131,12 +131,15 @@ def tail_pinned_fds(fds: list[int]) -> None:
     tail_bin = next((c for c in ("/usr/bin/tail", "/bin/tail") if os.path.isfile(c) and os.access(c, os.X_OK)), "")
     if not tail_bin:
         raise FileNotFoundError("trusted /usr/bin/tail binary not found")
+    sys.stdout.flush()
+    sys.stderr.flush()
     os.execv(tail_bin, [tail_bin, "-n", "+1", "-f", *proc_paths])
 
 
 home = os.environ.get("HOME", "")
+explicit_ws = os.environ.get("COUNCIL_WORKSPACE", "").strip()
 ws_cands = [
-    os.environ.get("COUNCIL_WORKSPACE", "").strip(),
+    explicit_ws,
     os.path.join(home, ".gemini", "council") if home else "",
     "/mnt/devvm/custom/hermes/council/workspace",
     os.path.join(home, ".council", "workspace") if home else "",
@@ -144,13 +147,19 @@ ws_cands = [
 aud_dfd = None
 run_dfd = None
 aud_dir = ""
+fallback_aud_dfd: int | None = None
+fallback_aud_dir = ""
 for cand in ws_cands:
     if not cand:
         continue
-    cand_aud = os.path.join(os.path.expanduser(cand), "audit")
-    ad = open_trusted_dir(cand_aud)
+    raw_exp_ws = os.path.expanduser(cand)
+    cand_aud_raw = os.path.join(raw_exp_ws, "audit")
+    ad = open_trusted_dir(cand_aud_raw)
     if ad is not None:
+        cand_aud_abs = os.path.abspath(cand_aud_raw)
         rd: int | None = None
+        missing_running = False
+        bad_running = False
         try:
             cand_rd = os.open("_running", os.O_RDONLY | O_DIR | O_NOF, dir_fd=ad)
             rst = os.fstat(cand_rd)
@@ -158,22 +167,49 @@ for cand in ws_cands:
                 rd = cand_rd
             else:
                 os.close(cand_rd)
+                bad_running = True
+        except FileNotFoundError:
+            missing_running = True
         except OSError:
-            rd = None
+            bad_running = True
         if rd is not None:
+            if fallback_aud_dfd is not None:
+                os.close(fallback_aud_dfd)
+                fallback_aud_dfd = None
             aud_dfd = ad
             run_dfd = rd
-            aud_dir = os.path.expanduser(cand_aud)
+            aud_dir = cand_aud_abs
             break
+        if missing_running and not bad_running:
+            if cand == explicit_ws:
+                aud_dfd = ad
+                run_dfd = None
+                aud_dir = cand_aud_abs
+                break
+            if fallback_aud_dfd is None:
+                fallback_aud_dfd = ad
+                fallback_aud_dir = cand_aud_abs
+            else:
+                os.close(ad)
+            continue
         os.close(ad)
-        if cand == os.environ.get("COUNCIL_WORKSPACE", "").strip():
+        if cand == explicit_ws:
+            if fallback_aud_dfd is not None:
+                os.close(fallback_aud_dfd)
             sys.stderr.write("untrusted council marker registry\n")
             sys.exit(2)
-    elif cand == os.environ.get("COUNCIL_WORKSPACE", "").strip():
+    elif cand == explicit_ws:
+        if fallback_aud_dfd is not None:
+            os.close(fallback_aud_dfd)
         sys.stderr.write("untrusted council workspace\n")
         sys.exit(2)
 
-if aud_dfd is None or run_dfd is None:
+if aud_dfd is None and fallback_aud_dfd is not None:
+    aud_dfd = fallback_aud_dfd
+    aud_dir = fallback_aud_dir
+    fallback_aud_dfd = None
+
+if aud_dfd is None:
     sys.stderr.write("no trusted council workspace found\n")
     sys.exit(2)
 
@@ -183,13 +219,14 @@ if len(sys.argv) > 2:
     sys.exit(2)
 
 entries: list[tuple[int, str]] = []
-dup_fd = os.dup(run_dfd)
-with os.scandir(dup_fd) as it:
-    for ent in it:
-        if ent.name.endswith(".run") and not ent.name.startswith("."):
-            est = ent.stat(follow_symlinks=False)
-            entries.append((est.st_mtime_ns, ent.name))
-entries.sort(key=lambda pair: (-pair[0], pair[1]))
+if run_dfd is not None:
+    dup_fd = os.dup(run_dfd)
+    with os.scandir(dup_fd) as it:
+        for ent in it:
+            if ent.name.endswith(".run") and not ent.name.startswith("."):
+                est = ent.stat(follow_symlinks=False)
+                entries.append((est.st_mtime_ns, ent.name))
+    entries.sort(key=lambda pair: (-pair[0], pair[1]))
 
 if arg in ("--list", "-l"):
     if not entries:

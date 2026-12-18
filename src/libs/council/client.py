@@ -969,11 +969,11 @@ _AUDIT_SECRET_VALUE_FLAGS = frozenset({
     "--password",
     "--secret",
     "--header",
-    "-H",
     "--auth",
     "--system-prompt",
     "--append-system-prompt",
 })
+_AUDIT_SECRET_SUBSTRINGS = ("token", "secret", "key", "password", "setting", "config", "header", "auth")
 
 
 def _redact_cmd_for_audit(cmd: list[str], *, stream_stdin_len: int | None = None) -> str:
@@ -992,13 +992,27 @@ def _redact_cmd_for_audit(cmd: list[str], *, stream_stdin_len: int | None = None
                 redacted_any = True
                 i += 1
                 continue
-            if f_head.lower() in _AUDIT_SECRET_VALUE_FLAGS or any(
-                sk in f_head.lower() for sk in ("token", "secret", "key", "password", "setting", "config", "header", "auth")
+            if (
+                f_head == "-H"
+                or f_head.lower() in _AUDIT_SECRET_VALUE_FLAGS
+                or (f_head.startswith("--") and any(sk in f_head.lower() for sk in _AUDIT_SECRET_SUBSTRINGS))
             ):
                 out.append(f"{_sanitize_marker_val(f_head, 64)}=<REDACTED>")
                 i += 1
                 continue
-        if tok.lower() in _AUDIT_SECRET_VALUE_FLAGS and (i + 1) < len(tokens):
+        if tok.startswith("-H") and len(tok) > 2:
+            out.append("-H<REDACTED>")
+            i += 1
+            continue
+        if tok.startswith("-c") and not tok.startswith("--") and len(tok) > 2:
+            out.append("-c<REDACTED>")
+            i += 1
+            continue
+        if (
+            tok == "-H"
+            or tok.lower() in _AUDIT_SECRET_VALUE_FLAGS
+            or (tok.startswith("--") and any(sk in tok.lower() for sk in _AUDIT_SECRET_SUBSTRINGS))
+        ) and (i + 1) < len(tokens):
             out.append(_sanitize_marker_val(tok, 64))
             out.append("<REDACTED>")
             i += 2
