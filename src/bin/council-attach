@@ -113,6 +113,7 @@ def read_validated_marker(run_dfd: int, fname: str) -> tuple[str, str]:
         os.close(fd)
     redacted_lines: list[str] = []
     log_loc = ""
+    saw_log_key = False
     in_header = True
     for ln in text.splitlines():
         if ln.strip() == "---":
@@ -122,10 +123,15 @@ def read_validated_marker(run_dfd: int, fname: str) -> tuple[str, str]:
         if ln.startswith("token:"):
             continue
         if in_header and ln.startswith("log:"):
-            if log_loc:
+            if saw_log_key:
                 raise ValueError(f"duplicate header log locator in {fname}")
+            saw_log_key = True
             log_loc = ln[4:].strip()
+            if not log_loc:
+                raise ValueError(f"empty header log locator in {fname}")
         redacted_lines.append(ln)
+    if not saw_log_key or not log_loc:
+        raise ValueError(f"marker missing header log locator in {fname}")
     return "\n".join(redacted_lines), log_loc
 
 
@@ -136,11 +142,16 @@ def open_confined_log_fd(aud_dfd: int, aud_dir_str: str, ws_dir_str: str, log_lo
     if not norm_parts or any(p == ".." for p in norm_parts):
         raise PermissionError("log locator contains forbidden traversal segment")
     aud_prefix = aud_dir_str.rstrip(os.sep) + os.sep
+    real_aud_prefix = os.path.realpath(aud_dir_str).rstrip(os.sep) + os.sep
     ws_prefix = ws_dir_str.rstrip(os.sep) + os.sep
     if os.path.isabs(log_loc):
-        if not log_loc.startswith(aud_prefix):
+        real_loc = os.path.realpath(log_loc)
+        if log_loc.startswith(aud_prefix):
+            rel = log_loc[len(aud_prefix) :]
+        elif real_loc.startswith(real_aud_prefix):
+            rel = real_loc[len(real_aud_prefix) :]
+        else:
             raise PermissionError("log locator outside trusted audit directory")
-        rel = log_loc[len(aud_prefix) :]
     elif os.sep not in log_loc and "/" not in log_loc:
         rel = log_loc
     elif log_loc.startswith("audit" + os.sep) or log_loc.startswith("audit/"):
@@ -167,12 +178,17 @@ def open_confined_log_fd(aud_dfd: int, aud_dir_str: str, ws_dir_str: str, log_lo
     return lfd
 
 
-def stream_pinned_fds(streams: list[tuple[str, int]], extra_dir_fds: list[int | None]) -> None:
+def stream_pinned_fds(
+    streams: list[tuple[str, int]],
+    extra_dir_fds: list[int | None],
+    *,
+    always_label: bool = False,
+) -> None:
     for dfd in extra_dir_fds:
         close_quiet(dfd)
     sys.stdout.flush()
     sys.stderr.flush()
-    multi = len(streams) > 1
+    use_labels = always_label or len(streams) > 1
     last_label = ""
     try:
         while True:
@@ -184,7 +200,7 @@ def stream_pinned_fds(streams: list[tuple[str, int]], extra_dir_fds: list[int | 
                     chunk = b""
                 if chunk:
                     any_data = True
-                    if multi and label != last_label:
+                    if use_labels and label != last_label:
                         hdr = f"\n==> {label} <==\n" if last_label else f"==> {label} <==\n"
                         sys.stdout.buffer.write(hdr.encode("utf-8"))
                         last_label = label
@@ -206,7 +222,11 @@ def scan_completed_logs(aud_dfd_in: int, prefix_arg: str) -> list[tuple[int, str
     matches: list[tuple[int, str]] = []
     with os.scandir(dup_aud) as ait:
         for aent in ait:
-            if aent.name.startswith(f"run-{prefix_arg}") and aent.name.endswith(".log"):
+            if (
+                aent.name.startswith("run-")
+                and aent.name.endswith(".log")
+                and aent.name[4:-4].startswith(prefix_arg)
+            ):
                 try:
                     ast_e = aent.stat(follow_symlinks=False)
                 except FileNotFoundError:
@@ -344,7 +364,6 @@ if arg in ("--list", "-l"):
 
 if arg in ("--all", "-a"):
     pinned: list[tuple[str, int]] = []
-    missing_runs: list[str] = []
     for _mt, mname in entries:
         assert run_dfd is not None
         run_label = mname[:-4]
@@ -362,9 +381,11 @@ if arg in ("--all", "-a"):
             lfd = open_confined_log_fd(aud_dfd, aud_dir, ws_dir, loc)
             pinned.append((run_label, lfd))
         except FileNotFoundError:
-            missing_runs.append(run_label)
-            sys.stderr.write(f"missing target audit log for active run {run_label}: {loc}\n")
-            sys.stderr.flush()
+            abort_with(
+                2,
+                f"missing target audit log for active run {run_label}: {loc}\n",
+                [aud_dfd, run_dfd, *(fd for _, fd in pinned)],
+            )
         except (PermissionError, ValueError, OSError) as exc:
             abort_with(
                 2,
@@ -374,11 +395,9 @@ if arg in ("--all", "-a"):
     if not pinned:
         close_quiet(aud_dfd)
         close_quiet(run_dfd)
-        if missing_runs:
-            sys.exit(2)
         print("(no active council runs to tail)")
         sys.exit(1)
-    stream_pinned_fds(pinned, [aud_dfd, run_dfd])
+    stream_pinned_fds(pinned, [aud_dfd, run_dfd], always_label=True)
 
 if arg:
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,200}", arg) or ".." in arg:
@@ -430,8 +449,8 @@ if arg:
     except (PermissionError, ValueError, OSError) as exc:
         abort_with(2, f"invalid target audit log {exact_comp_name}: {exc}\n", [aud_dfd, run_dfd])
 
-    # 3. Prefix active marker `<arg>*.run`
-    prefix_mk = next((m for _, m in entries if m.startswith(arg)), "")
+    # 3. Prefix active marker `<arg>*.run` (matched strictly in run-ID stem namespace)
+    prefix_mk = next((m for _, m in entries if m[:-4].startswith(arg)), "")
     if prefix_mk and run_dfd is not None:
         attach_selected_active(prefix_mk)
 
@@ -459,13 +478,12 @@ for _mt, mname in entries:
         abort_with(2, f"invalid council run marker {mname}: {exc}\n", [aud_dfd, run_dfd])
     live_markers.append((mname, disp, loc))
 
-missing_default: list[str] = []
-for mname, disp, loc in live_markers:
+if live_markers:
+    mname, _disp, loc = live_markers[0]
     try:
         newest_fd = open_confined_log_fd(aud_dfd, aud_dir, ws_dir, loc)
     except FileNotFoundError:
-        missing_default.append(mname[:-4])
-        continue
+        abort_with(2, f"missing target audit log for active run {mname[:-4]}: {loc}\n", [aud_dfd, run_dfd])
     except (PermissionError, ValueError, OSError) as exc:
         abort_with(2, f"invalid council run marker {mname}: {exc}\n", [aud_dfd, run_dfd])
     for pm, pdisp, _ploc in live_markers:
@@ -477,10 +495,6 @@ for mname, disp, loc in live_markers:
 
 close_quiet(aud_dfd)
 close_quiet(run_dfd)
-if missing_default:
-    sys.stderr.write(f"missing target audit log for active run(s): {', '.join(missing_default)}\n")
-    sys.stderr.flush()
-    sys.exit(2)
 print("(no active council runs)")
 sys.exit(1)
 PY

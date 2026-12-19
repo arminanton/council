@@ -850,14 +850,20 @@ class _PinnedPosixMarkerPath(PosixPath):
     _pinned_records: list[tuple[Path, int, int]]
 
     def unlink(self, missing_ok: bool = False) -> None:
+        existed = os.path.lexists(os.fspath(self))
         _unlink_running_marker(self)
+        if not missing_ok and not existed:
+            raise FileNotFoundError(os.fspath(self))
 
 
 class _PinnedWindowsMarkerPath(WindowsPath):
     _pinned_records: list[tuple[Path, int, int]]
 
     def unlink(self, missing_ok: bool = False) -> None:
+        existed = os.path.lexists(os.fspath(self))
         _unlink_running_marker(self)
+        if not missing_ok and not existed:
+            raise FileNotFoundError(os.fspath(self))
 
 
 def _make_pinned_marker_path(raw_path: str, records: list[tuple[Path, int, int]]) -> Path:

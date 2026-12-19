@@ -1793,7 +1793,7 @@ def run_verification(
                 obs_cmd_s, obs_out_s, obs_ec_int = matched_run[0], matched_run[1], matched_run[2]
                 cmd_s = _redact_sensitive_excerpt(obs_cmd_s, 400)
                 f["command"] = cmd_s
-                obs_tail = _redact_sensitive_excerpt(obs_out_s, 500) or detail
+                obs_tail = _redact_sensitive_excerpt(obs_out_s, 500)
                 rec_exit = obs_ec_int
                 saw_command_backed = True
                 if rec_exit != 0:
@@ -2651,8 +2651,13 @@ def run_deep_verifier_tmux(
                     rec_ec = 0
             elif st_m == "CONFIRMED_DEFECT":
                 assert matched_trec is not None
-                r_st = "fail"
-                rec_ec = matched_trec.exit_code if type(matched_trec.exit_code) is int else None
+                if type(matched_trec.exit_code) is not int:
+                    r_st = "unverified"
+                    rec_ec = None
+                    unverified_manifest_ids.append(safe_rid or "?")
+                else:
+                    r_st = "fail"
+                    rec_ec = matched_trec.exit_code
             else:
                 r_st = "unverified"
                 rec_ec = None

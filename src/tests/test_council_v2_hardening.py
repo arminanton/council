@@ -3004,8 +3004,8 @@ def test_wave11_comprehensive_closure_regressions(
                 "type": "user",
                 "message": {
                     "content": [
-                        {"type": "tool_result", "tool_use_id": "t1", "content": "alpha ending"},
-                        {"type": "tool_result", "tool_use_id": "t2", "content": "beta beginning"},
+                        {"type": "tool_result", "tool_use_id": "t1", "exit_code": 1, "content": "alpha ending"},
+                        {"type": "tool_result", "tool_use_id": "t2", "exit_code": 1, "content": "beta beginning"},
                     ]
                 },
             }),
@@ -3021,7 +3021,7 @@ def test_wave11_comprehensive_closure_regressions(
             "expected_request_ids": ["R"],
             "log_path": str(cl_log),
             "manifest": [{"request_id": "R", "status": "CONFIRMED_DEFECT", "observed_excerpt": exc_q, "evidence_command": "pytest"}],
-            "receipts": [{"criterion_id": "R", "command": "pytest", "status": "fail", "exit_code": None, "stderr_tail": exc_q}],
+            "receipts": [{"criterion_id": "R", "command": "pytest", "status": "fail", "exit_code": 1, "stderr_tail": exc_q}],
         }
         assert forensics.audit_verifier_manifest(vr_cl, repo_root=real_d, audit_root=ws_ok / "audit")["ok"] is exp_ok
 
@@ -3898,20 +3898,34 @@ def test_wave18_v18_gate_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert "SIBLING-abc2" not in p_body.stdout
     body_only.unlink()
 
-    # 4. `--all` attributes each stream by run ID (no /proc/self/fd headers) and warns on missing active log (V-ATTACH-OUTPUT / VR-02)
+    # 4. `--all` fails closed (exit 2, zero stdout bytes) if ANY active marker has a missing log, labels lone/multi streams, and rejects `.r` stem-suffix mismatch
+    p_dot_r = _sp.run([str(attach_bin), "abc2.r"], capture_output=True, text=True, env=env_ws, timeout=3.0)
+    assert p_dot_r.returncode == 2 and p_dot_r.stdout == ""
+
     mk_abc_live = client._write_running_marker(aud, "abc", "codex", "default", own_log, ["codex"], os.getpid())
     mk_miss_live = client._write_running_marker(aud, "ghost", "codex", "default", aud / "run-ghost.log", ["codex"], os.getpid())
-    proc_all = _sp.Popen([str(attach_bin), "--all"], env=env_ws, stdout=_sp.PIPE, stderr=_sp.PIPE, text=True)
+    p_mixed_all = _sp.run([str(attach_bin), "--all"], capture_output=True, text=True, env=env_ws, timeout=3.0)
+    assert p_mixed_all.returncode == 2
+    assert p_mixed_all.stdout == ""
+    assert "ghost" in p_mixed_all.stderr
+    mk_miss_live.unlink()
+
+    proc_all = _sp.Popen([str(attach_bin), "--all"], env=env_ws, stdout=_sp.PIPE, stderr=_sp.PIPE)
     assert proc_all.stdout is not None and proc_all.stderr is not None
-    time.sleep(0.25)
+    collected_b = bytearray()
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and (b"OWN-EXACT-COMPLETED-abc" not in collected_b or b"SIBLING-abc2" not in collected_b):
+        rdy_a, _, _ = _sel.select([proc_all.stdout.fileno()], [], [], 0.2)
+        if rdy_a:
+            collected_b.extend(os.read(proc_all.stdout.fileno(), 4096))
     proc_all.terminate()
-    out_all, err_all = proc_all.communicate(timeout=2.0)
-    assert "==> abc <==" in out_all and "==> abc2 <==" in out_all
+    rem_b, _ = proc_all.communicate(timeout=2.0)
+    out_all = (bytes(collected_b) + rem_b).decode("utf-8", errors="replace")
+    assert "==> abc <==" in out_all and "OWN-EXACT-COMPLETED-abc" in out_all
+    assert "==> abc2 <==" in out_all and "SIBLING-abc2" in out_all
     assert "/proc/self/fd" not in out_all
-    assert "ghost" in err_all
     mk_abc_live.unlink()
     mk_abc2.unlink()
-    mk_miss_live.unlink()
 
     # 5. _inspect_private_log redacts secrets rather than returning raw norm_text (SEC-RAW-HELPER)
     sec_log = aud / "sec_priv.log"
@@ -3957,28 +3971,48 @@ def test_wave18_v18_gate_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         )
         assert res_bad["ok"] is False
 
-    # 7. Compound shell `echo '271 passed' || pytest` never credits 271 passed, AND critic writing "Stage 0 passed 383 tests" stays CLEAN
+    # 7. Compound shell / --collect-only / node-ID count immunity + Stage 0 prose count verification
     assert forensics._is_real_test_runner_command("true && echo '271 passed' || pytest") is False
     assert forensics._is_real_test_runner_command("echo '271 passed'; pytest") is False
+    assert forensics._is_real_test_runner_command("pytest --collect-only -q") is False
+    assert forensics._is_real_test_runner_command("npm install test") is False
     assert forensics._is_real_test_runner_command("cd src && python3 -m pytest -q") is True
-    rep = forensics.audit_critics_and_verifier(
+    assert forensics._extract_authentic_runner_passed_counts("test_x.py::test_n[37 passed in 0.01s] PASSED\n1 passed in 0.02s\n") == {1}
+    s0_rep = {
+        "receipts": [{"criterion_id": "pytest", "command": "pytest -q", "status": "pass", "exit_code": 0, "trusted": True, "stdout_tail": "384 passed, 14 skipped in 57.15s"}],
+        "valid_receipt_ids": ["pytest"],
+        "diff_files": [],
+    }
+    rep_ok = forensics.audit_critics_and_verifier(
         deliberations=[{
             "persona": "architecture_critic",
             "verdict": "allow",
             "parse_ok": True,
             "tool_calls": 0,
             "tool_calls_verified": True,
-            "claim": "Stage 0 passed 383 tests with 14 skipped.",
-            "evidence": ["383 passed, 14 skipped in 57.15s"],
+            "claim": "Stage   0   passed 384 tests with 14 skipped.",
+            "evidence": ["Stage-0 pytest receipt verified"],
             "findings": [],
             "grounded_citations": [],
         }],
         repo_root=repo_root,
-        stage0_report={
-            "receipts": [{"criterion_id": "pytest", "command": "pytest -q", "status": "pass", "exit_code": 0, "trusted": True, "stdout_tail": "383 passed, 14 skipped in 57.15s"}],
-            "valid_receipt_ids": ["pytest"],
-            "diff_files": [],
-        },
+        stage0_report=s0_rep,
     )
-    assert rep["all_clean"] is True
-    assert rep["critic_session_audits"][0]["status"] == "CLEAN"
+    assert rep_ok["all_clean"] is True
+    rep_bad = forensics.audit_critics_and_verifier(
+        deliberations=[{
+            "persona": "architecture_critic",
+            "verdict": "allow",
+            "parse_ok": True,
+            "tool_calls": 0,
+            "tool_calls_verified": True,
+            "claim": "Stage 0: 999 passed 14 skipped",
+            "evidence": ["Stage-0 pytest receipt verified"],
+            "findings": [],
+            "grounded_citations": [],
+        }],
+        repo_root=repo_root,
+        stage0_report=s0_rep,
+    )
+    assert rep_bad["all_clean"] is False
+    assert rep_bad["critic_session_audits"][0]["status"] == "FABRICATED_CITATION"

@@ -593,47 +593,69 @@ def _commands_match_forensic(claimed: str, recorded: str) -> bool:
     return False
 
 
-_AUTHENTIC_RUNNER_PASS_RE = re.compile(
-    r"(?:=+\s*[^=\n]*?\b(\d+)\s+passed\b[^=\n]*?\bin\s+\d+(?:\.\d+)?s"
-    r"|\b(\d+)\s+passed(?:,\s*\d+\s+[A-Za-z_-]+)*\s+in\s+\d+(?:\.\d+)?s\b"
-    r"|test result:\s+ok\.\s+(\d+)\s+passed\b)",
+_AUTHENTIC_RUNNER_PASS_LINE_RE = re.compile(
+    r"^\s*(?:=+\s*(?:[A-Za-z0-9_.,:\s-]+,\s*)?(\d+)\s+passed\b[^=\n\[\]]*?\bin\s+\d+(?:\.\d+)?s(?:\s*\([0-9:]+\))?\s*=+"
+    r"|(\d+)\s+passed(?:,\s*\d+\s+(?:failed|errors?|skipped|deselected|xfailed|xpassed|warnings?|rerun))*\s+in\s+\d+(?:\.\d+)?s(?:\s*\([0-9:]+\))?"
+    r"|test result:\s+(?:ok|FAILED)\.\s+(\d+)\s+passed;\s+\d+\s+failed;)\s*$",
     re.IGNORECASE,
 )
-_CRITIC_PASS_COUNT_RE = re.compile(
-    r"(?<!stage\s)(?<!stage[-_])\b(\d+)\s+passed\b(?!\s+\d)",
-    re.IGNORECASE,
-)
+_CRITIC_PASS_COUNT_RE = re.compile(r"\b(\d+)\s+passed\b", re.IGNORECASE)
 _CRITIC_TRANSITIVE_PASS_RE = re.compile(
     r"\bstage\s*[-_]?\s*[02]\s+passed\s+(\d+)\s+tests?\b",
     re.IGNORECASE,
 )
+_NON_EXEC_PYTEST_FLAGS = frozenset({"--collect-only", "--co", "--help", "-h", "--version", "-V", "--fixtures", "--markers"})
 
 
 def _extract_authentic_runner_passed_counts(text: str) -> set[int]:
     out: set[int] = set()
-    for m in _AUTHENTIC_RUNNER_PASS_RE.finditer(text or ""):
-        raw_g = m.group(1) or m.group(2) or m.group(3)
-        if raw_g is not None:
-            out.add(int(raw_g))
+    for raw_ln in (text or "").splitlines():
+        if "::" in raw_ln or "[" in raw_ln or "]" in raw_ln:
+            continue
+        m = _AUTHENTIC_RUNNER_PASS_LINE_RE.match(raw_ln)
+        if m:
+            raw_g = m.group(1) or m.group(2) or m.group(3)
+            if raw_g is not None:
+                out.add(int(raw_g))
     return out
+
+
+def _extract_critic_clause_pass_counts(text: str) -> list[int]:
+    counts = [int(m.group(1)) for m in _CRITIC_TRANSITIVE_PASS_RE.finditer(text or "")]
+    scrubbed = _CRITIC_TRANSITIVE_PASS_RE.sub(" ", text or "")
+    counts.extend(int(m.group(1)) for m in _CRITIC_PASS_COUNT_RE.finditer(scrubbed))
+    return counts
 
 
 def _is_real_test_runner_command(cmd_str: str) -> bool:
     if not cmd_str or not cmd_str.strip():
         return False
-    if "||" in cmd_str:
+    if "`" in cmd_str or "$(" in cmd_str:
         return False
     import shlex as _shlex
 
-    saw_runner = False
-    for raw_clause in re.split(r"(?:&&|;|\n|\|)", cmd_str):
-        clause = raw_clause.strip()
-        if not clause:
-            continue
-        try:
-            toks = _shlex.split(clause)
-        except ValueError:
+    try:
+        lexer = _shlex.shlex(cmd_str, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        all_toks = list(lexer)
+    except ValueError:
+        return False
+    clauses: list[list[str]] = []
+    cur_c: list[str] = []
+    for tk in all_toks:
+        if tk in ("||", "|", "&"):
             return False
+        if tk in ("&&", ";"):
+            if cur_c:
+                clauses.append(cur_c)
+                cur_c = []
+            continue
+        cur_c.append(tk)
+    if cur_c:
+        clauses.append(cur_c)
+
+    saw_runner = False
+    for toks in clauses:
         idx = 0
         while idx < len(toks):
             tk = toks[idx]
@@ -658,6 +680,8 @@ def _is_real_test_runner_command(cmd_str: str) -> bool:
         rest = [t.lower() for t in toks[idx + 1 :]]
         if exe in ("cd", "export", "umask", "set"):
             continue
+        if any(r in _NON_EXEC_PYTEST_FLAGS or r.startswith("--collect-only=") for r in rest):
+            return False
         clause_is_runner = False
         if exe in ("pytest", "py.test", "vitest", "jest"):
             clause_is_runner = True
@@ -674,7 +698,9 @@ def _is_real_test_runner_command(cmd_str: str) -> bool:
             clause_is_runner = True
         elif exe == "go" and rest and rest[0] == "test":
             clause_is_runner = True
-        elif exe in ("npm", "pnpm", "yarn", "bun") and "test" in rest[:2]:
+        elif exe in ("npm", "pnpm", "yarn", "bun") and rest and (
+            rest[0] == "test" or (len(rest) >= 2 and rest[0] in ("run", "run-script") and rest[1] == "test")
+        ):
             clause_is_runner = True
         if not clause_is_runner:
             return False
@@ -1393,6 +1419,10 @@ def audit_verifier_manifest(
                     issues.append(
                         f"Verifier {rid}: CONFIRMED_PASS requires recorded exit_code 0 (got {matched_rec.exit_code!r})"
                     )
+                elif st == "CONFIRMED_DEFECT" and type(matched_rec.exit_code) is not int:
+                    issues.append(
+                        f"Verifier {rid}: CONFIRMED_DEFECT requires recorded integer exit_code (got {matched_rec.exit_code!r})"
+                    )
                 elif rid != "?":
                     verified += 1
                     verified_manifest_excerpts[rid] = norm_excerpt
@@ -1750,10 +1780,7 @@ def audit_critics_and_verifier(
                 str(d.get("claim") or ""),
                 *(str(x) for x in (d.get("evidence") or [])),
             ])
-            all_cited_counts = (
-                {int(m.group(1)) for m in _CRITIC_PASS_COUNT_RE.finditer(raw_blob)}
-                | {int(m.group(1)) for m in _CRITIC_TRANSITIVE_PASS_RE.finditer(raw_blob)}
-            )
+            all_cited_counts = set(_extract_critic_clause_pass_counts(raw_blob))
             text_blob = (
                 re.sub(r"`[^`]*`|'[^']*'|\"[^\"]*\"", " ", raw_blob)
                 if (all_cited_counts & all_valid_passed)
@@ -1773,10 +1800,7 @@ def audit_critics_and_verifier(
                 else:
                     allowed_p = all_valid_passed
                     allowed_sk = all_valid_skipped
-                clause_pass_counts = [
-                    *(int(m.group(1)) for m in _CRITIC_PASS_COUNT_RE.finditer(clause)),
-                    *(int(m.group(1)) for m in _CRITIC_TRANSITIVE_PASS_RE.finditer(clause)),
-                ]
+                clause_pass_counts = _extract_critic_clause_pass_counts(clause)
                 for cnt in clause_pass_counts:
                     if cnt not in allowed_p:
                         if status in ("CLEAN", "MINOR_CITATION_SLIP"):
