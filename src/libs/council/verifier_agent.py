@@ -2124,7 +2124,7 @@ def run_deep_verifier_tmux(
         "CRITICAL MANIFEST RULES:\n"
         "1. Emit one manifest entry for EVERY non-[BRIEF-*] entry in Verification Requests (and optionally [BRIEF-*] entries), "
         "copying each request_id string verbatim character-for-character (NEVER invent, rename, or group request_id values).\n"
-        "2. Set evidence_command to the EXACT shell command string you executed (or an exact single command line from your bash -lc script — NEVER write a prose summary in evidence_command).\n"
+        "2. Set evidence_command to the EXACT verbatim command string executed by the tool call (prefer one single command per check rather than multi-line shell scripts; NEVER write a prose summary in evidence_command).\n"
         "3. Copy observed_excerpt verbatim (>= 12 non-whitespace chars) as a contiguous substring from actual tool stdout/stderr (never elide with '...' or join separate outputs), "
         "and use CONFIRMED_PASS only when that command exited with code 0.\n"
         "Respond with ONLY one JSON object:\n"
@@ -2354,7 +2354,7 @@ def run_deep_verifier_tmux(
                             tail_b = _read_tail_complete_lines(fh_v, vst.st_size, 8 * 1024 * 1024)
                             raw_text = first_ln + tail_b.decode("utf-8", errors="replace")
                         has_auth_hdr, tool_records, log_truncated, log_scan_error = _inspect_open_log_handle(
-                            fh_v, path_for_hook=lp, provider=eff_provider
+                            fh_v, provider=eff_provider
                         )
                 except OSError as _vexc:
                     log_scan_error = f"Verifier log read error: {type(_vexc).__name__}"

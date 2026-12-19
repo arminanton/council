@@ -587,21 +587,8 @@ def _commands_match_forensic(claimed: str, recorded: str) -> bool:
         and r_parts[0] in ("/bin/bash", "bash", "/bin/sh", "sh")
         and r_parts[1] in ("-lc", "-c")
     ):
-        script_body = r_parts[2]
-        norm_body = _normalize_ws(script_body)
-        if norm_body == c_norm:
-            return True
-        for raw_ln in script_body.splitlines():
-            ln_n = _normalize_ws(raw_ln)
-            if not ln_n or ln_n.startswith("#"):
-                continue
-            if ln_n == c_norm:
-                return True
-            for clause in raw_ln.split(";"):
-                cl_n = _normalize_ws(clause)
-                if cl_n and not cl_n.startswith("#") and cl_n == c_norm:
-                    return True
-        if len(c_norm) >= 8 and not c_norm.startswith("#") and f" {c_norm} " in f" {norm_body} ":
+        script_body = r_parts[2].strip()
+        if "\n" not in script_body and ";" not in script_body and _normalize_ws(script_body) == c_norm:
             return True
     return False
 
@@ -1160,9 +1147,10 @@ def audit_verifier_manifest(
             issues.append(
                 f"Verifier manifest omitted expected request_ids: {', '.join(eff_expected)}"
             )
-        elif (not is_intentional_noop) and strategy == "agent" and eff_expected and (lp is None or not has_valid_header or not tool_records):
+        elif (not is_intentional_noop) and strategy == "agent" and (lp is None or not has_valid_header or not tool_records):
             issues.append(
-                f"Verifier agent result lacks authenticated log evidence for expected request_ids: {', '.join(eff_expected)}"
+                "Verifier agent result lacks authenticated log evidence"
+                + (f" for expected request_ids: {', '.join(eff_expected)}" if eff_expected else "")
             )
         elif strategy in {"local_readonly", "search", "agent"}:
             seen_fb_ids: set[str] = set()
@@ -1170,6 +1158,7 @@ def audit_verifier_manifest(
             valid_fallback_receipts: list[dict[str, Any]] = []
             for r in receipts_list:
                 if not isinstance(r, dict):
+                    issues.append(f"Verifier {strategy} receipts contains non-dict entry")
                     continue
                 fb_id = str(r.get("criterion_id") or "").strip()
                 fb_cmd = str(r.get("command") or "").strip()
@@ -1243,7 +1232,9 @@ def audit_verifier_manifest(
         if st in ("CONFIRMED_PASS", "CONFIRMED_DEFECT"):
             norm_excerpt = _normalize_ws(str(item.get("observed_excerpt") or ""))
             claimed_cmd = str(item.get("evidence_command") or item.get("command") or "").strip()
-            if not norm_excerpt:
+            if strategy == "deep_tmux" and not claimed_cmd:
+                issues.append(f"Verifier {rid}: missing mandatory evidence_command")
+            elif not norm_excerpt:
                 issues.append(f"Verifier {rid}: missing observed_excerpt")
             elif len("".join(norm_excerpt.split())) < 8:
                 issues.append(f"Verifier {rid}: observed_excerpt too short")
@@ -1281,7 +1272,7 @@ def audit_verifier_manifest(
         else:
             issues.append(f"Verifier {rid}: unrecognized status {st!r}")
 
-    if manifest and strategy == "deep_tmux" and not has_receipts_key:
+    if manifest and (strategy not in {"", "none", "skip", "skipped"} or "ran" in verifier_result) and not has_receipts_key:
         issues.append("Verifier receipts missing for non-empty manifest")
     elif manifest and (has_receipts_key or receipts_list):
         seen_rec_ids: set[str] = set()
@@ -1349,6 +1340,9 @@ def audit_verifier_manifest(
                         issues.append(
                             f"Verifier receipt {rc_id} {stream_name} does not match authenticated tool output"
                         )
+        missing_manifest_recs = [mid for mid in seen_manifest_ids if mid not in seen_rec_ids]
+        if missing_manifest_recs:
+            issues.append(f"Verifier receipts omitted manifest request_ids: {', '.join(sorted(missing_manifest_recs))}")
         missing_rec_for_manifest = sorted(seen_manifest_ids - seen_rec_ids)
         if missing_rec_for_manifest:
             issues.append(

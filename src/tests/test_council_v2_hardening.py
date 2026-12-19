@@ -3291,9 +3291,10 @@ def test_wave13_single_fd_strict_exit_code_and_attach_regressions(
     )
     assert merged_w2[0]["verification_requests"] == [{"id": "VR-W1", "instruction": "Check x.py"}]
 
-    # 2. Multi-line bash -lc command-line matching accepts exact executed line and rejects prose
-    recorded_bash = "/bin/bash -lc 'set -e\npytest -q src/tests/test_x.py\nruff check src/'"
-    assert forensics._commands_match_forensic("pytest -q src/tests/test_x.py", recorded_bash) is True
+    # 2. Single-command bash -lc unwrap matches exact command while multi-line shell wrapper and prose fail closed
+    assert forensics._commands_match_forensic("pytest -q src/tests/test_x.py", "/bin/bash -lc 'pytest -q src/tests/test_x.py'") is True
+    recorded_bash = "/bin/bash -lc 'pytest -q src/tests/test_x.py\ntrue'"
+    assert forensics._commands_match_forensic("pytest -q src/tests/test_x.py", recorded_bash) is False
     assert forensics._commands_match_forensic("Python subprocess fixture invoking test_x", recorded_bash) is False
 
     # 3. Strict exit_code == 0 (reject exit_code=None) & single-FD log read + inspection in run_deep_verifier_tmux
@@ -3376,7 +3377,7 @@ def test_wave13_single_fd_strict_exit_code_and_attach_regressions(
                     "type": "item.completed",
                     "item": {
                         "type": "command_execution",
-                        "command": "/bin/bash -lc 'echo start\npytest -q'",
+                        "command": "/bin/bash -lc 'pytest -q'",
                         "exit_code": 0,
                         "aggregated_output": "SINGLE_FD_VERIFIED_OK",
                     },
