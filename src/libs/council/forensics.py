@@ -1179,8 +1179,32 @@ def audit_verifier_manifest(
                 uncov_fb = [eid for eid in eff_expected if eid not in valid_fb_ids]
                 if uncov_fb:
                     issues.append(f"Verifier manifest omitted expected request_ids: {', '.join(uncov_fb)}")
+            if strategy == "agent":
+                authed_fb: list[dict[str, Any]] = []
+                for r in valid_fallback_receipts:
+                    fb_c = str(r.get("command") or "").strip()
+                    fb_tail = _normalize_ws(str(r.get("stdout_tail") or r.get("stderr_tail") or ""))
+                    if fb_c and any(
+                        _record_matches_manifest_entry(tr, fb_tail, fb_c) if fb_tail else (
+                            tr.command is not None and _commands_match_forensic(fb_c, tr.command) and (r.get("status") != "pass" or tr.exit_code == 0)
+                        )
+                        for tr in tool_records
+                    ):
+                        authed_fb.append(r)
+                valid_fallback_receipts = authed_fb
+                if eff_expected:
+                    authed_ids = {str(r.get("criterion_id") or "").strip() for r in valid_fallback_receipts}
+                    uncov_ag = [eid for eid in eff_expected if eid not in authed_ids]
+                    if uncov_ag:
+                        issues.append(f"Verifier agent receipts lacked authenticated tool command match for: {', '.join(uncov_ag)}")
             if verifier_result.get("ran") is not True or not valid_fallback_receipts:
                 issues.append(f"Verifier {strategy} fallback produced no verified receipts (ran={verifier_result.get('ran')!r})")
+            elif not issues:
+                verified = len(valid_fallback_receipts)
+                if eff_expected:
+                    verified_expected = sum(
+                        1 for r in valid_fallback_receipts if str(r.get("criterion_id") or "").strip() in expected_set
+                    )
         else:
             issues.append("Verifier manifest is empty")
 
@@ -1422,10 +1446,15 @@ def audit_critics_and_verifier(
                             norm_exc = _normalize_ws(exc_s)
                             if norm_exc:
                                 receipt_corpus_by_id[_mrid] = (norm_exc,)
-                    for pm in _TEST_COUNT_RE.finditer(exc_s):
-                        s2_passed.add(int(pm.group(1)))
-                    for sm in _SKIP_COUNT_RE.finditer(exc_s):
-                        s2_skipped.add(int(sm.group(1)))
+                    ev_cmd_s = str(m_item.get("evidence_command") or m_item.get("command") or "").strip().lower()
+                    is_test_runner_cmd = bool(
+                        re.search(r"\b(?:pytest|py\.test|unittest|cargo\s+test|go\s+test|npm\s+test|pnpm\s+test|vitest|jest)\b", ev_cmd_s)
+                    ) and not bool(re.match(r"^\s*(?:cat|head|tail|echo|printf|sed|awk|rg|grep)\b", ev_cmd_s))
+                    if is_test_runner_cmd:
+                        for pm in _TEST_COUNT_RE.finditer(exc_s):
+                            s2_passed.add(int(pm.group(1)))
+                        for sm in _SKIP_COUNT_RE.finditer(exc_s):
+                            s2_skipped.add(int(sm.group(1)))
 
     eff_valid_receipt_ids = (valid_receipt_ids | set(receipt_corpus_by_id.keys())) - ambiguous_ids
     all_valid_passed = s0_passed | s2_passed

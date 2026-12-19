@@ -1,7 +1,17 @@
-#!/usr/bin/env bash
-set -euo pipefail
-PY_BIN="/usr/bin/python3"
-[ -x "$PY_BIN" ] || PY_BIN="python3"
+#!/bin/sh
+set -eu
+PY_BIN=""
+for cand_py in /usr/bin/python3 /usr/local/bin/python3 /opt/homebrew/bin/python3; do
+    if [ -x "$cand_py" ]; then
+        PY_BIN="$cand_py"
+        break
+    fi
+done
+if [ -z "$PY_BIN" ]; then
+    sys_err="trusted system python3 not found"
+    printf '%s\n' "$sys_err" >&2
+    exit 2
+fi
 exec "$PY_BIN" -I -S - "$@" << 'PY'
 import os
 import re
@@ -85,7 +95,10 @@ def read_validated_marker(run_dfd: int, fname: str) -> tuple[str, str]:
         raw = b"".join(chunks)
         if len(raw) > 32768:
             raise ValueError(f"oversize marker file: {fname}")
-        text = raw.decode("utf-8", errors="strict")
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"malformed UTF-8 marker file: {fname}") from exc
     finally:
         os.close(fd)
     redacted_lines: list[str] = []
@@ -101,7 +114,7 @@ def read_validated_marker(run_dfd: int, fname: str) -> tuple[str, str]:
 
 def open_confined_log_fd(aud_dfd: int, aud_dir_str: str, log_loc: str) -> int:
     if not log_loc:
-        raise FileNotFoundError("marker missing log locator")
+        raise ValueError("marker missing log locator")
     aud_prefix = aud_dir_str.rstrip(os.sep) + os.sep
     if os.path.isabs(log_loc):
         if not log_loc.startswith(aud_prefix):
@@ -130,10 +143,26 @@ def tail_pinned_fds(fds: list[int]) -> None:
         proc_paths.append(fd_path)
     tail_bin = next((c for c in ("/usr/bin/tail", "/bin/tail") if os.path.isfile(c) and os.access(c, os.X_OK)), "")
     if not tail_bin:
-        raise FileNotFoundError("trusted /usr/bin/tail binary not found")
+        sys.stderr.write("trusted /usr/bin/tail binary not found\n")
+        sys.exit(2)
     sys.stdout.flush()
     sys.stderr.flush()
     os.execv(tail_bin, [tail_bin, "-n", "+1", "-f", *proc_paths])
+
+
+def scan_completed_logs(aud_dfd_in: int, prefix_arg: str) -> list[tuple[int, str]]:
+    dup_aud = os.dup(aud_dfd_in)
+    matches: list[tuple[int, str]] = []
+    with os.scandir(dup_aud) as ait:
+        for aent in ait:
+            if aent.name.startswith(f"run-{prefix_arg}") and aent.name.endswith(".log"):
+                try:
+                    ast_e = aent.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                matches.append((ast_e.st_mtime_ns, aent.name))
+    matches.sort(key=lambda pair: (-pair[0], pair[1]))
+    return matches
 
 
 home = os.environ.get("HOME", "")
@@ -224,29 +253,50 @@ if run_dfd is not None:
     with os.scandir(dup_fd) as it:
         for ent in it:
             if ent.name.endswith(".run") and not ent.name.startswith("."):
-                est = ent.stat(follow_symlinks=False)
+                try:
+                    est = ent.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
                 entries.append((est.st_mtime_ns, ent.name))
     entries.sort(key=lambda pair: (-pair[0], pair[1]))
 
 if arg in ("--list", "-l"):
-    if not entries:
-        print("(no active council runs)")
-        sys.exit(1)
+    shown = 0
     for _mt, mname in entries:
-        disp, _loc = read_validated_marker(run_dfd, mname)
+        assert run_dfd is not None
+        try:
+            disp, _loc = read_validated_marker(run_dfd, mname)
+        except FileNotFoundError:
+            continue
+        except (PermissionError, ValueError, OSError) as exc:
+            sys.stderr.write(f"invalid council run marker {mname}: {exc}\n")
+            sys.exit(2)
         print(f"── {mname[:-4]} ─────────────────────")
         print(disp)
         print()
+        shown += 1
+    if shown == 0:
+        print("(no active council runs)")
+        sys.exit(1)
     sys.exit(0)
 
 if arg in ("--all", "-a"):
-    if not entries:
-        print("(no active council runs to tail)")
-        sys.exit(1)
     pinned: list[int] = []
     for _mt, mname in entries:
-        _disp, loc = read_validated_marker(run_dfd, mname)
-        pinned.append(open_confined_log_fd(aud_dfd, aud_dir, loc))
+        assert run_dfd is not None
+        try:
+            _disp, loc = read_validated_marker(run_dfd, mname)
+            pinned.append(open_confined_log_fd(aud_dfd, aud_dir, loc))
+        except FileNotFoundError:
+            continue
+        except (PermissionError, ValueError, OSError) as exc:
+            for pfd in pinned:
+                os.close(pfd)
+            sys.stderr.write(f"invalid council run marker {mname}: {exc}\n")
+            sys.exit(2)
+    if not pinned:
+        print("(no active council runs to tail)")
+        sys.exit(1)
     tail_pinned_fds(pinned)
 
 if arg:
@@ -255,38 +305,64 @@ if arg:
         sys.exit(2)
     exact = f"{arg}.run"
     chosen = exact if any(m == exact for _, m in entries) else next((m for _, m in entries if m.startswith(arg)), "")
-    if chosen:
-        disp, loc = read_validated_marker(run_dfd, chosen)
-        lfd = open_confined_log_fd(aud_dfd, aud_dir, loc)
-        print(f"── attaching to {chosen[:-4]} ──")
-        print(disp)
-        print()
-        tail_pinned_fds([lfd])
-    dup_aud = os.dup(aud_dfd)
-    log_matches: list[tuple[int, str]] = []
-    with os.scandir(dup_aud) as ait:
-        for aent in ait:
-            if aent.name.startswith(f"run-{arg}") and aent.name.endswith(".log"):
-                ast_e = aent.stat(follow_symlinks=False)
-                log_matches.append((ast_e.st_mtime_ns, aent.name))
-    log_matches.sort(key=lambda pair: (-pair[0], pair[1]))
-    if log_matches:
-        lfd = open_confined_log_fd(aud_dfd, aud_dir, log_matches[0][1])
-        tail_pinned_fds([lfd])
+    if chosen and run_dfd is not None:
+        try:
+            disp, loc = read_validated_marker(run_dfd, chosen)
+            lfd = open_confined_log_fd(aud_dfd, aud_dir, loc)
+            print(f"── attaching to {chosen[:-4]} ──")
+            print(disp)
+            print()
+            tail_pinned_fds([lfd])
+        except FileNotFoundError:
+            chosen_stem = chosen[:-4]
+            for _lmt, lname in scan_completed_logs(aud_dfd, chosen_stem):
+                try:
+                    lfd = open_confined_log_fd(aud_dfd, aud_dir, lname)
+                    tail_pinned_fds([lfd])
+                except FileNotFoundError:
+                    continue
+        except (PermissionError, ValueError, OSError) as exc:
+            sys.stderr.write(f"invalid council run marker {chosen}: {exc}\n")
+            sys.exit(2)
+    for _lmt, lname in scan_completed_logs(aud_dfd, arg):
+        try:
+            lfd = open_confined_log_fd(aud_dfd, aud_dir, lname)
+            tail_pinned_fds([lfd])
+        except FileNotFoundError:
+            continue
+        except (PermissionError, ValueError, OSError) as exc:
+            sys.stderr.write(f"invalid target audit log {lname}: {exc}\n")
+            sys.exit(2)
     sys.stderr.write(f"no run matching {arg!r}\n")
     sys.exit(2)
 
-if not entries:
-    print("(no active council runs)")
-    sys.exit(1)
+live_markers: list[tuple[str, str, str]] = []
 for _mt, mname in entries:
-    disp, _loc = read_validated_marker(run_dfd, mname)
-    print(f"── {mname[:-4]} ─────────────────────")
-    print(disp)
-    print()
-newest_name = entries[0][1]
-_disp_n, newest_loc = read_validated_marker(run_dfd, newest_name)
-newest_fd = open_confined_log_fd(aud_dfd, aud_dir, newest_loc)
-print(f"── tailing newest: {newest_name[:-4]} ──")
-tail_pinned_fds([newest_fd])
+    assert run_dfd is not None
+    try:
+        disp, loc = read_validated_marker(run_dfd, mname)
+    except FileNotFoundError:
+        continue
+    except (PermissionError, ValueError, OSError) as exc:
+        sys.stderr.write(f"invalid council run marker {mname}: {exc}\n")
+        sys.exit(2)
+    live_markers.append((mname, disp, loc))
+
+for mname, disp, loc in live_markers:
+    try:
+        newest_fd = open_confined_log_fd(aud_dfd, aud_dir, loc)
+    except FileNotFoundError:
+        continue
+    except (PermissionError, ValueError, OSError) as exc:
+        sys.stderr.write(f"invalid council run marker {mname}: {exc}\n")
+        sys.exit(2)
+    for pm, pdisp, _ploc in live_markers:
+        print(f"── {pm[:-4]} ─────────────────────")
+        print(pdisp)
+        print()
+    print(f"── tailing newest: {mname[:-4]} ──")
+    tail_pinned_fds([newest_fd])
+
+print("(no active council runs)")
+sys.exit(1)
 PY
