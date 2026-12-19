@@ -792,14 +792,22 @@ def _merge_sharded_deliberations(waves: list[list[dict[str, Any]]]) -> list[dict
 
 
 def _format_compact_findings_json(findings: list[Any], max_chars: int = 8000) -> tuple[str, set[int]]:
-    """Serialize Wave 1 findings as valid JSON without mid-string slicing, returning `(json_str, shown_indices)`."""
+    """Serialize Wave 1 findings as valid JSON without mid-string slicing, prioritizing higher severities first."""
     if max_chars < 2:
         return "[]", set()
-    compact: list[Any] = []
+    sev_rank = {"blocker": 0, "critical": 0, "high": 1, "medium": 2, "warning": 3, "low": 4, "info": 5}
+    indexed_dicts = [
+        (idx, item)
+        for idx, item in enumerate(findings)
+        if isinstance(item, dict)
+    ]
+    ranked = sorted(
+        indexed_dicts,
+        key=lambda pair: (sev_rank.get(str(pair[1].get("severity") or "").strip().lower(), 3), pair[0]),
+    )
+    selected: list[tuple[int, dict[str, Any]]] = []
     shown_indices: set[int] = set()
-    for idx, item in enumerate(findings):
-        if not isinstance(item, dict):
-            continue
+    for idx, item in ranked:
         fid = str(item.get("id") or "").strip()
         entry = {
             "id": fid,
@@ -809,12 +817,13 @@ def _format_compact_findings_json(findings: list[Any], max_chars: int = 8000) ->
             "line": item.get("line", 0),
             "claim": str(item.get("claim") or "")[:320],
         }
-        trial = json.dumps(compact + [entry], ensure_ascii=False)
-        if len(trial) > max_chars:
+        trial_list = [e for _, e in sorted([*selected, (idx, entry)], key=lambda p: p[0])]
+        if len(json.dumps(trial_list, ensure_ascii=False)) > max_chars:
             continue
-        compact.append(entry)
+        selected.append((idx, entry))
         shown_indices.add(idx)
-    return json.dumps(compact, ensure_ascii=False), shown_indices
+    selected.sort(key=lambda p: p[0])
+    return json.dumps([e for _, e in selected], ensure_ascii=False), shown_indices
 
 
 def _merge_redeliberation_wave(

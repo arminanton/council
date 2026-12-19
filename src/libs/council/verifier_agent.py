@@ -2121,11 +2121,19 @@ def run_deep_verifier_tmux(
         f"Objective:\n<<OBJECTIVE {_nonce}>>\n{question[:1500]}\n<<END OBJECTIVE {_nonce}>>\n\n"
         f"Verification Requests:\n<<VERIFICATION_REQUESTS {_nonce}>>\n{_req_json}\n<<END VERIFICATION_REQUESTS {_nonce}>>\n\n"
         f"Context:\n<<CONTEXT {_nonce}>>\n{context[:85000]}\n<<END CONTEXT {_nonce}>>\n\n"
-        "CRITICAL MANIFEST RULES:\n"
+        "CRITICAL MANIFEST & SANDBOX STAGING RULES:\n"
         "1. Emit one manifest entry for EVERY non-[BRIEF-*] entry in Verification Requests (and optionally [BRIEF-*] entries), "
         "copying each request_id string verbatim character-for-character (NEVER invent, rename, or group request_id values).\n"
-        "2. Set evidence_command to the EXACT verbatim command string executed by the tool call (prefer one single command per check rather than multi-line shell scripts; NEVER write a prose summary in evidence_command).\n"
-        "3. Copy observed_excerpt verbatim (>= 12 non-whitespace chars) as a contiguous substring from actual tool stdout/stderr (never elide with '...' or join separate outputs), "
+        "2. LANDLOCK SANDBOX NOTE: You execute inside an isolated read-only Landlock sandbox where the host user's real $HOME dotdirs "
+        "(such as ~/.gemini/config/plugins/...) are intentionally inaccessible (Permission denied). Whenever a request asks to verify an "
+        "'installed plugin', 'packaged hook invocation', 'hooks.json command', or 'deployment', stage a clean packaged copy from the "
+        "repository checkout (src/integrations/agy/plugin, src/libs, src/bin) into a temporary directory under $TMPDIR (mktemp -d, chmod 700), "
+        "execute the real decoded hooks.json command or script against that staged installation, and report CONFIRMED_PASS or CONFIRMED_DEFECT.\n"
+        "3. NEVER leave an expected request_id as UNVERIFIABLE_WITH_REASON for any repository, hook, CLI, or runtime matrix check "
+        "(any expected request_id left UNVERIFIABLE_WITH_REASON fails the Stage 2 forensic gate automatically). Always execute the runtime "
+        "matrix or reproducer via .venv/bin/python or sh in $TMPDIR and emit a definitive CONFIRMED_PASS or CONFIRMED_DEFECT.\n"
+        "4. Set evidence_command to the EXACT verbatim command string executed by the tool call (prefer one single command per check; NEVER write prose in evidence_command).\n"
+        "5. Copy observed_excerpt verbatim (>= 12 non-whitespace chars) as a contiguous substring from actual tool stdout/stderr (never elide with '...' or join separate outputs), "
         "and use CONFIRMED_PASS only when that command exited with code 0.\n"
         "Respond with ONLY one JSON object:\n"
         '{"manifest":[{"request_id":"...","status":"CONFIRMED_PASS|CONFIRMED_DEFECT|UNVERIFIABLE_WITH_REASON",'
@@ -2382,7 +2390,12 @@ def run_deep_verifier_tmux(
             m_ent["request_id"] = _redact_sensitive_excerpt(str(m_ent.get("request_id") or ""), 200)
             m_ent["evidence_command"] = _redact_sensitive_excerpt(str(m_ent.get("evidence_command") or ""), 400)
             m_ent["observed_excerpt"] = _redact_sensitive_excerpt(str(m_ent.get("observed_excerpt") or ""), 1500)
+        orig_ind_inputs: list[tuple[str, str]] = []
         for ind in independent:
+            orig_ind_inputs.append((
+                str(ind.get("command") or ""),
+                str(ind.get("detail") or ""),
+            ))
             ind["label"] = _redact_sensitive_excerpt(str(ind.get("label") or "independent_check"), 200)
             ind["detail"] = _redact_sensitive_excerpt(str(ind.get("detail") or ""), 1500)
             ind["command"] = _redact_sensitive_excerpt(str(ind.get("command") or ""), 400)
@@ -2605,15 +2618,23 @@ def run_deep_verifier_tmux(
                 norm_orig_exc = _normalize_ws(orig_exc)
                 norm_safe_exc = _normalize_ws(safe_exc)
                 if norm_orig_exc:
-                    matched_trec = next(
-                        (
-                            tr
-                            for tr in tool_records
-                            if _record_matches_manifest_entry(tr, norm_orig_exc, orig_ecmd.strip())
-                            or (norm_safe_exc and _record_matches_manifest_entry(tr, norm_safe_exc, safe_ecmd.strip()))
-                        ),
-                        None,
-                    )
+                    cand_trecs = [
+                        tr for tr in tool_records if _record_matches_manifest_entry(tr, norm_orig_exc, orig_ecmd.strip())
+                    ]
+                    if not cand_trecs and norm_safe_exc:
+                        cand_trecs = [
+                            tr for tr in tool_records if _record_matches_manifest_entry(tr, norm_safe_exc, safe_ecmd.strip())
+                        ]
+                    if st_m == "CONFIRMED_PASS":
+                        matched_trec = next(
+                            (tr for tr in cand_trecs if type(tr.exit_code) is int and tr.exit_code == 0),
+                            cand_trecs[0] if cand_trecs else None,
+                        )
+                    else:
+                        matched_trec = next(
+                            (tr for tr in cand_trecs if type(tr.exit_code) is int and tr.exit_code != 0),
+                            cand_trecs[0] if cand_trecs else None,
+                        )
             if log_truncated or log_scan_error:
                 r_st = "unverified"
                 rec_ec: int | None = None
@@ -2625,9 +2646,9 @@ def run_deep_verifier_tmux(
                 unverified_manifest_ids.append(safe_rid or "?")
             elif st_m == "CONFIRMED_PASS":
                 assert matched_trec is not None
-                if matched_trec.exit_code != 0:
-                    r_st = "unverified" if matched_trec.exit_code is None else "fail"
-                    rec_ec = matched_trec.exit_code
+                if not (type(matched_trec.exit_code) is int and matched_trec.exit_code == 0):
+                    r_st = "unverified" if type(matched_trec.exit_code) is not int else "fail"
+                    rec_ec = matched_trec.exit_code if type(matched_trec.exit_code) is int else None
                     unverified_manifest_ids.append(safe_rid or "?")
                 else:
                     r_st = "pass"
@@ -2635,7 +2656,7 @@ def run_deep_verifier_tmux(
             elif st_m == "CONFIRMED_DEFECT":
                 assert matched_trec is not None
                 r_st = "fail"
-                rec_ec = matched_trec.exit_code if matched_trec.exit_code is not None else 1
+                rec_ec = matched_trec.exit_code if type(matched_trec.exit_code) is int else 1
             else:
                 r_st = "unverified"
                 rec_ec = None
@@ -2655,24 +2676,33 @@ def run_deep_verifier_tmux(
             }
             receipts.append(rec)
 
-        for ind in independent:
+        for idx_i, ind in enumerate(independent):
             ind_cmd = str(ind.get("command") or "").strip()
             ind_det = str(ind.get("detail") or "")
+            orig_icmd, orig_idet = orig_ind_inputs[idx_i] if idx_i < len(orig_ind_inputs) else (ind_cmd, ind_det)
+            norm_orig_id = _normalize_ws(orig_idet)
             norm_id = _normalize_ws(ind_det)
-            ind_matched = (
-                next((tr for tr in tool_records if _record_matches_manifest_entry(tr, norm_id, ind_cmd)), None)
-                if (norm_id and ind_cmd and tool_records and not log_truncated and not log_scan_error)
-                else None
-            )
+            ind_matched = None
+            if norm_orig_id and orig_icmd.strip() and tool_records and not log_truncated and not log_scan_error:
+                ind_matched = next(
+                    (tr for tr in tool_records if _record_matches_manifest_entry(tr, norm_orig_id, orig_icmd.strip())),
+                    None,
+                )
+                if ind_matched is None and norm_id and ind_cmd:
+                    ind_matched = next(
+                        (tr for tr in tool_records if _record_matches_manifest_entry(tr, norm_id, ind_cmd)),
+                        None,
+                    )
             raw_ist = str(ind.get("status") or "unverified").lower()
             if ind_matched is None:
                 eff_ist = "unverified"
-            elif raw_ist == "pass" and ind_matched.exit_code == 0:
+            elif raw_ist == "pass" and type(ind_matched.exit_code) is int and ind_matched.exit_code == 0:
                 eff_ist = "pass"
             elif raw_ist == "fail":
                 eff_ist = "fail"
             else:
                 eff_ist = "unverified"
+            ind["status"] = eff_ist
             findings.append({
                 "label": str(ind.get("label") or "independent_check"),
                 "status": eff_ist,
@@ -2706,6 +2736,7 @@ def run_deep_verifier_tmux(
                 }]
         elif missing_ids:
             out["verification_incomplete"] = True
+            out["ran"] = False
             if not out.get("error"):
                 out["error"] = f"Verifier omitted request ID(s): {', '.join(missing_ids)}"
         return out

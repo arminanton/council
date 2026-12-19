@@ -3632,3 +3632,217 @@ def test_wave15_v15_verifier_closures(tmp_path: Path, monkeypatch: pytest.Monkey
     monkeypatch.setattr(stop_mod.Path, "exists", lambda self_p: False if str(self_p).startswith("/proc/") else orig_exists(self_p))
     assert stop_mod._pid_alive_same_uid(os.getpid(), os.geteuid() + 1, None) is False
     assert stop_mod._pid_alive_same_uid(os.getpid(), os.geteuid(), None) is True
+
+
+def test_wave17_v17_gate_closures(tmp_path: Path) -> None:
+    """Wave 17 non-vacuous regressions for council-attach exact-ID precedence, recursive libs trust, agent receipt parity, test runner attribution, and blocker-first compaction."""
+    import importlib.util
+    import subprocess as _sp
+    from council import deliberation, forensics
+
+    repo_root = Path(__file__).resolve().parents[2]
+    attach_bin = repo_root / "src" / "bin" / "council-attach"
+
+    # 1. council-attach exact-ID precedence over newer prefix matches + abbreviated fallback
+    ws_rel = tmp_path / "ws_attach"
+    aud = ws_rel / "audit"
+    aud.mkdir(parents=True, mode=0o700)
+    exact_log = aud / "run-abc.log"
+    newer_p1 = aud / "run-abc2.log"
+    newer_p2 = aud / "run-abcd.log"
+    exact_log.write_text("EXACT_ABC_SENTINEL\n", encoding="utf-8")
+    exact_log.chmod(0o600)
+    os.utime(exact_log, (1_700_000_000, 1_700_000_000))
+    newer_p1.write_text("NEWER_ABC2_SENTINEL\n", encoding="utf-8")
+    newer_p1.chmod(0o600)
+    os.utime(newer_p1, (1_700_000_100, 1_700_000_100))
+    newer_p2.write_text("NEWER_ABCD_SENTINEL\n", encoding="utf-8")
+    newer_p2.chmod(0o600)
+    os.utime(newer_p2, (1_700_000_200, 1_700_000_200))
+
+    def _capture_first_attach_line(selector: str, cwd_p: Path, env_ws: str) -> tuple[int, str, str]:
+        env = dict(os.environ, COUNCIL_WORKSPACE=env_ws)
+        proc = _sp.Popen([str(attach_bin), selector], cwd=str(cwd_p), env=env, stdout=_sp.PIPE, stderr=_sp.PIPE, text=True)
+        assert proc.stdout is not None and proc.stderr is not None
+        import select as _sel
+        rdy, _, _ = _sel.select([proc.stdout], [], [], 2.5)
+        first_ln = proc.stdout.readline().strip() if rdy else ""
+        proc.terminate()
+        try:
+            _, err_s = proc.communicate(timeout=2.0)
+        except _sp.TimeoutExpired:
+            proc.kill()
+            _, err_s = proc.communicate()
+        return proc.returncode or 0, first_ln, err_s
+
+    _, first_exact, _ = _capture_first_attach_line("abc", tmp_path, "ws_attach")
+    assert first_exact == "EXACT_ABC_SENTINEL"
+
+    # Abbreviated selector when run-abc.log is absent selects newest matching prefix (run-abcd.log)
+    exact_log.unlink()
+    _, first_abbrev, _ = _capture_first_attach_line("abc", tmp_path, "ws_attach")
+    assert first_abbrev == "NEWER_ABCD_SENTINEL"
+
+    # Rejected completed-log metadata exits 2 cleanly with stderr message (no traceback)
+    newer_p1.unlink()
+    newer_p2.chmod(0o666)
+    p_rej = _sp.run(
+        [str(attach_bin), "abc"],
+        cwd=str(tmp_path),
+        env=dict(os.environ, COUNCIL_WORKSPACE="ws_attach"),
+        capture_output=True,
+        text=True,
+        timeout=3.0,
+    )
+    assert p_rej.returncode == 2
+    assert "invalid target audit log" in p_rej.stderr
+    assert "Traceback" not in p_rej.stderr
+
+    # 2. stop_stage0._is_trusted_libs_dir recursive bytecode/subpackage validation
+    stop_path = repo_root / "src" / "integrations" / "agy" / "plugin" / "scripts" / "stop_stage0.py"
+    spec = importlib.util.spec_from_file_location("stop_stage0_w17", stop_path)
+    assert spec and spec.loader
+    stop_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stop_mod)
+
+    fake_libs = tmp_path / "trusted_libs"
+    fake_pkg = fake_libs / "council"
+    fake_pycache = fake_pkg / "__pycache__"
+    fake_sub = fake_pkg / "benchmarks"
+    for d in (tmp_path, fake_libs, fake_pkg, fake_pycache, fake_sub):
+        d.mkdir(exist_ok=True, mode=0o700)
+        d.chmod(0o700)
+    for req_m in ("__init__.py", "git_state.py", "slop_scan.py", "verification.py", "ledger.py", "paths.py"):
+        fp = fake_pkg / req_m
+        fp.write_text("# clean\n", encoding="utf-8")
+        fp.chmod(0o600)
+    pyc_f = fake_pycache / "paths.cpython-311.pyc"
+    pyc_f.write_bytes(b"\x00\x01\x02\x03")
+    pyc_f.chmod(0o600)
+    sub_f = fake_sub / "__init__.py"
+    sub_f.write_text("# bench\n", encoding="utf-8")
+    sub_f.chmod(0o600)
+    assert stop_mod._is_trusted_libs_dir(str(fake_libs)) is True
+
+    pyc_f.chmod(0o666)
+    assert stop_mod._is_trusted_libs_dir(str(fake_libs)) is False
+    pyc_f.chmod(0o600)
+    assert stop_mod._is_trusted_libs_dir(str(fake_libs)) is True
+
+    # 3. forensics.audit_verifier_manifest agent receipt parity matrix & malformed expected_request_ids
+    ag_log = tmp_path / "agent_verif.log"
+    ag_log.chmod(0o700) if ag_log.exists() else None
+    codex_lines = [
+        json.dumps({"type": "thread.started", "thread_id": "t-w17"}),
+        json.dumps({
+            "type": "item.completed",
+            "item": {
+                "id": "i1",
+                "type": "command_execution",
+                "command": "echo MATRIX_OK_LINE",
+                "aggregated_output": "MATRIX_OK_LINE\n",
+                "exit_code": 1,
+                "status": "failed",
+            },
+        }),
+        json.dumps({
+            "type": "item.completed",
+            "item": {
+                "id": "i2",
+                "type": "command_execution",
+                "command": "echo CLEAN_ZERO_CMD",
+                "aggregated_output": "CLEAN_ZERO_OUT\n",
+                "exit_code": 0,
+                "status": "completed",
+            },
+        }),
+    ]
+    ag_log.write_text("\n".join(codex_lines) + "\n", encoding="utf-8")
+    ag_log.chmod(0o600)
+
+    # Nonzero recorded exit_code=1 must NOT authenticate a pass receipt even when stdout_tail matches!
+    bad_exit_res = forensics.audit_verifier_manifest(
+        {
+            "ran": True,
+            "provider": "codex",
+            "strategy": "agent",
+            "manifest": [],
+            "receipts": [{
+                "criterion_id": "R-1",
+                "command": "echo MATRIX_OK_LINE",
+                "status": "pass",
+                "exit_code": 0,
+                "stdout_tail": "MATRIX_OK_LINE",
+            }],
+        },
+        verifier_log_path=ag_log,
+        audit_root=tmp_path,
+        expected_request_ids=["R-1"],
+    )
+    assert bad_exit_res["ok"] is False
+    assert any("lacked authenticated tool command match" in iss for iss in bad_exit_res["issues"])
+
+    # Contradictory stderr_tail alongside matching stdout_tail must NOT authenticate!
+    bad_stderr_res = forensics.audit_verifier_manifest(
+        {
+            "ran": True,
+            "provider": "codex",
+            "strategy": "agent",
+            "manifest": [],
+            "receipts": [{
+                "criterion_id": "R-1",
+                "command": "echo CLEAN_ZERO_CMD",
+                "status": "pass",
+                "exit_code": 0,
+                "stdout_tail": "CLEAN_ZERO_OUT",
+                "stderr_tail": "FABRICATED_STDERR_NEVER_PRINTED",
+            }],
+        },
+        verifier_log_path=ag_log,
+        audit_root=tmp_path,
+        expected_request_ids=["R-1"],
+    )
+    assert bad_stderr_res["ok"] is False
+    assert any("lacked authenticated tool command match" in iss for iss in bad_stderr_res["issues"])
+
+    # Genuine exit_code=0 + matching stdout_tail + uppercase PASS authenticates cleanly
+    good_ag_res = forensics.audit_verifier_manifest(
+        {
+            "ran": True,
+            "provider": "codex",
+            "strategy": "agent",
+            "manifest": [],
+            "receipts": [{
+                "criterion_id": "R-1",
+                "command": "echo CLEAN_ZERO_CMD",
+                "status": "PASS",
+                "exit_code": 0,
+                "stdout_tail": "CLEAN_ZERO_OUT",
+            }],
+        },
+        verifier_log_path=ag_log,
+        audit_root=tmp_path,
+        expected_request_ids=["R-1"],
+    )
+    assert good_ag_res["ok"] is True and good_ag_res["verified_entries"] == 1
+
+    # Malformed scalar expected_request_ids fails closed without TypeError
+    bad_exp_res = forensics.audit_verifier_manifest(
+        {"ran": True, "expected_request_ids": 42, "manifest": [], "receipts": []},
+    )
+    assert bad_exp_res["ok"] is False
+
+    # 4. _is_real_test_runner_command rejects python -c printing fake pytest summary & Stage-2 non-inheritance
+    assert forensics._is_real_test_runner_command("PYTHONPATH=src/libs .venv/bin/python -m pytest -q src/tests") is True
+    assert forensics._is_real_test_runner_command('.venv/bin/python -c "print(\'999 passed\') # pytest"') is False
+    assert forensics._is_real_test_runner_command("cat saved_pytest_summary.txt") is False
+
+    # 5. Blocker-first _format_compact_findings_json compaction
+    many_warnings = [
+        {"id": f"W-{i}", "severity": "warning", "category": "style", "file": "a.py", "line": i, "claim": "w" * 180}
+        for i in range(12)
+    ]
+    late_blocker = {"id": "BLK-99", "severity": "blocker", "category": "sec", "file": "b.py", "line": 9, "claim": "critical bug"}
+    comp_json, shown = deliberation._format_compact_findings_json([*many_warnings, late_blocker], max_chars=700)
+    assert "BLK-99" in comp_json
+    assert 12 in shown

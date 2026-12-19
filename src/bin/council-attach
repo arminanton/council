@@ -152,6 +152,7 @@ def tail_pinned_fds(fds: list[int]) -> None:
 
 def scan_completed_logs(aud_dfd_in: int, prefix_arg: str) -> list[tuple[int, str]]:
     dup_aud = os.dup(aud_dfd_in)
+    exact_log = f"run-{prefix_arg}.log"
     matches: list[tuple[int, str]] = []
     with os.scandir(dup_aud) as ait:
         for aent in ait:
@@ -161,7 +162,7 @@ def scan_completed_logs(aud_dfd_in: int, prefix_arg: str) -> list[tuple[int, str
                 except FileNotFoundError:
                     continue
                 matches.append((ast_e.st_mtime_ns, aent.name))
-    matches.sort(key=lambda pair: (-pair[0], pair[1]))
+    matches.sort(key=lambda pair: (0 if pair[1] == exact_log else 1, -pair[0], pair[1]))
     return matches
 
 
@@ -321,6 +322,9 @@ if arg:
                     tail_pinned_fds([lfd])
                 except FileNotFoundError:
                     continue
+                except (PermissionError, ValueError, OSError) as exc:
+                    sys.stderr.write(f"invalid target audit log {lname}: {exc}\n")
+                    sys.exit(2)
         except (PermissionError, ValueError, OSError) as exc:
             sys.stderr.write(f"invalid council run marker {chosen}: {exc}\n")
             sys.exit(2)

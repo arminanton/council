@@ -593,6 +593,58 @@ def _commands_match_forensic(claimed: str, recorded: str) -> bool:
     return False
 
 
+def _is_real_test_runner_command(cmd_str: str) -> bool:
+    if not cmd_str or not cmd_str.strip():
+        return False
+    import shlex as _shlex
+
+    for raw_clause in re.split(r"(?:&&|\|\||;|\n|\|)", cmd_str):
+        clause = raw_clause.strip()
+        if not clause:
+            continue
+        try:
+            toks = _shlex.split(clause)
+        except ValueError:
+            toks = clause.split()
+        idx = 0
+        while idx < len(toks):
+            tk = toks[idx]
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tk):
+                idx += 1
+                continue
+            b_tk = os.path.basename(tk).lower()
+            if b_tk in ("env", "nice", "nohup"):
+                idx += 1
+                continue
+            if b_tk == "timeout":
+                idx += 1
+                while idx < len(toks) and toks[idx].startswith("-"):
+                    idx += 2 if toks[idx] in ("-k", "-s") else 1
+                if idx < len(toks):
+                    idx += 1
+                continue
+            break
+        if idx >= len(toks):
+            continue
+        exe = os.path.basename(toks[idx]).lower()
+        rest = [t.lower() for t in toks[idx + 1 :]]
+        if exe in ("pytest", "py.test", "vitest", "jest"):
+            return True
+        if exe in ("python", "python3") or re.fullmatch(r"python3\.\d+", exe):
+            for r_i, rt in enumerate(rest):
+                if rt == "-c":
+                    break
+                if rt == "-m" and r_i + 1 < len(rest) and rest[r_i + 1] in ("pytest", "unittest"):
+                    return True
+                if not rt.startswith("-"):
+                    break
+        if exe in ("cargo", "go", "npm", "pnpm", "yarn", "bun") and rest:
+            sub = next((rt for rt in rest if not rt.startswith("-")), "")
+            if sub in ("test", "nextest"):
+                return True
+    return False
+
+
 def _record_matches_manifest_entry(
     rec: _ToolRecord,
     norm_excerpt: str,
@@ -996,15 +1048,22 @@ def audit_verifier_manifest(
     expected_request_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Verify Stage 2 Verifier manifest claims against real log and artifact files."""
-    eff_expected: list[str] = (
-        [str(x).strip() for x in expected_request_ids if str(x).strip()]
-        if expected_request_ids is not None
-        else [
-            str(x).strip()
-            for x in ((verifier_result.get("expected_request_ids") if isinstance(verifier_result, dict) else None) or [])
-            if str(x).strip()
-        ]
-    )
+    bad_expected_type = False
+    if expected_request_ids is not None:
+        if isinstance(expected_request_ids, (list, tuple, set)):
+            eff_expected = [str(x).strip() for x in expected_request_ids if str(x).strip()]
+        else:
+            eff_expected = []
+            bad_expected_type = True
+    else:
+        raw_emb_exp = verifier_result.get("expected_request_ids") if isinstance(verifier_result, dict) else None
+        if raw_emb_exp is None:
+            eff_expected = []
+        elif isinstance(raw_emb_exp, (list, tuple, set)):
+            eff_expected = [str(x).strip() for x in raw_emb_exp if str(x).strip()]
+        else:
+            eff_expected = []
+            bad_expected_type = True
     if verifier_result is None:
         if eff_expected:
             return {
@@ -1017,6 +1076,8 @@ def audit_verifier_manifest(
         return {"ok": False, "issues": ["Verifier result is empty"], "verified_entries": 0}
 
     issues: list[str] = []
+    if bad_expected_type:
+        issues.append("Verifier expected_request_ids has invalid non-sequence type")
     verified = 0
     verified_expected = 0
     expected_set = set(eff_expected)
@@ -1154,8 +1215,9 @@ def audit_verifier_manifest(
                     continue
                 fb_id = str(r.get("criterion_id") or "").strip()
                 fb_cmd = str(r.get("command") or "").strip()
-                fb_st = str(r.get("status") or "").lower()
+                fb_st = str(r.get("status") or "").strip().lower()
                 if not fb_id:
+                    issues.append(f"Verifier {strategy} receipt missing criterion_id")
                     continue
                 if fb_id in seen_fb_ids and fb_id not in dup_fb_ids:
                     dup_fb_ids.append(fb_id)
@@ -1183,13 +1245,30 @@ def audit_verifier_manifest(
                 authed_fb: list[dict[str, Any]] = []
                 for r in valid_fallback_receipts:
                     fb_c = str(r.get("command") or "").strip()
-                    fb_tail = _normalize_ws(str(r.get("stdout_tail") or r.get("stderr_tail") or ""))
-                    if fb_c and any(
-                        _record_matches_manifest_entry(tr, fb_tail, fb_c) if fb_tail else (
-                            tr.command is not None and _commands_match_forensic(fb_c, tr.command) and (r.get("status") != "pass" or tr.exit_code == 0)
-                        )
-                        for tr in tool_records
-                    ):
+                    r_st = str(r.get("status") or "").strip().lower()
+                    r_ec = r.get("exit_code")
+                    has_r_ec = "exit_code" in r and r_ec is not None
+                    out_t = _normalize_ws(str(r.get("stdout_tail") or ""))
+                    err_t = _normalize_ws(str(r.get("stderr_tail") or ""))
+                    if not fb_c or (has_r_ec and type(r_ec) is not int):
+                        continue
+                    matched_ag = False
+                    for tr in tool_records:
+                        if r_st == "pass" and not (type(tr.exit_code) is int and tr.exit_code == 0):
+                            continue
+                        if has_r_ec and not (type(tr.exit_code) is int and tr.exit_code == r_ec):
+                            continue
+                        if out_t or err_t:
+                            if out_t and not _record_matches_manifest_entry(tr, out_t, fb_c):
+                                continue
+                            if err_t and not _record_matches_manifest_entry(tr, err_t, fb_c):
+                                continue
+                            matched_ag = True
+                            break
+                        if tr.command is not None and _commands_match_forensic(fb_c, tr.command):
+                            matched_ag = True
+                            break
+                    if matched_ag:
                         authed_fb.append(r)
                 valid_fallback_receipts = authed_fb
                 if eff_expected:
@@ -1257,15 +1336,26 @@ def audit_verifier_manifest(
             elif not tool_records:
                 issues.append(f"Verifier {rid}: verifier log missing or contains no tool-output evidence")
             else:
-                matched_rec = next(
-                    (rec for rec in tool_records if _record_matches_manifest_entry(rec, norm_excerpt, claimed_cmd)),
-                    None,
-                )
+                matching_recs = [
+                    rec for rec in tool_records if _record_matches_manifest_entry(rec, norm_excerpt, claimed_cmd)
+                ]
+                if st == "CONFIRMED_PASS":
+                    matched_rec = next(
+                        (rec for rec in matching_recs if type(rec.exit_code) is int and rec.exit_code == 0),
+                        matching_recs[0] if matching_recs else None,
+                    )
+                elif st == "CONFIRMED_DEFECT":
+                    matched_rec = next(
+                        (rec for rec in matching_recs if type(rec.exit_code) is int and rec.exit_code != 0),
+                        matching_recs[0] if matching_recs else None,
+                    )
+                else:
+                    matched_rec = matching_recs[0] if matching_recs else None
                 if matched_rec is None:
                     issues.append(
                         f"Verifier {rid}: observed_excerpt or evidence_command not matched in any single authenticated verifier tool record"
                     )
-                elif st == "CONFIRMED_PASS" and matched_rec.exit_code != 0:
+                elif st == "CONFIRMED_PASS" and not (type(matched_rec.exit_code) is int and matched_rec.exit_code == 0):
                     issues.append(
                         f"Verifier {rid}: CONFIRMED_PASS requires recorded exit_code 0 (got {matched_rec.exit_code!r})"
                     )
@@ -1446,10 +1536,8 @@ def audit_critics_and_verifier(
                             norm_exc = _normalize_ws(exc_s)
                             if norm_exc:
                                 receipt_corpus_by_id[_mrid] = (norm_exc,)
-                    ev_cmd_s = str(m_item.get("evidence_command") or m_item.get("command") or "").strip().lower()
-                    is_test_runner_cmd = bool(
-                        re.search(r"\b(?:pytest|py\.test|unittest|cargo\s+test|go\s+test|npm\s+test|pnpm\s+test|vitest|jest)\b", ev_cmd_s)
-                    ) and not bool(re.match(r"^\s*(?:cat|head|tail|echo|printf|sed|awk|rg|grep)\b", ev_cmd_s))
+                    ev_cmd_s = str(m_item.get("evidence_command") or m_item.get("command") or "").strip()
+                    is_test_runner_cmd = _is_real_test_runner_command(ev_cmd_s)
                     if is_test_runner_cmd:
                         for pm in _TEST_COUNT_RE.finditer(exc_s):
                             s2_passed.add(int(pm.group(1)))
@@ -1630,7 +1718,7 @@ def audit_critics_and_verifier(
                 if has_s0_anchor and not has_s2_anchor and s0_passed:
                     allowed_p = s0_passed
                     allowed_sk = s0_skipped
-                elif has_s2_anchor and not has_s0_anchor and s2_passed:
+                elif has_s2_anchor and not has_s0_anchor:
                     allowed_p = s2_passed
                     allowed_sk = s2_skipped
                 else:

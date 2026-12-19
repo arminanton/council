@@ -21,6 +21,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+sys.dont_write_bytecode = True
+
+
 def _is_trusted_libs_dir(raw_dir: str) -> bool:
     if not raw_dir or not os.path.isabs(raw_dir):
         return False
@@ -57,18 +60,38 @@ def _is_trusted_libs_dir(raw_dir: str) -> bool:
         return False
     if not all(m in entries for m in req_mods):
         return False
-    for ent in entries:
-        if not ent.endswith(".py"):
-            continue
-        mp = os.path.join(pkg_dir, ent)
+    stack = [cur]
+    visited_dirs = 0
+    visited_files = 0
+    while stack:
+        dpath = stack.pop()
+        visited_dirs += 1
+        if visited_dirs > 512:
+            return False
         try:
-            mst = os.lstat(mp)
+            dent_names = os.listdir(dpath)
         except OSError:
             return False
-        if stat.S_ISLNK(mst.st_mode) or not stat.S_ISREG(mst.st_mode):
-            return False
-        if mst.st_uid not in (uid, 0) or (mst.st_mode & 0o022) != 0:
-            return False
+        for ent in dent_names:
+            mp = os.path.join(dpath, ent)
+            try:
+                mst = os.lstat(mp)
+            except OSError:
+                return False
+            if stat.S_ISLNK(mst.st_mode):
+                return False
+            if stat.S_ISDIR(mst.st_mode):
+                if mst.st_uid not in (uid, 0) or (mst.st_mode & 0o022) != 0:
+                    return False
+                stack.append(mp)
+            elif stat.S_ISREG(mst.st_mode):
+                visited_files += 1
+                if visited_files > 4096:
+                    return False
+                if mst.st_uid not in (uid, 0) or (mst.st_mode & 0o022) != 0:
+                    return False
+            else:
+                return False
     return True
 
 
