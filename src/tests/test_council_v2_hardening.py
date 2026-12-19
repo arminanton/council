@@ -3473,3 +3473,162 @@ def test_wave13_single_fd_strict_exit_code_and_attach_regressions(
         timeout=5,
     )
     assert r_bad.returncode == 2 and "untrusted council marker registry" in r_bad.stderr
+
+
+
+def test_wave15_v15_verifier_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wave 15 regressions covering V1/V-STOP-DEPTH, V2, V-STOP-TRUST, VR-HOOK-IMPORT/EXEC, VR-TI-1, and VR-TI-2."""
+    import importlib.util
+    import json
+    import os
+    import shutil
+    import subprocess
+
+    from council import forensics
+
+    # 1. VR-TI-1: zero Path.read_text calls even under Path.read_text spy on both <=max_bytes and >max_bytes logs
+    ws = tmp_path / "ws15"
+    aud = ws / "audit"
+    aud.mkdir(parents=True, mode=0o700)
+    aud.chmod(0o700)
+    orig_rt = Path.read_text
+    spy_reads: list[str] = []
+
+    def _spy_rt(self_p: Path, encoding: str | None = None, errors: str | None = None) -> str:
+        spy_reads.append(str(self_p))
+        return orig_rt(self_p, encoding=encoding, errors=errors)
+
+    for is_large, max_b in ((False, 32 * 1024 * 1024), (True, 1024)):
+        lp = aud / ("big.log" if is_large else "small.log")
+        pad = ("# " + ("P" * 400) + "\n") * 6 if is_large else ""
+        lp.write_text(
+            json.dumps({"type": "thread.started", "thread_id": "t-w15"})
+            + "\n"
+            + pad
+            + json.dumps({
+                "type": "item.completed",
+                "item": {"type": "command_execution", "command": "echo OK_W15", "exit_code": 0, "aggregated_output": "OK_W15_OUT"},
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+        lp.chmod(0o600)
+        spy_reads.clear()
+        monkeypatch.setattr(Path, "read_text", _spy_rt)
+        ok_h, recs, tr_hit, sc_err = forensics._inspect_private_log_records(lp, provider="codex", max_bytes=max_b)
+        monkeypatch.setattr(Path, "read_text", orig_rt)
+        assert ok_h is True and len(recs) == 1 and not tr_hit and not sc_err
+        assert spy_reads == [], f"unexpected Path.read_text reopen on is_large={is_large}: {spy_reads}"
+
+    # 2. VR-TI-2: AGY step_update requires concrete int exit_code==0; missing receipts fail across all strategy values
+    for bad_ec in ("__absent__", None, False, "0"):
+        ti_obj: dict[str, object] = {"command": "pytest", "output": "AGY_EC_PROBE"}
+        if bad_ec != "__absent__":
+            ti_obj["exit_code"] = bad_ec
+        ec_log = aud / f"agy_ec_{bad_ec}.log"
+        ec_log.write_text(
+            json.dumps({"event": "init", "conversation_id": "c-ec"})
+            + "\n"
+            + json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "run_command", "tool_info": ti_obj}})
+            + "\n",
+            encoding="utf-8",
+        )
+        ec_log.chmod(0o600)
+        res_bad_ec = forensics.audit_verifier_manifest(
+            {
+                "provider": "agy",
+                "log_path": str(ec_log),
+                "manifest": [{"request_id": "VR-EC", "status": "CONFIRMED_PASS", "evidence_command": "pytest", "observed_excerpt": "AGY_EC_PROBE"}],
+                "receipts": [{"criterion_id": "VR-EC", "command": "pytest", "status": "pass", "exit_code": 0, "stdout_tail": "AGY_EC_PROBE"}],
+            },
+            repo_root=tmp_path,
+            audit_root=aud,
+        )
+        assert res_bad_ec["ok"] is False, f"bad_ec={bad_ec!r} must fail closed"
+
+    good_agy_log = aud / "agy_ec_0.log"
+    good_agy_log.write_text(
+        json.dumps({"event": "init", "conversation_id": "c-ec0"})
+        + "\n"
+        + json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "run_command", "tool_info": {"command": "pytest", "exit_code": 0, "output": "AGY_EC_PROBE"}}})
+        + "\n",
+        encoding="utf-8",
+    )
+    good_agy_log.chmod(0o600)
+    assert forensics.audit_verifier_manifest(
+        {
+            "provider": "agy",
+            "log_path": str(good_agy_log),
+            "manifest": [{"request_id": "VR-EC", "status": "CONFIRMED_PASS", "evidence_command": "pytest", "observed_excerpt": "AGY_EC_PROBE"}],
+            "receipts": [{"criterion_id": "VR-EC", "command": "pytest", "status": "pass", "exit_code": 0, "stdout_tail": "AGY_EC_PROBE"}],
+        },
+        repo_root=tmp_path,
+        audit_root=aud,
+    )["ok"] is True
+
+    for strat_val in ("__omit__", None, "", "none", "skip", "skipped", "deep_tmux"):
+        vr_no_rc: dict[str, object] = {
+            "provider": "agy",
+            "log_path": str(good_agy_log),
+            "manifest": [{"request_id": "VR-EC", "status": "CONFIRMED_PASS", "evidence_command": "pytest", "observed_excerpt": "AGY_EC_PROBE"}],
+        }
+        if strat_val != "__omit__":
+            vr_no_rc["strategy"] = strat_val
+        assert forensics.audit_verifier_manifest(vr_no_rc, repo_root=tmp_path, audit_root=aud)["ok"] is False
+
+    # 3. _commands_match_forensic accepts exact full semicolon command under bash -lc while rejecting sub-clauses
+    semi_cmd = "rg -n foo src; namei -l src/libs/council/git_state.py"
+    assert forensics._commands_match_forensic(semi_cmd, f"/bin/bash -lc {semi_cmd!r}") is True
+    assert forensics._commands_match_forensic("rg -n foo src", f"/bin/bash -lc {semi_cmd!r}") is False
+
+    # 4. V1 / V-STOP-DEPTH / V-STOP-TRUST / VR-HOOK-IMPORT / V2 on stop_stage0.py & hooks.json
+    repo_root = Path(__file__).resolve().parents[2]
+    stop_src = repo_root / "src/integrations/agy/plugin/scripts/stop_stage0.py"
+    hooks_json = json.loads((repo_root / "src/integrations/agy/plugin/hooks.json").read_text(encoding="utf-8"))
+    hook_cmd_str = hooks_json["stage0-stop-guard"]["Stop"][0]["command"]
+
+    shallow_root = tmp_path / "shallow_plug"
+    (shallow_root / "scripts").mkdir(parents=True, mode=0o755)
+    shallow_root.chmod(0o755)
+    (shallow_root / "scripts").chmod(0o755)
+    shutil.copy2(stop_src, shallow_root / "scripts/stop_stage0.py")
+    (shallow_root / "scripts/stop_stage0.py").chmod(0o755)
+
+    direct_shallow = subprocess.run(
+        ["/usr/bin/python3", "-I", str(shallow_root / "scripts/stop_stage0.py")],
+        input="{}",
+        text=True,
+        capture_output=True,
+        cwd="/",
+        env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "COUNCIL_SUBPROCESS": "1", "COUNCIL_SUBPROCESS_TOKEN": "tok123"},
+        timeout=10,
+    )
+    assert direct_shallow.returncode == 0 and json.loads(direct_shallow.stdout)["decision"] == "allow"
+
+    isolated_hook = hook_cmd_str.replace("/home/ubuntu/dev/council/src/integrations/agy/plugin", str(tmp_path / "no_fallback"))
+    miss_iso = subprocess.run(
+        ["/bin/sh", "-c", isolated_hook],
+        input="{}",
+        text=True,
+        capture_output=True,
+        cwd="/",
+        env={
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(tmp_path / "no_home"),
+            "AGY_PLUGIN_ROOT": str(tmp_path / "missing_plug"),
+            "COUNCIL_SRC": str(tmp_path / "missing_src"),
+        },
+        timeout=10,
+    )
+    assert miss_iso.returncode == 0 and json.loads(miss_iso.stdout)["decision"] == "continue"
+
+    # V2: _pid_alive_same_uid rejects mismatched UID even when sys.platform != "linux" and /proc is absent
+    spec = importlib.util.spec_from_file_location("stop_stage0_w15", stop_src)
+    assert spec is not None and spec.loader is not None
+    stop_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stop_mod)
+    monkeypatch.setattr(stop_mod.sys, "platform", "darwin")
+    orig_exists = stop_mod.Path.exists
+    monkeypatch.setattr(stop_mod.Path, "exists", lambda self_p: False if str(self_p).startswith("/proc/") else orig_exists(self_p))
+    assert stop_mod._pid_alive_same_uid(os.getpid(), os.geteuid() + 1, None) is False
+    assert stop_mod._pid_alive_same_uid(os.getpid(), os.geteuid(), None) is True

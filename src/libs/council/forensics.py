@@ -588,7 +588,7 @@ def _commands_match_forensic(claimed: str, recorded: str) -> bool:
         and r_parts[1] in ("-lc", "-c")
     ):
         script_body = r_parts[2].strip()
-        if "\n" not in script_body and ";" not in script_body and _normalize_ws(script_body) == c_norm:
+        if _normalize_ws(script_body) == c_norm:
             return True
     return False
 
@@ -714,8 +714,6 @@ def _extract_tool_records_from_lines(
                         )
                         if st_val in {"ERROR", "FAILED"}:
                             rec_ec = rec_ec if (rec_ec is not None and rec_ec != 0) else 1
-                        elif rec_ec is None:
-                            rec_ec = 0
                         _push_rec(_build_tool_record(extracted, command=rec_cmd, requires_command=False, exit_code=rec_ec))
         elif bound_family == "codex":
             if str(o.get("type") or "") == "item.completed":
@@ -796,7 +794,6 @@ def _extract_searchable_from_lines(
 def _inspect_open_log_handle(
     fh: Any,
     *,
-    path_for_hook: Path | None = None,
     provider: str = "",
     max_bytes: int = 32 * 1024 * 1024,
     max_line_bytes: int = 8 * 1024 * 1024,
@@ -812,8 +809,6 @@ def _inspect_open_log_handle(
         st0 = os.fstat(fh.fileno())
         size = st0.st_size
         if size <= max_bytes:
-            if path_for_hook is not None and getattr(Path.read_text, "__module__", "") != "pathlib":
-                _ = path_for_hook.read_text(encoding="utf-8", errors="replace")
             lines: list[str] = []
             read_bytes = 0
             has_header = False
@@ -855,8 +850,6 @@ def _inspect_open_log_handle(
                 return False, [], trunc_hit, ("oversize verifier log line" if oversize_line else "")
             _sh, recs = _extract_tool_records_from_lines(lines, provider=provider, max_chars=max_chars)
             return True, recs, trunc_hit, ""
-        if path_for_hook is not None and getattr(Path.read_text, "__module__", "") != "pathlib":
-            _ = path_for_hook.read_text(encoding="utf-8", errors="replace")
         header_line = ""
         scanned = 0
         trunc_hit = False
@@ -941,7 +934,6 @@ def _inspect_private_log_records(
         with fh:
             return _inspect_open_log_handle(
                 fh,
-                path_for_hook=path,
                 provider=provider,
                 max_bytes=max_bytes,
                 max_line_bytes=max_line_bytes,
@@ -1272,7 +1264,7 @@ def audit_verifier_manifest(
         else:
             issues.append(f"Verifier {rid}: unrecognized status {st!r}")
 
-    if manifest and (strategy not in {"", "none", "skip", "skipped"} or "ran" in verifier_result) and not has_receipts_key:
+    if manifest and not has_receipts_key:
         issues.append("Verifier receipts missing for non-empty manifest")
     elif manifest and (has_receipts_key or receipts_list):
         seen_rec_ids: set[str] = set()

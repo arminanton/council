@@ -41,6 +41,34 @@ def _is_trusted_libs_dir(raw_dir: str) -> bool:
             return False
         if (st.st_mode & 0o022) != 0 and not (idx < len(parts) - 1 and (st.st_mode & stat.S_ISVTX) != 0):
             return False
+    pkg_dir = os.path.join(cur, "council")
+    try:
+        pkg_st = os.lstat(pkg_dir)
+    except OSError:
+        return False
+    if stat.S_ISLNK(pkg_st.st_mode) or not stat.S_ISDIR(pkg_st.st_mode):
+        return False
+    if pkg_st.st_uid not in (uid, 0) or (pkg_st.st_mode & 0o022) != 0:
+        return False
+    req_mods = ("__init__.py", "git_state.py", "slop_scan.py", "verification.py", "ledger.py", "paths.py")
+    try:
+        entries = set(os.listdir(pkg_dir))
+    except OSError:
+        return False
+    if not all(m in entries for m in req_mods):
+        return False
+    for ent in entries:
+        if not ent.endswith(".py"):
+            continue
+        mp = os.path.join(pkg_dir, ent)
+        try:
+            mst = os.lstat(mp)
+        except OSError:
+            return False
+        if stat.S_ISLNK(mst.st_mode) or not stat.S_ISREG(mst.st_mode):
+            return False
+        if mst.st_uid not in (uid, 0) or (mst.st_mode & 0o022) != 0:
+            return False
     return True
 
 
@@ -50,8 +78,9 @@ def _bootstrap_trusted_council_libs() -> str:
     if env_src and os.path.isabs(env_src):
         cands.append(os.path.join(env_src, "libs"))
     if "__file__" in globals():
-        script_abs = os.path.abspath(__file__)
-        cands.append(str(Path(script_abs).parents[4] / "libs"))
+        sp = Path(os.path.abspath(__file__))
+        if len(sp.parents) > 4:
+            cands.append(str(sp.parents[4] / "libs"))
     cands.append("/home/ubuntu/dev/council/src/libs")
     for cand in cands:
         if _is_trusted_libs_dir(cand):
@@ -590,10 +619,32 @@ def _pid_alive_same_uid(pid: int, uid: int, exp_starttime: int | None = None) ->
     proc_dir = Path(f"/proc/{pid}")
     if proc_dir.exists():
         try:
-            return os.stat(str(proc_dir)).st_uid == uid
+            if os.stat(str(proc_dir)).st_uid != uid:
+                return False
+            if exp_starttime is not None:
+                cur_st2 = _proc_starttime_ticks(pid)
+                return cur_st2 is not None and cur_st2 == exp_starttime
+            return True
         except OSError:
             return False
-    return exp_starttime is None
+    if exp_starttime is not None or not os.path.isfile("/bin/ps"):
+        return False
+    import subprocess
+
+    try:
+        ps_res = subprocess.run(
+            ["/bin/ps", "-o", "uid=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            env={"LC_ALL": "C"},
+            check=False,
+        )
+        if ps_res.returncode != 0:
+            return False
+        return int((ps_res.stdout or "").strip()) == uid
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
 
 
 def _is_verified_council_subprocess() -> bool:
@@ -613,9 +664,11 @@ def _is_verified_council_subprocess() -> bool:
         src_env = os.environ.get("COUNCIL_SRC", "").strip()
         if src_env:
             cand_dirs.append(Path(src_env).expanduser().parent / "workspace" / "audit" / "_running")
-        repo_ws = Path(os.path.abspath(__file__)).parents[5] / "workspace" / "audit" / "_running"
-        if repo_ws not in cand_dirs:
-            cand_dirs.append(repo_ws)
+        _sp_abs = Path(os.path.abspath(__file__))
+        if len(_sp_abs.parents) > 5:
+            repo_ws = _sp_abs.parents[5] / "workspace" / "audit" / "_running"
+            if repo_ws not in cand_dirs:
+                cand_dirs.append(repo_ws)
         for _h_ws in ("~/.gemini/council", "~/.council/workspace"):
             home_ws = Path(os.path.expanduser(_h_ws)) / "audit" / "_running"
             if home_ws not in cand_dirs:

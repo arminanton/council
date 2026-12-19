@@ -268,7 +268,7 @@ def test_verification_manifest_completeness_and_zero_token_forensics(
                 "step_type": "tool",
                 "state": "DONE",
                 "tool_name": "run_command",
-                "tool_info": {"output": "Running pytest... 10 passed\n"},
+                "tool_info": {"command": "pytest", "exit_code": 0, "output": "Running pytest... 10 passed\n"},
             },
         })
         + "\n",
@@ -278,7 +278,12 @@ def test_verification_manifest_completeness_and_zero_token_forensics(
         deliberations=delibs,
         repo_root=repo,
         stage0_report=stage0_report,
-        verifier_result={"provider": "agy", "manifest": manifest, "log_path": str(vlog)},
+        verifier_result={
+            "provider": "agy",
+            "manifest": manifest,
+            "receipts": [{"criterion_id": "VR1", "command": "pytest", "status": "pass", "exit_code": 0, "stdout_tail": "10 passed"}],
+            "log_path": str(vlog),
+        },
         verifier_log_path=vlog,
     )
     by_p = {a["persona"]: a for a in f_res["critic_session_audits"]}
@@ -738,7 +743,7 @@ def test_verifier_stream_json_watchdog_env_i_and_forensics_multiline(
                 "step_type": "tool",
                 "state": "DONE",
                 "tool_name": "run_command",
-                "tool_info": {"output": 'line1 "quoted"\nline2 checked'},
+                "tool_info": {"exit_code": 0, "output": 'line1 "quoted"\nline2 checked'},
             },
         })
         + "\n"
@@ -755,6 +760,15 @@ def test_verifier_stream_json_watchdog_env_i_and_forensics_multiline(
                     "request_id": "VR-1",
                     "status": "CONFIRMED_PASS",
                     "observed_excerpt": 'line1 "quoted"\nline2 checked',
+                }
+            ],
+            "receipts": [
+                {
+                    "criterion_id": "VR-1",
+                    "command": "check",
+                    "status": "pass",
+                    "exit_code": 0,
+                    "stdout_tail": 'line1 "quoted"\nline2 checked',
                 }
             ],
         },
@@ -869,12 +883,12 @@ def test_verifier_agent_run_verification_agy_and_deep_tmux_large_log(
             "if 'Stage 2 DEEP VERIFIER' in prompt:",
             "    cid = 'cid-deep-big'",
             "    print(json.dumps({'event': 'init', 'conversation_id': cid}))",
-            f"    print(json.dumps({{'event': 'step_update', 'step_update': {{'step_type': 'tool', 'state': 'DONE', 'tool_name': 'run_command', 'tool_info': {{'output': {huge_tool_out!r}}}}}}}))",
+            f"    print(json.dumps({{'event': 'step_update', 'step_update': {{'step_type': 'tool', 'state': 'DONE', 'tool_name': 'run_command', 'tool_info': {{'command': 'pytest', 'exit_code': 0, 'output': {huge_tool_out!r}}}}}}}))",
             f"    print(json.dumps({{'event': 'result', 'result': {{'conversation_id': cid, 'response': {deep_manifest_json!r}}}}}))",
             "else:",
             "    cid = 'cid-agent-1'",
             "    print(json.dumps({'event': 'init', 'conversation_id': cid}))",
-            "    print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'state': 'DONE', 'tool_name': 'run_command', 'tool_info': {'output': 'pytest ok'}}}))",
+            "    print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'state': 'DONE', 'tool_name': 'run_command', 'tool_info': {'command': 'pytest', 'exit_code': 0, 'output': 'pytest ok'}}}))",
             f"    print(json.dumps({{'event': 'result', 'result': {{'conversation_id': cid, 'response': {agent_findings_json!r}}}}}))",
         ]) + "\n",
         encoding="utf-8",
@@ -921,7 +935,7 @@ def test_verifier_agent_run_verification_agy_and_deep_tmux_large_log(
     assert res_deep["missing_request_ids"] == []
     assert "cid-deep-big" in deleted_log.read_text(encoding="utf-8").splitlines()
     audit = forensics.audit_verifier_manifest(
-        {"provider": "agy", "log_path": res_deep["log_path"], "manifest": res_deep["manifest"]},
+        {"provider": "agy", "log_path": res_deep["log_path"], "manifest": res_deep["manifest"], "receipts": res_deep["receipts"]},
         repo_root=repo_big,
     )
     assert audit["ok"] is True
@@ -1046,7 +1060,7 @@ def test_tmux_foreign_server_isolation_fast_exit_stalled_tail_and_large_deep_ver
                 "if args[:2] in (['conversations', 'clean'], ['conversations', 'delete']) or (args and args[0] == 'clean'):",
                 "    sys.exit(0)",
                 "print(json.dumps({'event': 'init', 'conversation_id': 'cid-tmux-big'}))",
-                f"print(json.dumps({{'event': 'step_update', 'step_update': {{'step_type': 'tool', 'state': 'DONE', 'tool_name': 'run_command', 'tool_info': {{'output': {huge_tool_out!r}}}}}}}))",
+                f"print(json.dumps({{'event': 'step_update', 'step_update': {{'step_type': 'tool', 'state': 'DONE', 'tool_name': 'run_command', 'tool_info': {{'command': 'pytest', 'exit_code': 0, 'output': {huge_tool_out!r}}}}}}}))",
                 f"print(json.dumps({{'event': 'result', 'result': {{'conversation_id': 'cid-tmux-big', 'response': {deep_manifest_json!r}}}}}))",
             ]) + "\n",
             encoding="utf-8",
@@ -1068,7 +1082,7 @@ def test_tmux_foreign_server_isolation_fast_exit_stalled_tail_and_large_deep_ver
         assert res_deep_tmux["ran"] is True
         assert res_deep_tmux["watchdog"]["runner"] == "tmux"
         audit_tmux = forensics.audit_verifier_manifest(
-            {"provider": "agy", "log_path": res_deep_tmux["log_path"], "manifest": res_deep_tmux["manifest"]},
+            {"provider": "agy", "log_path": res_deep_tmux["log_path"], "manifest": res_deep_tmux["manifest"], "receipts": res_deep_tmux["receipts"]},
             repo_root=repo_tmux,
         )
         assert audit_tmux["ok"] is True
@@ -1232,7 +1246,7 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(
         encoding="utf-8",
     )
     assert forensics.audit_verifier_manifest(
-        {"provider": "codex", "log_path": str(codex_ok), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CODEX_OUT"}]},
+        {"provider": "codex", "log_path": str(codex_ok), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CODEX_OUT"}], "receipts": [{"criterion_id": "VR-1", "command": "echo CMD_ONLY", "status": "pass", "exit_code": 0, "stdout_tail": "REAL_CODEX_OUT"}]},
         repo_root=repo,
     )["ok"] is True
     assert forensics.audit_verifier_manifest(
@@ -1249,7 +1263,7 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(
         encoding="utf-8",
     )
     assert forensics.audit_verifier_manifest(
-        {"provider": "claude", "log_path": str(claude_ok), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CLAUDE_OUT"}]},
+        {"provider": "claude", "log_path": str(claude_ok), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CLAUDE_OUT"}], "receipts": [{"criterion_id": "VR-1", "command": "check", "status": "pass", "exit_code": 0, "stdout_tail": "REAL_CLAUDE_OUT"}]},
         repo_root=repo,
     )["ok"] is True
 
@@ -1591,7 +1605,7 @@ def test_forensics_provider_bound_allowlist_and_bounded_log_edge_cases(
         encoding="utf-8",
     )
     assert forensics.audit_verifier_manifest(
-        {"provider": "codex", "log_path": str(codex_mixed), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CODEX_OUT"}]},
+        {"provider": "codex", "log_path": str(codex_mixed), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CODEX_OUT"}], "receipts": [{"criterion_id": "VR-1", "command": "check", "status": "pass", "exit_code": 0, "stdout_tail": "REAL_CODEX_OUT"}]},
         repo_root=repo,
     )["ok"] is True
     for spoof in ("SPOOFED_AGY_OUT", "SPOOFED_CLAUDE_IN_CODEX"):
@@ -1611,7 +1625,7 @@ def test_forensics_provider_bound_allowlist_and_bounded_log_edge_cases(
         encoding="utf-8",
     )
     assert forensics.audit_verifier_manifest(
-        {"provider": "claude", "log_path": str(claude_mixed), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CLAUDE_OUT"}]},
+        {"provider": "claude", "log_path": str(claude_mixed), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CLAUDE_OUT"}], "receipts": [{"criterion_id": "VR-1", "command": "check", "status": "pass", "exit_code": 0, "stdout_tail": "REAL_CLAUDE_OUT"}]},
         repo_root=repo,
     )["ok"] is True
     assert forensics.audit_verifier_manifest(
@@ -1624,7 +1638,7 @@ def test_forensics_provider_bound_allowlist_and_bounded_log_edge_cases(
     pre_init_evt = json.dumps({"event": "log", "msg": "boot"})
     real_init = json.dumps({"event": "init", "conversation_id": "cid-real"})
     mid = ("M" * 400 + "\n") * 8
-    tail_step = json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"output": "FINAL_OK"}}})
+    tail_step = json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"exit_code": 0, "output": "FINAL_OK"}}})
     pre_init_log.write_text(f"{pre_init_evt}\n{real_init}\n{mid}{tail_step}\n", encoding="utf-8")
     bounded_agy = forensics._read_log_bounded(pre_init_log, max_bytes=len(tail_step) + 150, provider="agy")
     assert bounded_agy.splitlines()[0] == real_init
@@ -1649,7 +1663,7 @@ def test_forensics_provider_bound_allowlist_and_bounded_log_edge_cases(
         assert isinstance(json.loads(ln), dict)
     assert "FINAL_OK" in forensics._extract_log_searchable_text(bounded_tail, provider="agy")
     assert forensics.audit_verifier_manifest(
-        {"provider": "agy", "log_path": str(oversized_tail), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "FINAL_OK"}]},
+        {"provider": "agy", "log_path": str(oversized_tail), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "FINAL_OK"}], "receipts": [{"criterion_id": "VR-1", "command": "check", "status": "pass", "exit_code": 0, "stdout_tail": "FINAL_OK"}]},
         repo_root=repo,
     )["ok"] is True
 
@@ -1684,7 +1698,7 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
             f"#!{sys.executable}",
             "import json",
             "print(json.dumps({'event': 'init', 'conversation_id': 'cid-prop'}))",
-            "print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'state': 'DONE', 'tool_info': {'output': 'OK_PROP'}}}))",
+            "print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'state': 'DONE', 'tool_info': {'command': 'pytest', 'exit_code': 0, 'output': 'OK_PROP'}}}))",
             f"print(json.dumps({{'event': 'result', 'result': {{'conversation_id': 'cid-prop', 'response': {agy_manifest!r}}}}}))",
         ]) + "\n",
         encoding="utf-8",
@@ -1801,7 +1815,7 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
     valid_audit_log.write_text(
         json.dumps({"event": "init", "conversation_id": "c-aud"})
         + "\n"
-        + json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"output": "REAL_OUT_LONG R E"}}})
+        + json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"exit_code": 0, "output": "REAL_OUT_LONG R E"}}})
         + "\n",
         encoding="utf-8",
     )
@@ -1870,12 +1884,12 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
     ls_log.write_text(
         json.dumps({"event": "init", "conversation_id": "c-ls"})
         + "\n"
-        + json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"output": "BEFORE_LS\u2028AFTER_LS"}}})
+        + json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"exit_code": 0, "output": "BEFORE_LS\u2028AFTER_LS"}}})
         + "\n",
         encoding="utf-8",
     )
     assert forensics.audit_verifier_manifest(
-        {"provider": "agy", "log_path": str(ls_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "BEFORE_LS AFTER_LS"}]},
+        {"provider": "agy", "log_path": str(ls_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "BEFORE_LS AFTER_LS"}], "receipts": [{"criterion_id": "VR-1", "command": "check", "status": "pass", "exit_code": 0, "stdout_tail": "BEFORE_LS AFTER_LS"}]},
         repo_root=repo_eff,
     )["ok"] is True
 
@@ -1933,7 +1947,7 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
     sym_ws_log.write_text(valid_audit_log.read_text(encoding="utf-8"), encoding="utf-8")
     monkeypatch.setenv("COUNCIL_WORKSPACE", str(sym_ws))
     assert forensics.audit_verifier_manifest(
-        {"provider": "agy", "log_path": str(sym_ws_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG"}]},
+        {"provider": "agy", "log_path": str(sym_ws_log), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_OUT_LONG"}], "receipts": [{"criterion_id": "VR-1", "command": "check", "status": "pass", "exit_code": 0, "stdout_tail": "REAL_OUT_LONG"}]},
         repo_root=repo_eff,
     )["ok"] is True
     (real_ws / "audit" / "sub_real").mkdir(exist_ok=True)
