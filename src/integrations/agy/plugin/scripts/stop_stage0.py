@@ -97,13 +97,15 @@ def _is_trusted_libs_dir(raw_dir: str) -> bool:
 
 def _bootstrap_trusted_council_libs() -> str:
     cands: list[str] = []
+    if "__file__" in globals():
+        sp = Path(os.path.abspath(__file__))
+        if len(sp.parents) > 1:
+            cands.append(str(sp.parents[1] / "libs"))
+        if len(sp.parents) > 4:
+            cands.append(str(sp.parents[4] / "libs"))
     env_src = os.environ.get("COUNCIL_SRC", "").strip()
     if env_src and os.path.isabs(env_src):
         cands.append(os.path.join(env_src, "libs"))
-    if "__file__" in globals():
-        sp = Path(os.path.abspath(__file__))
-        if len(sp.parents) > 4:
-            cands.append(str(sp.parents[4] / "libs"))
     cands.append("/home/ubuntu/dev/council/src/libs")
     for cand in cands:
         if _is_trusted_libs_dir(cand):

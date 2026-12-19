@@ -849,9 +849,15 @@ def _open_trusted_dir_nofollow(target_dir: Path, uid: int, *, repair_mode: bool 
 class _PinnedPosixMarkerPath(PosixPath):
     _pinned_records: list[tuple[Path, int, int]]
 
+    def unlink(self, missing_ok: bool = False) -> None:
+        _unlink_running_marker(self)
+
 
 class _PinnedWindowsMarkerPath(WindowsPath):
     _pinned_records: list[tuple[Path, int, int]]
+
+    def unlink(self, missing_ok: bool = False) -> None:
+        _unlink_running_marker(self)
 
 
 def _make_pinned_marker_path(raw_path: str, records: list[tuple[Path, int, int]]) -> Path:
@@ -1064,6 +1070,8 @@ def _write_running_marker(
     fname = f"{clean_run_id}.run"
     marker = run_sub / fname
     cmd_summary = _redact_cmd_for_audit(cmd)
+    abs_log_str = os.path.abspath(os.fspath(log_path))
+    run_sub_abs = Path(os.path.abspath(str(run_sub)))
     lines = [
         f"run_id: {clean_run_id}",
         f"pid: {int(pid)}",
@@ -1071,6 +1079,7 @@ def _write_running_marker(
     p_start = _proc_starttime_for_marker(int(pid))
     if p_start is not None:
         lines.append(f"starttime: {p_start}")
+    lines.append(f"log: {_sanitize_marker_val(abs_log_str, 4096)}")
     if subprocess_token:
         clean_tok = _sanitize_marker_val(subprocess_token, 256)
         lines.append(f"token: {clean_tok}")
@@ -1079,7 +1088,6 @@ def _write_running_marker(
         f"provider: {_sanitize_marker_val(provider, 64)}",
         f"model: {_sanitize_marker_val(model, 128)}",
         f"started_at: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
-        f"log: {_sanitize_marker_val(log_path, 4096)}",
         f"command: {cmd_summary}",
         "",
     ])
@@ -1087,15 +1095,15 @@ def _write_running_marker(
     pinned_records: list[tuple[Path, int, int]] = []
     try:
         p_dev, p_ino = _write_private_text_at(reg_fd, fname, payload)
-        pinned_records.append((run_sub, p_dev, p_ino))
+        pinned_records.append((run_sub_abs, p_dev, p_ino))
     finally:
         os.close(reg_fd)
     if subprocess_token:
         mirror_fd: int | None = None
         try:
             canon_root = _audit_root()
-            canon_sub = canon_root / "_running"
-            if os.path.abspath(str(canon_sub)) != os.path.abspath(str(run_sub)):
+            canon_sub = Path(os.path.abspath(str(canon_root / "_running")))
+            if str(canon_sub) != str(run_sub_abs):
                 mirror_fd = _open_trusted_dir_nofollow(canon_sub, uid, repair_mode=True)
                 if mirror_fd is not None:
                     m_dev, m_ino = _write_private_text_at(mirror_fd, fname, payload)

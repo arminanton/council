@@ -743,7 +743,7 @@ def test_verifier_stream_json_watchdog_env_i_and_forensics_multiline(
                 "step_type": "tool",
                 "state": "DONE",
                 "tool_name": "run_command",
-                "tool_info": {"exit_code": 0, "output": 'line1 "quoted"\nline2 checked'},
+                "tool_info": {"command": "check", "exit_code": 0, "output": 'line1 "quoted"\nline2 checked'},
             },
         })
         + "\n"
@@ -1258,14 +1258,28 @@ def test_forensics_tool_only_multi_provider_and_comment_apostrophe(
     claude_ok.write_text(
         json.dumps({"type": "system", "subtype": "init"})
         + "\n"
+        + json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu-1", "name": "Bash", "input": {"command": "check"}}]}})
+        + "\n"
+        + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu-1", "exit_code": 0, "content": "REAL_CLAUDE_OUT"}]}})
+        + "\n",
+        encoding="utf-8",
+    )
+    assert forensics.audit_verifier_manifest(
+        {"provider": "claude", "log_path": str(claude_ok), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "evidence_command": "check", "observed_excerpt": "REAL_CLAUDE_OUT"}], "receipts": [{"criterion_id": "VR-1", "command": "check", "status": "pass", "exit_code": 0, "stdout_tail": "REAL_CLAUDE_OUT"}]},
+        repo_root=repo,
+    )["ok"] is True
+    claude_no_ec = audit_dir / "claude_no_ec.log"
+    claude_no_ec.write_text(
+        json.dumps({"type": "system", "subtype": "init"})
+        + "\n"
         + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "content": "REAL_CLAUDE_OUT"}]}})
         + "\n",
         encoding="utf-8",
     )
     assert forensics.audit_verifier_manifest(
-        {"provider": "claude", "log_path": str(claude_ok), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CLAUDE_OUT"}], "receipts": [{"criterion_id": "VR-1", "command": "check", "status": "pass", "exit_code": 0, "stdout_tail": "REAL_CLAUDE_OUT"}]},
+        {"provider": "claude", "log_path": str(claude_no_ec), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CLAUDE_OUT"}], "receipts": [{"criterion_id": "VR-1", "command": "check", "status": "pass", "exit_code": 0, "stdout_tail": "REAL_CLAUDE_OUT"}]},
         repo_root=repo,
-    )["ok"] is True
+    )["ok"] is False
 
     # 5. All zero-tool non-stream vectors & copilot spoofed JSONL fail closed (ok=False, verified_entries=0)
     for name, content, extra in (
@@ -1600,7 +1614,7 @@ def test_forensics_provider_bound_allowlist_and_bounded_log_edge_cases(
         + "\n"
         + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "content": "SPOOFED_CLAUDE_IN_CODEX"}]}})
         + "\n"
-        + json.dumps({"type": "item.completed", "item": {"type": "command_execution", "exit_code": 0, "aggregated_output": "REAL_CODEX_OUT"}})
+        + json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "check", "exit_code": 0, "aggregated_output": "REAL_CODEX_OUT"}})
         + "\n",
         encoding="utf-8",
     )
@@ -1608,6 +1622,10 @@ def test_forensics_provider_bound_allowlist_and_bounded_log_edge_cases(
         {"provider": "codex", "log_path": str(codex_mixed), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CODEX_OUT"}], "receipts": [{"criterion_id": "VR-1", "command": "check", "status": "pass", "exit_code": 0, "stdout_tail": "REAL_CODEX_OUT"}]},
         repo_root=repo,
     )["ok"] is True
+    assert forensics.audit_verifier_manifest(
+        {"provider": "codex", "log_path": str(codex_mixed), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": "REAL_CODEX_OUT"}], "receipts": [{"criterion_id": "VR-1", "command": "mismatched_cmd", "status": "pass", "exit_code": 0, "stdout_tail": "REAL_CODEX_OUT"}]},
+        repo_root=repo,
+    )["ok"] is False
     for spoof in ("SPOOFED_AGY_OUT", "SPOOFED_CLAUDE_IN_CODEX"):
         assert forensics.audit_verifier_manifest(
             {"provider": "codex", "log_path": str(codex_mixed), "manifest": [{"request_id": "VR-1", "status": "CONFIRMED_PASS", "observed_excerpt": spoof}]},
@@ -1620,7 +1638,7 @@ def test_forensics_provider_bound_allowlist_and_bounded_log_edge_cases(
         + "\n"
         + json.dumps({"type": "system", "subtype": "init", "session_id": "cl-1"})
         + "\n"
-        + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "content": "REAL_CLAUDE_OUT"}]}})
+        + json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "command": "check", "exit_code": 0, "content": "REAL_CLAUDE_OUT"}]}})
         + "\n",
         encoding="utf-8",
     )
@@ -1638,7 +1656,7 @@ def test_forensics_provider_bound_allowlist_and_bounded_log_edge_cases(
     pre_init_evt = json.dumps({"event": "log", "msg": "boot"})
     real_init = json.dumps({"event": "init", "conversation_id": "cid-real"})
     mid = ("M" * 400 + "\n") * 8
-    tail_step = json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"exit_code": 0, "output": "FINAL_OK"}}})
+    tail_step = json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"command": "check", "exit_code": 0, "output": "FINAL_OK"}}})
     pre_init_log.write_text(f"{pre_init_evt}\n{real_init}\n{mid}{tail_step}\n", encoding="utf-8")
     bounded_agy = forensics._read_log_bounded(pre_init_log, max_bytes=len(tail_step) + 150, provider="agy")
     assert bounded_agy.splitlines()[0] == real_init
@@ -1815,7 +1833,7 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
     valid_audit_log.write_text(
         json.dumps({"event": "init", "conversation_id": "c-aud"})
         + "\n"
-        + json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"exit_code": 0, "output": "REAL_OUT_LONG R E"}}})
+        + json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"command": "check", "exit_code": 0, "output": "REAL_OUT_LONG R E"}}})
         + "\n",
         encoding="utf-8",
     )
@@ -1884,7 +1902,7 @@ def test_verifier_agent_eff_provider_propagation_and_copilot_fallback(
     ls_log.write_text(
         json.dumps({"event": "init", "conversation_id": "c-ls"})
         + "\n"
-        + json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"exit_code": 0, "output": "BEFORE_LS\u2028AFTER_LS"}}})
+        + json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_info": {"command": "check", "exit_code": 0, "output": "BEFORE_LS\u2028AFTER_LS"}}})
         + "\n",
         encoding="utf-8",
     )

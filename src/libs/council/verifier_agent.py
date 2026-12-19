@@ -1626,11 +1626,9 @@ def run_verification(
                     raw_ec = sit.get("exit_code")
                     sit_st = str(sit.get("status") or "").strip().lower()
                     if type(raw_ec) is int:
-                        obs_ec = 1 if (sit_st in {"failed", "error"} and raw_ec == 0) else raw_ec
-                    elif sit_st in {"failed", "error"}:
-                        obs_ec = 1
+                        obs_ec = None if (sit_st in {"failed", "error"} and raw_ec == 0) else raw_ec
                     else:
-                        obs_ec = 0
+                        obs_ec = None
                     observed_tool_runs.append((scmd, sit_t, sout, obs_ec))
     elif prov_low_s in {"agy", "antigravity"}:
         for sln in raw_stream_out.splitlines():
@@ -1655,10 +1653,10 @@ def run_verification(
                         tname_low = str(su.get("tool_name") or "").strip().lower()
                         tout_s = str(ti.get("output") or ti.get("stdout") or su.get("output") or "")
                         raw_ec = ti.get("exit_code")
-                        if st_u in {"ERROR", "FAILED"}:
-                            obs_ec = raw_ec if (type(raw_ec) is int and raw_ec != 0) else 1
+                        if type(raw_ec) is int:
+                            obs_ec = None if (st_u in {"ERROR", "FAILED"} and raw_ec == 0) else raw_ec
                         else:
-                            obs_ec = raw_ec if type(raw_ec) is int else 0
+                            obs_ec = None
                         observed_tool_runs.append((raw_ti_cmd, tname_low, tout_s, obs_ec))
 
     stream_truncated = bool(cap_meta.get("capture_incomplete")) or _detect_agy_envelope_truncation(
@@ -1775,31 +1773,28 @@ def run_verification(
                 f["status"] = "unverified"
             result["verification_incomplete"] = True
         else:
-            matched_run: tuple[str, int | None] | None = None
-            for idx_obs, (o_cmd, o_tool, o_out, o_ec) in enumerate(observed_tool_runs):
-                if idx_obs in used_obs_indices:
+            matched_run: tuple[str, str, int | None] | None = None
+            for idx_obs, (o_cmd, _o_tool, o_out, o_ec) in enumerate(observed_tool_runs):
+                if idx_obs in used_obs_indices or not o_cmd:
                     continue
-                if o_cmd:
-                    if _commands_match_forensic(cmd_s, o_cmd):
-                        matched_run = (o_cmd, o_ec)
-                        used_obs_indices.add(idx_obs)
-                        break
-                elif prov_low_s in {"agy", "antigravity"} and o_tool in {"run_command", "bash", "execute_command"}:
-                    norm_out = " ".join(o_out.split())
-                    norm_det = " ".join(detail.split())
-                    cmd_head = cmd_s.split()[0] if cmd_s.split() else ""
-                    if norm_out and ((norm_det and norm_det in norm_out) or (cmd_head and cmd_head in norm_out)):
-                        matched_run = (cmd_s, o_ec)
-                        used_obs_indices.add(idx_obs)
-                        break
+                if _commands_match_forensic(cmd_s, o_cmd):
+                    matched_run = (o_cmd, o_out, o_ec)
+                    used_obs_indices.add(idx_obs)
+                    break
 
-            if matched_run is None or matched_run[1] is None:
+            obs_tail = ""
+            if matched_run is None or type(matched_run[2]) is not int:
                 st = "unverified"
                 f["status"] = "unverified"
                 rec_exit = None
+                obs_tail = _redact_sensitive_excerpt(matched_run[1], 500) if matched_run is not None else detail
                 result["verification_incomplete"] = True
             else:
-                rec_exit = matched_run[1]
+                obs_cmd_s, obs_out_s, obs_ec_int = matched_run[0], matched_run[1], matched_run[2]
+                cmd_s = _redact_sensitive_excerpt(obs_cmd_s, 400)
+                f["command"] = cmd_s
+                obs_tail = _redact_sensitive_excerpt(obs_out_s, 500) or detail
+                rec_exit = obs_ec_int
                 saw_command_backed = True
                 if rec_exit != 0:
                     st = "fail"
@@ -1808,11 +1803,12 @@ def run_verification(
                     st = "unverified"
 
         expanded_rids = entry_all_rids.get(mapped_id, [crit_id]) if mapped_id else [crit_id]
-        if st in {"pass", "fail"} and rec_exit is not None and mapped_id:
+        if st in {"pass", "fail"} and type(rec_exit) is int and mapped_id:
             if (st == "pass" and rec_exit == 0) or st == "fail":
                 for ex_id in expanded_rids:
                     credited_expected.add(ex_id)
 
+        eff_tail = obs_tail if cmd_s and saw_structured_stream else detail
         for emit_id in expanded_rids:
             rec: dict[str, Any] = {
                 "criterion_id": emit_id,
@@ -1821,9 +1817,9 @@ def run_verification(
                 "exit_code": rec_exit,
             }
             if st == "pass":
-                rec["stdout_tail"] = detail
+                rec["stdout_tail"] = eff_tail
             else:
-                rec["stderr_tail"] = detail
+                rec["stderr_tail"] = eff_tail
             receipts.append(rec)
 
     if short_expected_ids:
@@ -2656,7 +2652,7 @@ def run_deep_verifier_tmux(
             elif st_m == "CONFIRMED_DEFECT":
                 assert matched_trec is not None
                 r_st = "fail"
-                rec_ec = matched_trec.exit_code if type(matched_trec.exit_code) is int else 1
+                rec_ec = matched_trec.exit_code if type(matched_trec.exit_code) is int else None
             else:
                 r_st = "unverified"
                 rec_ec = None

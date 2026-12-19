@@ -593,19 +593,47 @@ def _commands_match_forensic(claimed: str, recorded: str) -> bool:
     return False
 
 
+_AUTHENTIC_RUNNER_PASS_RE = re.compile(
+    r"(?:=+\s*[^=\n]*?\b(\d+)\s+passed\b[^=\n]*?\bin\s+\d+(?:\.\d+)?s"
+    r"|\b(\d+)\s+passed(?:,\s*\d+\s+[A-Za-z_-]+)*\s+in\s+\d+(?:\.\d+)?s\b"
+    r"|test result:\s+ok\.\s+(\d+)\s+passed\b)",
+    re.IGNORECASE,
+)
+_CRITIC_PASS_COUNT_RE = re.compile(
+    r"(?<!stage\s)(?<!stage[-_])\b(\d+)\s+passed\b(?!\s+\d)",
+    re.IGNORECASE,
+)
+_CRITIC_TRANSITIVE_PASS_RE = re.compile(
+    r"\bstage\s*[-_]?\s*[02]\s+passed\s+(\d+)\s+tests?\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_authentic_runner_passed_counts(text: str) -> set[int]:
+    out: set[int] = set()
+    for m in _AUTHENTIC_RUNNER_PASS_RE.finditer(text or ""):
+        raw_g = m.group(1) or m.group(2) or m.group(3)
+        if raw_g is not None:
+            out.add(int(raw_g))
+    return out
+
+
 def _is_real_test_runner_command(cmd_str: str) -> bool:
     if not cmd_str or not cmd_str.strip():
         return False
+    if "||" in cmd_str:
+        return False
     import shlex as _shlex
 
-    for raw_clause in re.split(r"(?:&&|\|\||;|\n|\|)", cmd_str):
+    saw_runner = False
+    for raw_clause in re.split(r"(?:&&|;|\n|\|)", cmd_str):
         clause = raw_clause.strip()
         if not clause:
             continue
         try:
             toks = _shlex.split(clause)
         except ValueError:
-            toks = clause.split()
+            return False
         idx = 0
         while idx < len(toks):
             tk = toks[idx]
@@ -628,22 +656,30 @@ def _is_real_test_runner_command(cmd_str: str) -> bool:
             continue
         exe = os.path.basename(toks[idx]).lower()
         rest = [t.lower() for t in toks[idx + 1 :]]
+        if exe in ("cd", "export", "umask", "set"):
+            continue
+        clause_is_runner = False
         if exe in ("pytest", "py.test", "vitest", "jest"):
-            return True
-        if exe in ("python", "python3") or re.fullmatch(r"python3\.\d+", exe):
+            clause_is_runner = True
+        elif exe in ("python", "python3") or re.fullmatch(r"python3\.\d+", exe):
             for r_i, rt in enumerate(rest):
                 if rt == "-c":
-                    break
+                    return False
                 if rt == "-m" and r_i + 1 < len(rest) and rest[r_i + 1] in ("pytest", "unittest"):
-                    return True
+                    clause_is_runner = True
+                    break
                 if not rt.startswith("-"):
                     break
-        if exe in ("cargo", "go", "npm", "pnpm", "yarn", "bun") and rest:
-            sub = next((rt for rt in rest if not rt.startswith("-")), "")
-            if sub in ("test", "nextest"):
-                return True
-    return False
-
+        elif exe == "cargo" and rest and rest[0] in ("test", "nextest"):
+            clause_is_runner = True
+        elif exe == "go" and rest and rest[0] == "test":
+            clause_is_runner = True
+        elif exe in ("npm", "pnpm", "yarn", "bun") and "test" in rest[:2]:
+            clause_is_runner = True
+        if not clause_is_runner:
+            return False
+        saw_runner = True
+    return saw_runner
 
 def _record_matches_manifest_entry(
     rec: _ToolRecord,
@@ -656,10 +692,9 @@ def _record_matches_manifest_entry(
     if not text_ok:
         return False
     if claimed_cmd:
-        if rec.command is not None:
-            return _commands_match_forensic(claimed_cmd, rec.command)
-        if rec.requires_command:
+        if rec.command is None:
             return False
+        return _commands_match_forensic(claimed_cmd, rec.command)
     return True
 
 
@@ -703,7 +738,6 @@ def _extract_tool_records_from_lines(
     records: deque[_ToolRecord] = deque()
     total_chars = 0
     claude_tool_cmds: dict[str, str] = {}
-    saw_claude_tool_use = False
 
     def _push_rec(rec: _ToolRecord | None) -> None:
         nonlocal total_chars
@@ -759,14 +793,12 @@ def _extract_tool_records_from_lines(
                                 rec_cmd = raw_c.strip()
                             raw_ec = ti.get("exit_code")
                             if type(raw_ec) is int:
-                                rec_ec = raw_ec
+                                rec_ec = None if (st_val in {"ERROR", "FAILED"} and raw_ec == 0) else raw_ec
                         _collect_tool_output_fields(
                             {k: v for k, v in su.items() if k != "tool_info"},
                             extracted,
                         )
-                        if st_val in {"ERROR", "FAILED"}:
-                            rec_ec = rec_ec if (rec_ec is not None and rec_ec != 0) else 1
-                        _push_rec(_build_tool_record(extracted, command=rec_cmd, requires_command=False, exit_code=rec_ec))
+                        _push_rec(_build_tool_record(extracted, command=rec_cmd, requires_command=True, exit_code=rec_ec))
         elif bound_family == "codex":
             if str(o.get("type") or "") == "item.completed":
                 item = o.get("item")
@@ -785,15 +817,10 @@ def _extract_tool_records_from_lines(
                         raw_ec = item.get("exit_code")
                         ist_low = str(item.get("status") or "").strip().lower()
                         if type(raw_ec) is int:
-                            rec_ec = 1 if (ist_low in {"failed", "error"} and raw_ec == 0) else raw_ec
-                        elif ist_low in {"failed", "error"}:
-                            rec_ec = 1
-                        elif itype != "command_execution" and ist_low == "completed":
-                            rec_ec = 0
+                            rec_ec = None if (ist_low in {"failed", "error"} and raw_ec == 0) else raw_ec
                         else:
                             rec_ec = None
-                        req_cmd = itype == "command_execution" and ("result" not in item)
-                        _push_rec(_build_tool_record(extracted, command=rec_cmd, requires_command=req_cmd, exit_code=rec_ec))
+                        _push_rec(_build_tool_record(extracted, command=rec_cmd, requires_command=True, exit_code=rec_ec))
         elif bound_family == "claude":
             ev_t = str(o.get("type") or "")
             if ev_t == "assistant":
@@ -801,7 +828,6 @@ def _extract_tool_records_from_lines(
                 if isinstance(amsg, dict) and isinstance(amsg.get("content"), list):
                     for ablk in amsg["content"]:
                         if isinstance(ablk, dict) and str(ablk.get("type") or "") == "tool_use":
-                            saw_claude_tool_use = True
                             tuid = str(ablk.get("id") or "").strip()
                             tinp = ablk.get("input")
                             tcmd = ""
@@ -819,13 +845,21 @@ def _extract_tool_records_from_lines(
                             blk_ext: list[str] = []
                             _collect_tool_output_fields(blk, blk_ext)
                             tuid = str(blk.get("tool_use_id") or "").strip()
-                            b_cmd = claude_tool_cmds.get(tuid) if tuid else None
-                            b_ec = 1 if bool(blk.get("is_error")) else 0
+                            b_cmd = (
+                                claude_tool_cmds.get(tuid)
+                                if tuid
+                                else (blk["command"].strip() if isinstance(blk.get("command"), str) and blk["command"].strip() else None)
+                            )
+                            raw_bec = blk.get("exit_code")
+                            if type(raw_bec) is int:
+                                b_ec = None if (bool(blk.get("is_error")) and raw_bec == 0) else raw_bec
+                            else:
+                                b_ec = None
                             _push_rec(
                                 _build_tool_record(
                                     blk_ext,
                                     command=b_cmd,
-                                    requires_command=saw_claude_tool_use,
+                                    requires_command=True,
                                     exit_code=b_ec,
                                 )
                             )
@@ -1036,7 +1070,7 @@ def _inspect_private_log(
     )
     if not ok_h or err:
         return False, ""
-    return True, "\n".join(r.norm_text for r in recs)
+    return True, "\n".join(r.redacted_norm_text for r in recs)
 
 
 def audit_verifier_manifest(
@@ -1429,6 +1463,17 @@ def audit_verifier_manifest(
                             issues.append(
                                 f"Verifier receipt {rc_id} exit_code {rc_ec} does not match recorded tool exit_code {mrec.exit_code}"
                             )
+            rc_cmd = str(rc_item.get("command") or "").strip()
+            if rc_cmd and rc_id in matched_record_by_id:
+                mrec_c = matched_record_by_id[rc_id]
+                if mrec_c.command is None:
+                    issues.append(
+                        f"Verifier receipt {rc_id} claims command {rc_cmd!r} when recorded tool command is missing"
+                    )
+                elif not _commands_match_forensic(rc_cmd, mrec_c.command):
+                    issues.append(
+                        f"Verifier receipt {rc_id} command {rc_cmd!r} does not match recorded tool command {mrec_c.command!r}"
+                    )
             out_tail = _normalize_ws(str(rc_item.get("stdout_tail") or ""))
             err_tail = _normalize_ws(str(rc_item.get("stderr_tail") or ""))
             if rc_id in verified_manifest_excerpts:
@@ -1539,10 +1584,11 @@ def audit_critics_and_verifier(
                     ev_cmd_s = str(m_item.get("evidence_command") or m_item.get("command") or "").strip()
                     is_test_runner_cmd = _is_real_test_runner_command(ev_cmd_s)
                     if is_test_runner_cmd:
-                        for pm in _TEST_COUNT_RE.finditer(exc_s):
-                            s2_passed.add(int(pm.group(1)))
-                        for sm in _SKIP_COUNT_RE.finditer(exc_s):
-                            s2_skipped.add(int(sm.group(1)))
+                        auth_passes = _extract_authentic_runner_passed_counts(exc_s)
+                        if auth_passes:
+                            s2_passed.update(auth_passes)
+                            for sm in _SKIP_COUNT_RE.finditer(exc_s):
+                                s2_skipped.add(int(sm.group(1)))
 
     eff_valid_receipt_ids = (valid_receipt_ids | set(receipt_corpus_by_id.keys())) - ambiguous_ids
     all_valid_passed = s0_passed | s2_passed
@@ -1704,7 +1750,10 @@ def audit_critics_and_verifier(
                 str(d.get("claim") or ""),
                 *(str(x) for x in (d.get("evidence") or [])),
             ])
-            all_cited_counts = {int(m.group(1)) for m in _TEST_COUNT_RE.finditer(raw_blob)}
+            all_cited_counts = (
+                {int(m.group(1)) for m in _CRITIC_PASS_COUNT_RE.finditer(raw_blob)}
+                | {int(m.group(1)) for m in _CRITIC_TRANSITIVE_PASS_RE.finditer(raw_blob)}
+            )
             text_blob = (
                 re.sub(r"`[^`]*`|'[^']*'|\"[^\"]*\"", " ", raw_blob)
                 if (all_cited_counts & all_valid_passed)
@@ -1715,7 +1764,7 @@ def audit_critics_and_verifier(
                     continue
                 has_s0_anchor = bool(_STAGE0_CLAUSE_RE.search(clause))
                 has_s2_anchor = bool(_STAGE2_CLAUSE_RE.search(clause))
-                if has_s0_anchor and not has_s2_anchor and s0_passed:
+                if has_s0_anchor and not has_s2_anchor:
                     allowed_p = s0_passed
                     allowed_sk = s0_skipped
                 elif has_s2_anchor and not has_s0_anchor:
@@ -1724,8 +1773,11 @@ def audit_critics_and_verifier(
                 else:
                     allowed_p = all_valid_passed
                     allowed_sk = all_valid_skipped
-                for m in _TEST_COUNT_RE.finditer(clause):
-                    cnt = int(m.group(1))
+                clause_pass_counts = [
+                    *(int(m.group(1)) for m in _CRITIC_PASS_COUNT_RE.finditer(clause)),
+                    *(int(m.group(1)) for m in _CRITIC_TRANSITIVE_PASS_RE.finditer(clause)),
+                ]
+                for cnt in clause_pass_counts:
                     if cnt not in allowed_p:
                         if status in ("CLEAN", "MINOR_CITATION_SLIP"):
                             status = "FABRICATED_CITATION"
@@ -1734,17 +1786,18 @@ def audit_critics_and_verifier(
                         flaws.append(
                             f"cited {cnt} passed tests, contradicting Stage receipts {sorted(allowed_p)}"
                         )
-                if allowed_sk:
-                    for m in _SKIP_COUNT_RE.finditer(clause):
-                        scnt = int(m.group(1))
-                        if scnt not in allowed_sk:
-                            if status in ("CLEAN", "MINOR_CITATION_SLIP"):
-                                status = "FABRICATED_CITATION"
-                            reliability = "low"
-                            session_ok = False
-                            flaws.append(
-                                f"cited {scnt} skipped tests, contradicting Stage receipts {sorted(allowed_sk)}"
-                            )
+                for m in _SKIP_COUNT_RE.finditer(clause):
+                    scnt = int(m.group(1))
+                    if scnt == 0 and not allowed_sk:
+                        continue
+                    if scnt not in allowed_sk:
+                        if status in ("CLEAN", "MINOR_CITATION_SLIP"):
+                            status = "FABRICATED_CITATION"
+                        reliability = "low"
+                        session_ok = False
+                        flaws.append(
+                            f"cited {scnt} skipped tests, contradicting Stage receipts {sorted(allowed_sk)}"
+                        )
 
         audits.append({
             "persona": persona,

@@ -3021,7 +3021,7 @@ def test_wave11_comprehensive_closure_regressions(
             "expected_request_ids": ["R"],
             "log_path": str(cl_log),
             "manifest": [{"request_id": "R", "status": "CONFIRMED_DEFECT", "observed_excerpt": exc_q, "evidence_command": "pytest"}],
-            "receipts": [{"criterion_id": "R", "command": "pytest", "status": "fail", "exit_code": 0, "stderr_tail": exc_q}],
+            "receipts": [{"criterion_id": "R", "command": "pytest", "status": "fail", "exit_code": None, "stderr_tail": exc_q}],
         }
         assert forensics.audit_verifier_manifest(vr_cl, repo_root=real_d, audit_root=ws_ok / "audit")["ok"] is exp_ok
 
@@ -3846,3 +3846,139 @@ def test_wave17_v17_gate_closures(tmp_path: Path) -> None:
     comp_json, shown = deliberation._format_compact_findings_json([*many_warnings, late_blocker], max_chars=700)
     assert "BLK-99" in comp_json
     assert 12 in shown
+
+
+
+def test_wave18_v18_gate_closures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wave 18 non-vacuous regressions for v18 Stage-2 & Arbiter closures."""
+    import select as _sel
+    import subprocess as _sp
+    from council import client, forensics
+
+    repo_root = Path(__file__).resolve().parents[2]
+    attach_bin = repo_root / "src" / "bin" / "council-attach"
+
+    # 1. Active abc.run with missing run-abc.log exits 2 naming abc with ZERO sibling run-abc2.log bytes (V-ATTACH-ID / VR-1)
+    ws = tmp_path / "ws_w18"
+    aud = ws / "audit"
+    run_d = aud / "_running"
+    run_d.mkdir(parents=True, mode=0o700)
+    aud.chmod(0o700)
+    run_d.chmod(0o700)
+    sib_log = aud / "run-abc2.log"
+    sib_log.write_text("SIBLING-abc2\n", encoding="utf-8")
+    sib_log.chmod(0o600)
+    mk_abc = client._write_running_marker(aud, "abc", "codex", "default", aud / "run-abc.log", ["codex"], os.getpid())
+    env_ws = dict(os.environ, COUNCIL_WORKSPACE=str(ws))
+    p_miss = _sp.run([str(attach_bin), "abc"], capture_output=True, text=True, env=env_ws, timeout=3.0)
+    assert p_miss.returncode == 2
+    assert "abc" in p_miss.stderr
+    assert "SIBLING-abc2" not in p_miss.stdout
+
+    # 2. Completed exact run-abc.log beats active prefix abc2.run (V-ATTACH-IDENTITY / VR-01)
+    mk_abc.unlink()
+    own_log = aud / "run-abc.log"
+    own_log.write_text("OWN-EXACT-COMPLETED-abc\n", encoding="utf-8")
+    own_log.chmod(0o600)
+    mk_abc2 = client._write_running_marker(aud, "abc2", "codex", "default", sib_log, ["codex"], os.getpid())
+    proc_c = _sp.Popen([str(attach_bin), "abc"], env=env_ws, stdout=_sp.PIPE, stderr=_sp.PIPE, text=True)
+    assert proc_c.stdout is not None
+    rdy, _, _ = _sel.select([proc_c.stdout], [], [], 2.5)
+    first_c = proc_c.stdout.readline().strip() if rdy else ""
+    proc_c.terminate()
+    proc_c.communicate(timeout=2.0)
+    assert first_c == "OWN-EXACT-COMPLETED-abc"
+
+    # 3. Header-only log locator rejects body-injected `log:` below `---` (VR-2)
+    body_only = run_d / "bodyinj.run"
+    body_only.write_text(f"run_id: bodyinj\npid: {os.getpid()}\n---\nlog: {sib_log}\n", encoding="utf-8")
+    body_only.chmod(0o600)
+    p_body = _sp.run([str(attach_bin), "bodyinj"], capture_output=True, text=True, env=env_ws, timeout=3.0)
+    assert p_body.returncode == 2
+    assert "SIBLING-abc2" not in p_body.stdout
+    body_only.unlink()
+
+    # 4. `--all` attributes each stream by run ID (no /proc/self/fd headers) and warns on missing active log (V-ATTACH-OUTPUT / VR-02)
+    mk_abc_live = client._write_running_marker(aud, "abc", "codex", "default", own_log, ["codex"], os.getpid())
+    mk_miss_live = client._write_running_marker(aud, "ghost", "codex", "default", aud / "run-ghost.log", ["codex"], os.getpid())
+    proc_all = _sp.Popen([str(attach_bin), "--all"], env=env_ws, stdout=_sp.PIPE, stderr=_sp.PIPE, text=True)
+    assert proc_all.stdout is not None and proc_all.stderr is not None
+    time.sleep(0.25)
+    proc_all.terminate()
+    out_all, err_all = proc_all.communicate(timeout=2.0)
+    assert "==> abc <==" in out_all and "==> abc2 <==" in out_all
+    assert "/proc/self/fd" not in out_all
+    assert "ghost" in err_all
+    mk_abc_live.unlink()
+    mk_abc2.unlink()
+    mk_miss_live.unlink()
+
+    # 5. _inspect_private_log redacts secrets rather than returning raw norm_text (SEC-RAW-HELPER)
+    sec_log = aud / "sec_priv.log"
+    sec_log.write_text(
+        json.dumps({"type": "thread.started", "thread_id": "t-sec"})
+        + "\n"
+        + json.dumps({
+            "type": "item.completed",
+            "item": {"type": "command_execution", "command": "env", "exit_code": 0, "aggregated_output": "Authorization: Bearer sk-ant-secret999999999999"},
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    sec_log.chmod(0o600)
+    ok_p, pub_txt = forensics._inspect_private_log(sec_log, provider="codex")
+    assert ok_p is True
+    assert "sk-ant-secret999999999999" not in pub_txt
+    assert "[REDACTED]" in pub_txt
+
+    # 6. Short-verifier and forensics reject null/bool/float/string exit_code without synthesizing 0 (SEC-SYNTHETIC-EXIT)
+    for bad_ec in (None, False, True, 0.0, "0"):
+        bad_codex = aud / f"bad_ec_{type(bad_ec).__name__}.log"
+        bad_codex.write_text(
+            json.dumps({"type": "thread.started", "thread_id": "t-ec"})
+            + "\n"
+            + json.dumps({
+                "type": "item.completed",
+                "item": {"type": "command_execution", "status": "completed", "command": "pytest", "exit_code": bad_ec, "aggregated_output": "ok_output_12345"},
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+        bad_codex.chmod(0o600)
+        res_bad = forensics.audit_verifier_manifest(
+            {
+                "provider": "codex",
+                "log_path": str(bad_codex),
+                "manifest": [{"request_id": "VR-EC", "status": "CONFIRMED_PASS", "evidence_command": "pytest", "observed_excerpt": "ok_output_12345"}],
+                "receipts": [{"criterion_id": "VR-EC", "command": "pytest", "status": "pass", "exit_code": 0, "stdout_tail": "ok_output_12345"}],
+            },
+            repo_root=tmp_path,
+            audit_root=aud,
+        )
+        assert res_bad["ok"] is False
+
+    # 7. Compound shell `echo '271 passed' || pytest` never credits 271 passed, AND critic writing "Stage 0 passed 383 tests" stays CLEAN
+    assert forensics._is_real_test_runner_command("true && echo '271 passed' || pytest") is False
+    assert forensics._is_real_test_runner_command("echo '271 passed'; pytest") is False
+    assert forensics._is_real_test_runner_command("cd src && python3 -m pytest -q") is True
+    rep = forensics.audit_critics_and_verifier(
+        deliberations=[{
+            "persona": "architecture_critic",
+            "verdict": "allow",
+            "parse_ok": True,
+            "tool_calls": 0,
+            "tool_calls_verified": True,
+            "claim": "Stage 0 passed 383 tests with 14 skipped.",
+            "evidence": ["383 passed, 14 skipped in 57.15s"],
+            "findings": [],
+            "grounded_citations": [],
+        }],
+        repo_root=repo_root,
+        stage0_report={
+            "receipts": [{"criterion_id": "pytest", "command": "pytest -q", "status": "pass", "exit_code": 0, "trusted": True, "stdout_tail": "383 passed, 14 skipped in 57.15s"}],
+            "valid_receipt_ids": ["pytest"],
+            "diff_files": [],
+        },
+    )
+    assert rep["all_clean"] is True
+    assert rep["critic_session_audits"][0]["status"] == "CLEAN"
